@@ -90,7 +90,7 @@ class OutageNoDbTest(unittest.TestCase):
     def test_record_by_status(self):
         def recorded(status, headers=None):
             with mock.patch.object(ro, "_current_state", return_value=dict(NOT_PAUSED)), \
-                    mock.patch.object(ro, "_run", return_value=(None, 100, 50)) as run:
+                    mock.patch.object(ro, "_run", return_value=(None, 100, 50, 1, 50)) as run:
                 try:
                     ro.check_response(FakeResponse(status, "<title>t</title>", headers), "https://item.fril.jp/x")
                 except ro.RakumaHttpError as e:
@@ -100,10 +100,12 @@ class OutageNoDbTest(unittest.TestCase):
 
         for st in (500, 502, 503, 504):
             (call,) = recorded(st)
-            self.assertEqual(call.args[1], (ro.OUTAGE_PAUSE_SEC, ro.KEY_OUTAGE_UNTIL, ro.KEY_OUTAGE_START))  # 全台
+            self.assertEqual(call.args[1], (ro.OUTAGE_PAUSE_SEC, ro.KEY_OUTAGE_UNTIL, ro.KEY_OUTAGE_START,
+                                            ro.KEY_OUTAGE_LAST_ERROR, ro.RECOVERY_CONFIRM_SEC))  # 全台
         with mock.patch.dict(os.environ, {"WORKER_NAME": "x162-43-15-160"}):
             (call,) = recorded(429, {"Retry-After": "120"})
-            self.assertEqual(call.args[1], (120, "ラクマ制限_停止期限_x162-43-15-160", None))  # この台だけ
+            self.assertEqual(call.args[1], (120, "ラクマ制限_停止期限_x162-43-15-160", None, None,
+                                            ro.RECOVERY_CONFIRM_SEC))  # この台だけ
             (call,) = recorded(429)
             self.assertEqual(call.args[1][0], ro.RATE_LIMIT_PAUSE_SEC)  # Retry-After なし
             (call,) = recorded(429, {"Retry-After": "999999"})
@@ -126,6 +128,16 @@ class OutageNoDbTest(unittest.TestCase):
                 mock.patch.object(ro, "get_sql_server_connection", side_effect=ConnectionError("x")):
             with self.assertRaises(ro.RakumaStateError):
                 ro.check_response(FakeResponse(503, "<html></html>"), "https://item.fril.jp/x")
+
+    def test_waiting_recovery_does_not_write_on_every_success(self):
+        # 障害の終了の確認待ち（最後の 5xx から30分たっていない）の間は、成功のたびに DB を書きに行かない
+        # （覚えを読み直す RAKUMA_STATE_CACHE_SEC ごとに1回だけ）
+        state = {"checked": 0, "paused_until": None, "kind": None, "open": 1}
+        with mock.patch.object(ro, "_current_state", return_value=state), \
+                mock.patch.object(ro, "_run", return_value=(None, None, 0, 0, 50, 1)) as run:
+            for _ in range(5):
+                ro.record_response(200, "https://item.fril.jp/x")
+        self.assertEqual(run.call_count, 1)
 
 
 # ============================================================
@@ -199,16 +211,59 @@ class OutageDbTest(DbTestBase):
         for host in ("x210-131-209-103", "mouse", "HRSP-server"):
             self.assertTrue(self.paused(host), host)  # 503 を受けていない台も止まる
 
-        # 期限が過ぎたら止めない → 成功で 5xx の2つのキーを NULL に戻す
+        # 期限が過ぎたら止めない → 成功で停止期限は NULL（アクセスの再開）。ただし最後の 5xx から30分たっていないので
+        # 障害は終了しない（開始・最終エラーは残る。2026-12-01）
         self.set_left(ro.KEY_OUTAGE_UNTIL, -1)
         self.assertFalse(self.paused("x162-43-29-154"))
         self.record("x162-43-29-154", 200)
         v = self.values()
-        self.assertEqual((v[ro.KEY_OUTAGE_UNTIL], v[ro.KEY_OUTAGE_START]), (None, None))
+        self.assertIsNone(v[ro.KEY_OUTAGE_UNTIL])
+        self.assertEqual(v[ro.KEY_OUTAGE_START], start)
+        self.assertIsNotNone(v[ro.KEY_OUTAGE_LAST_ERROR])
+        self.assertFalse(self.paused("mouse"))
+
+        # 一部の成功の後に再び 503 → 同じ障害の続き（開始時刻を変えない。11/29 は期限切れ・成功のたびに開始が戻っていた）
+        self.set_left(ro.KEY_OUTAGE_START, -1500)
+        start = self.values()[ro.KEY_OUTAGE_START]
+        self.record("x210-131-209-103", 503)
+        self.assertEqual(self.values()[ro.KEY_OUTAGE_START], start)
+        self.assertTrue(self.paused("mouse"))
+
+        # 最後の 5xx から30分たたないうちの成功では終了しない
+        self.set_left(ro.KEY_OUTAGE_UNTIL, -1)
+        self.set_left(ro.KEY_OUTAGE_LAST_ERROR, -(ro.RECOVERY_CONFIRM_SEC - 60))
+        self.record("x162-43-29-154", 200)
+        self.assertEqual(self.values()[ro.KEY_OUTAGE_START], start)
+
+        # 最後の 5xx から30分以上 5xx が無く成功 → 障害の終了（開始・最終エラーを NULL）
+        self.set_left(ro.KEY_OUTAGE_LAST_ERROR, -(ro.RECOVERY_CONFIRM_SEC + 1))
+        self.record("x162-43-29-154", 200)
+        v = self.values()
+        self.assertEqual((v[ro.KEY_OUTAGE_UNTIL], v[ro.KEY_OUTAGE_START], v[ro.KEY_OUTAGE_LAST_ERROR]), (None, None, None))
 
         # その後の 503 は新しい障害（開始時刻を入れ直す）
         self.record("mouse", 504)
         self.assertIsNotNone(self.values()[ro.KEY_OUTAGE_START])
+
+    def test_old_outage_without_recovery_record_starts_new(self):
+        # 最後の 5xx から30分以上たった後の 5xx は、終了を記録できていなくても（アクセスが無かった等）新しい障害
+        self.record("a", 503)
+        self.set_left(ro.KEY_OUTAGE_START, -7200)
+        self.set_left(ro.KEY_OUTAGE_LAST_ERROR, -(ro.RECOVERY_CONFIRM_SEC + 1))
+        self.set_left(ro.KEY_OUTAGE_UNTIL, -1)
+        old_start = self.values()[ro.KEY_OUTAGE_START]
+        self.record("b", 503)
+        self.assertGreater(self.values()[ro.KEY_OUTAGE_START], old_start + 7000)
+
+    def test_ops_alerts_minutes_use_last_error(self):
+        # ops_alerts は、最後の 5xx が30分以内の時だけ障害が続いているとみなす（テスト専用DBの mst.control で実行）
+        from apps.inventory import ops_alerts as oa
+        self.assertIsNone(oa._rakuma_pause_minutes(self.conn))
+        self.record("a", 503)
+        self.set_left(ro.KEY_OUTAGE_START, -3600)
+        self.assertAlmostEqual(oa._rakuma_pause_minutes(self.conn), 60, delta=1)
+        self.set_left(ro.KEY_OUTAGE_LAST_ERROR, -(ro.RECOVERY_CONFIRM_SEC + 1))
+        self.assertIsNone(oa._rakuma_pause_minutes(self.conn))
 
     def test_extend_never_shortens(self):
         # 1. 停止期限が短く上書きされない

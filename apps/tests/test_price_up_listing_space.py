@@ -183,8 +183,8 @@ class HandlePriceUpdateTest(unittest.TestCase):
         free, clear, delete, mail = self.run_handle({"resp": dict(LIMIT), "ended": ["L1", "L2", "L3"],
                                                      "attempts": 6, "waited_sec": 75, "note": "終了の上限3件に達した"})
         delete.assert_called_once()
-        self.assertIn("販売上限対応", mail.call_args[0][1])
-        self.assertIn("販売上限", mail.call_args[0][0])
+        # 終了・GetItem確認・DB反映まで成功したら通知しない（2026-12-01。ログ [PRICE_FAIL_ENDED] だけ）
+        mail.assert_not_called()
 
     def test_price_down_limit_does_not_free_space(self):
         free, clear, delete, mail = None, None, None, None

@@ -36,6 +36,7 @@ import traceback
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 import psutil
 
@@ -92,6 +93,15 @@ FROM trx.scrape_job
 WHERE status = 'error'
   AND created_at >= ?
 ORDER BY job_id
+"""
+
+# 前のサイクルで error になったジョブの (ジョブ種別, 仕入先, プリセット)。2サイクル連続の失敗を見つけるため
+SQL_SELECT_PREV_ERROR_KEYS = """
+SELECT DISTINCT job_kind, JSON_VALUE(job_payload, '$.vendor_name'), JSON_VALUE(job_payload, '$.preset')
+FROM trx.scrape_job
+WHERE status = 'error'
+  AND created_at >= ?
+  AND created_at < ?
 """
 
 # エラー通知メールに載せるジョブの例の件数
@@ -334,8 +344,38 @@ def error_reason(error_message) -> str:
     return last.split(" for url:")[0][:150]
 
 
-def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime):
-    """このサイクルで投入したジョブのうち error で終わったものがあれば、件数と内訳をメールする。"""
+def outage_covered_vendors(since: datetime) -> set:
+    """
+    ops_alerts が通知した仕入先の広範囲な障害（キー vendor:<仕入先>）のうち、まだ続いているか since 以降に解消したものの仕入先。
+    状態ファイル（logs/ops_alerts_state.json）の outages（通知済み）と history（通知して解消したもの）を見る。読めなければ空。
+    """
+    try:
+        state = json.loads(OPS_ALERTS_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    out = set()
+    for k, o in (state.get("outages") or {}).items():
+        if k.startswith("vendor:") and (o or {}).get("notified"):
+            out.add(k.split(":", 1)[1])
+    for h in state.get("history") or []:
+        try:
+            if h["key"].startswith("vendor:") and datetime.fromisoformat(h["recovered_at"]) >= since:
+                out.add(h["key"].split(":", 1)[1])
+        except Exception:
+            continue
+    return out
+
+
+def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_started: Optional[datetime]):
+    """
+    このサイクルで投入したジョブのうち error で終わったものを記録し、同じ処理（ジョブ種別・仕入先・プリセット）が
+    前のサイクルでも error だったものだけメールする（2026-12-01）。
+    以前は1サイクルで1件でも error ならメールしていた（10/28〜11/30 の21通のうち19通は1〜19件の一時的な失敗で、
+    次のサイクルで取得できていた。大量の2通はラクマの障害で、広範囲な障害のメールと重複していた）。
+    - 1サイクルだけの失敗はメールしない（ログと trx.scrape_job には従来どおり残る）。
+    - ops_alerts が広範囲な障害として通知した仕入先（続いているか、前のサイクルの開始以降に解消したもの）は、
+      そちらの通知・回復メールに任せて、ここでは送らない。
+    """
     with conn.cursor() as cur:
         cur.execute(SQL_SELECT_ERROR_JOBS, cycle_started)
         rows = cur.fetchall()
@@ -343,21 +383,48 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime):
         return
 
     breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg in rows)
+    summary_all = " / ".join(f"{kind} {vendor} {reason} {n}件" for (kind, vendor, reason), n in breakdown.most_common(10))
+    log(f"[サイクル {cycle_no}] error のジョブ {len(rows)} 件: {summary_all}")
+
+    if prev_cycle_started is None or prev_cycle_started >= cycle_started:
+        log(f"[サイクル {cycle_no}] 前のサイクルの開始時刻が分からないため、2サイクル連続の失敗は判定せずメールしない")
+        return
+    with conn.cursor() as cur:
+        cur.execute(SQL_SELECT_PREV_ERROR_KEYS, prev_cycle_started, cycle_started)
+        prev_keys = {tuple(r) for r in cur.fetchall()}
+    repeated = [r for r in rows if (r[1], r[2], r[3]) in prev_keys]
+    if not repeated:
+        log(f"[サイクル {cycle_no}] 前のサイクルから続けて失敗した処理はないためメールしない")
+        return
+
+    covered = outage_covered_vendors(prev_cycle_started)
+    skipped = [r for r in repeated if r[2] in covered]
+    repeated = [r for r in repeated if r[2] not in covered]
+    if skipped:
+        log(f"[サイクル {cycle_no}] 2サイクル連続の失敗 {len(skipped)} 件は広範囲な障害として通知済みの仕入先"
+            f"（{'・'.join(sorted(covered))}）のためメールしない")
+    if not repeated:
+        return
+
+    breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg in repeated)
     summary = "\n".join(
         f"  {n} 件  {kind} / {vendor} / {reason}" for (kind, vendor, reason), n in breakdown.most_common()
     )
     examples = "\n".join(
-        f"  job_id={job_id} {kind} / {vendor} / {preset}" for job_id, kind, vendor, preset, _ in rows[:ERROR_JOB_EXAMPLES]
+        f"  job_id={job_id} {kind} / {vendor} / {preset}"
+        for job_id, kind, vendor, preset, _ in repeated[:ERROR_JOB_EXAMPLES]
     )
-    log(f"[サイクル {cycle_no}] error のジョブ {len(rows)} 件 → メール")
+    log(f"[サイクル {cycle_no}] 2サイクル連続で失敗したジョブ {len(repeated)} 件 → メール")
     send_mail(
-        f"【要確認】在庫管理で取得できなかったジョブがあります（{len(rows)} 件）",
-        f"サイクル {cycle_no}（{cycle_started:%m/%d %H:%M} 開始）で投入したジョブのうち、"
-        f"{len(rows)} 件が error で終わりました（再試行でも回復しなかったもの）。\n"
-        "これらのプリセットは今回のサイクルで検索結果を取得できていません。"
-        "次のサイクルで改めて取得します（在庫管理は継続しています）。\n\n"
+        f"【要確認】在庫管理で2サイクル続けて取得できなかった処理があります（{len(repeated)} 件）",
+        f"サイクル {cycle_no}（{cycle_started:%m/%d %H:%M} 開始）で error で終わったジョブのうち、"
+        f"{len(repeated)} 件は前のサイクル（{prev_cycle_started:%m/%d %H:%M} 開始）でも同じ処理"
+        "（ジョブ種別・仕入先・プリセット）が error でした（再試行でも回復しなかったもの）。\n"
+        "これらのプリセットは2サイクル続けて検索結果を取得できていません。"
+        "次のサイクルでも改めて取得します（在庫管理は継続しています）。\n"
+        "1サイクルだけの失敗と、広範囲な障害として通知済みの仕入先の失敗は、このメールに含めていません。\n\n"
         f"内訳（件数 / ジョブ種別 / 仕入先 / 理由）:\n{summary}\n\n"
-        f"例（先頭 {min(len(rows), ERROR_JOB_EXAMPLES)} 件）:\n{examples}\n\n"
+        f"例（先頭 {min(len(repeated), ERROR_JOB_EXAMPLES)} 件）:\n{examples}\n\n"
         "詳細は trx.scrape_job の error_message を確認してください。\n",
     )
 
@@ -379,7 +446,17 @@ def refresh_presets_lookup_in_transaction(conn):
     log(format_lookup_prune(prune))
 
 
+def previous_cycle_started() -> Optional[datetime]:
+    """状態ファイルに残っている前のサイクルの開始時刻（このサイクルの開始で上書きする前に読む）。無ければ None。"""
+    try:
+        v = (read_status() or {}).get("cycle_started_at")
+        return datetime.fromisoformat(v) if v else None
+    except Exception:
+        return None
+
+
 def run_cycle(conn, cycle_no: int):
+    prev_started = previous_cycle_started()
     started = _now()
     write_status(cycle_no=cycle_no, cycle_started_at=started.isoformat(timespec="seconds"), phase="presets_lookup 更新")
     log(f"===== サイクル {cycle_no} 開始 =====")
@@ -393,7 +470,7 @@ def run_cycle(conn, cycle_no: int):
     time.sleep(WAIT_SECONDS)
     run_remaining_step(conn, "完全 check_remaining")
 
-    conn.run(notify_error_jobs, cycle_no, started)
+    conn.run(notify_error_jobs, cycle_no, started, prev_started)
 
     ended = _now()
     write_status(phase="サイクル終了", last_cycle_no=cycle_no, last_cycle_ended_at=ended.isoformat(timespec="seconds"))

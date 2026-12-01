@@ -8,7 +8,8 @@ rakuma_outage.py — ラクマ(fril.jp)の障害情報を、在庫管理・出�
 
 【mst.control のキー】（値は INT。時刻は「2000-01-01 00:00:00 からの秒数」で、SQL Server の時刻で数える）
   - ラクマ障害_停止期限          : 5xx（500/502/503/504）。全台のラクマへのアクセスをこの時刻まで止める。NULL = 正常
-  - ラクマ障害_開始              : いまの障害（5xx）の始まった時刻。NULL = 障害なし（所要時間をログに出すため）
+  - ラクマ障害_開始              : いまの障害（5xx）の始まった時刻。NULL = 障害なし（所要時間をログ・ops_alerts の通知に使う）
+  - ラクマ障害_最終エラー        : いまの障害で最後に 5xx を受けた時刻。NULL = 障害なし
   - ラクマ制限_停止期限_<台の名前>: 429。その台（WORKER_NAME かホスト名）だけをこの時刻まで止める。NULL = 正常
   時刻に戻すには SQL Server で DATEADD(SECOND, param_value, '2000-01-01')。ワーカーの時計のずれの影響を受けない。
 
@@ -16,9 +17,15 @@ rakuma_outage.py — ラクマ(fril.jp)の障害情報を、在庫管理・出�
   - エラーのたびに停止期限を「今の値」と「今から OUTAGE_PAUSE_SEC 秒後（429 は Retry-After の秒数）」の遅い方にする。
     行を UPDLOCK・HOLDLOCK で読んでから書くので、複数の台が同時に書いても期限が短くなることはない。
   - 期限が過ぎたら止めない（次のアクセスがそのまま様子見になる）。
-  - アクセスが成功（2xx・404）したら、期限が過ぎている停止だけを NULL に戻す（障害の終了）。
+  - アクセスが成功（2xx・404）したら、期限が過ぎている停止だけを NULL に戻す（アクセスの再開）。
     期限内の停止は成功では解除しない（期限切れの後に別の台が新しい 503 で期限を延ばした直後に、
     それより前に送った要求の成功が届いても、新しい停止は残る）。延長と解除は同じ行のロックで順番に処理される。
+  - 障害の開始・終了（2026-12-01）: 最後の 5xx から RECOVERY_CONFIRM_SEC 秒以上 5xx が無い状態で成功した時に、
+    はじめて障害の終了（開始・最終エラーを NULL）にする。それまでに 5xx が再び出れば同じ障害の続きとし、開始は変えない。
+    以前は停止期限が切れるたび・途中で一部のアクセスが成功するたびに開始が今の時刻に戻り、11/29 01:04〜03:15 の
+    約2時間の障害でも「30分以上続いたら通知」（ops_alerts）が一度も当たらなかった。
+    最後の 5xx から RECOVERY_CONFIRM_SEC 秒以上たった後の 5xx は、新しい障害の開始にする（その間アクセスが無く
+    終了を記録できなかった場合）。ops_alerts も最後の 5xx がこの時間内の時だけ障害が続いているとみなす。
   - 障害状態の読み書きで DB に失敗した場合は RakumaStateError（一時的なエラー）を送出する。
     商品のせいではないので、呼び出し側は「解析失敗」にしない（出品は候補を手放す、在庫確認は判定不可、
     検索ジョブは再試行待ち。どれも RakumaHttpError の一時的なエラーと同じ扱い）。
@@ -46,6 +53,8 @@ OUTAGE_STATUSES = {500, 502, 503, 504}
 RATE_LIMIT_STATUS = 429
 
 OUTAGE_PAUSE_SEC = 600
+# 最後の 5xx からこの時間 5xx が無ければ障害の終了とする（停止 OUTAGE_PAUSE_SEC の3回分。途中の一部の成功では終了にしない）
+RECOVERY_CONFIRM_SEC = 1800
 RATE_LIMIT_PAUSE_SEC = 600
 # Retry-After を信じる上限（極端な値で長時間止まらないように）
 RATE_LIMIT_PAUSE_MAX_SEC = 3600
@@ -54,6 +63,7 @@ RAKUMA_STATE_CACHE_SEC = 30
 
 KEY_OUTAGE_UNTIL = "ラクマ障害_停止期限"
 KEY_OUTAGE_START = "ラクマ障害_開始"
+KEY_OUTAGE_LAST_ERROR = "ラクマ障害_最終エラー"
 KEY_RATE_LIMIT_PREFIX = "ラクマ制限_停止期限_"
 
 # SQL Server の「今」を、mst.control に入れる秒数にする式
@@ -79,28 +89,33 @@ EXISTS (
 """
 
 # 自分に効く停止の状態: (期限内の停止期限（datetime）, その種類, 期限切れも含めて値が残っているキーの数)
+# 障害の開始（終了の確認待ち）も「値が残っている」に数える（成功した時に終了を記録しに行くため）。
+# 開始は過去の時刻なので、停止期限・種類には数えない。
 SQL_SELECT_STATE = f"""
 SET NOCOUNT ON;
 DECLARE @now INT = {NOW_SEC_SQL};
 SELECT
-    DATEADD(SECOND, MAX(CASE WHEN param_value > @now THEN param_value END), '20000101'),
-    MAX(CASE WHEN param_value > @now
+    DATEADD(SECOND, MAX(CASE WHEN param_key <> N'{KEY_OUTAGE_START}' AND param_value > @now THEN param_value END), '20000101'),
+    MAX(CASE WHEN param_key <> N'{KEY_OUTAGE_START}' AND param_value > @now
              THEN CASE WHEN param_key = N'{KEY_OUTAGE_UNTIL}' THEN N'OUTAGE' ELSE N'RATE_LIMIT' END END),
     SUM(CASE WHEN param_value IS NOT NULL THEN 1 ELSE 0 END)
 FROM mst.control
-WHERE param_key IN (N'{KEY_OUTAGE_UNTIL}', ?);
+WHERE param_key IN (N'{KEY_OUTAGE_UNTIL}', N'{KEY_OUTAGE_START}', ?);
 """
 
-# 停止期限を延ばす（遅い方だけ残す）。キーが無ければ作る。開始キー（5xx のときだけ）は、
-# それまで停止していなかった（NULL か期限切れ）ときに今の時刻にする。
-# 返り値: (変更前の停止期限（秒）, 変更後の停止期限（秒）, 今（秒）)
+# 停止期限を延ばす（遅い方だけ残す）。キーが無ければ作る。5xx のとき（開始キーあり）は最終エラーを今にし、
+# 障害が始まっていない（開始が NULL）か、前の 5xx から @confirm 秒以上たっている（終了を記録できなかった古い障害）ときだけ
+# 開始を今の時刻にする（停止期限が切れただけでは開始を変えない。2026-12-01）。
+# 返り値: (変更前の停止期限（秒）, 変更後の停止期限（秒）, 今（秒）, 障害の開始にしたか（1/0）, 障害の開始（秒）)
 SQL_EXTEND = f"""
 SET NOCOUNT ON;
 DECLARE @now INT = {NOW_SEC_SQL};
 DECLARE @until INT = @now + ?;
 DECLARE @key NVARCHAR(200) = ?;
 DECLARE @start_key NVARCHAR(200) = ?;
-DECLARE @old INT, @found INT;
+DECLARE @last_key NVARCHAR(200) = ?;
+DECLARE @confirm INT = ?;
+DECLARE @old INT, @found INT, @start INT, @last INT, @began INT = 0;
 
 BEGIN TRAN;
 SELECT @old = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = @key;
@@ -112,34 +127,50 @@ ELSE
        SET param_value = CASE WHEN param_value > @until THEN param_value ELSE @until END
      WHERE param_key = @key;
 
-IF @start_key IS NOT NULL AND (@old IS NULL OR @old <= @now)
+IF @start_key IS NOT NULL
 BEGIN
-    UPDATE mst.control WITH (UPDLOCK, HOLDLOCK) SET param_value = @now WHERE param_key = @start_key;
+    SELECT @start = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = @start_key;
+    SELECT @last = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = @last_key;
+    IF @start IS NULL OR @last IS NULL OR @last <= @now - @confirm
+    BEGIN
+        SET @start = @now;
+        SET @began = 1;
+        UPDATE mst.control SET param_value = @now WHERE param_key = @start_key;
+        IF @@ROWCOUNT = 0
+            INSERT INTO mst.control (param_key, param_value) VALUES (@start_key, @now);
+    END
+    UPDATE mst.control SET param_value = @now WHERE param_key = @last_key;
     IF @@ROWCOUNT = 0
-        INSERT INTO mst.control (param_key, param_value) VALUES (@start_key, @now);
+        INSERT INTO mst.control (param_key, param_value) VALUES (@last_key, @now);
 END
 COMMIT;
 
-SELECT @old, (SELECT param_value FROM mst.control WHERE param_key = @key), @now;
+SELECT @old, (SELECT param_value FROM mst.control WHERE param_key = @key), @now, @began, @start;
 """
 
-# 成功したとき: 期限が過ぎている停止だけを NULL に戻す（5xx は開始キーも）。期限内の停止には触れない。
-# 返り値: (戻した5xxの開始（秒）か NULL, 戻した5xxの件数, 戻した429の件数, 今（秒）)
+# 成功したとき: 期限が過ぎている停止だけを NULL に戻す（アクセスの再開）。期限内の停止には触れない。
+# 障害の開始・最終エラーは、期限内の停止が無く、最後の 5xx から @confirm 秒以上たっている時だけ NULL に戻す（障害の終了）。
+# 返り値: (終了した障害の開始（秒）か NULL, 終了した障害の最後の5xx（秒）か NULL, 障害を終了したか（1/0）,
+#          戻した429の件数, 今（秒）, 障害の開始が残っているか（1/0。終了の確認待ち）)
 SQL_CLEAR_EXPIRED = f"""
 SET NOCOUNT ON;
 DECLARE @now INT = {NOW_SEC_SQL};
 DECLARE @rl_key NVARCHAR(200) = ?;
-DECLARE @outage INT = 0, @rl INT = 0, @start INT = NULL;
+DECLARE @confirm INT = ?;
+DECLARE @ended INT = 0, @rl INT = 0, @start INT = NULL, @last INT = NULL, @until INT = NULL;
 
 BEGIN TRAN;
 UPDATE mst.control WITH (UPDLOCK, HOLDLOCK)
    SET param_value = NULL
  WHERE param_key = N'{KEY_OUTAGE_UNTIL}' AND param_value IS NOT NULL AND param_value <= @now;
-SET @outage = @@ROWCOUNT;
-IF @outage > 0
+SELECT @until = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = N'{KEY_OUTAGE_UNTIL}';
+SELECT @start = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = N'{KEY_OUTAGE_START}';
+SELECT @last = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = N'{KEY_OUTAGE_LAST_ERROR}';
+IF @start IS NOT NULL AND @until IS NULL AND (@last IS NULL OR @last <= @now - @confirm)
 BEGIN
-    SELECT @start = param_value FROM mst.control WITH (UPDLOCK, HOLDLOCK) WHERE param_key = N'{KEY_OUTAGE_START}';
-    UPDATE mst.control SET param_value = NULL WHERE param_key = N'{KEY_OUTAGE_START}';
+    UPDATE mst.control SET param_value = NULL
+     WHERE param_key IN (N'{KEY_OUTAGE_START}', N'{KEY_OUTAGE_LAST_ERROR}');
+    SET @ended = 1;
 END
 UPDATE mst.control WITH (UPDLOCK, HOLDLOCK)
    SET param_value = NULL
@@ -147,7 +178,8 @@ UPDATE mst.control WITH (UPDLOCK, HOLDLOCK)
 SET @rl = @@ROWCOUNT;
 COMMIT;
 
-SELECT @start, @outage, @rl, @now;
+SELECT CASE WHEN @ended = 1 THEN @start END, CASE WHEN @ended = 1 THEN @last END, @ended, @rl, @now,
+       CASE WHEN @start IS NOT NULL AND @ended = 0 THEN 1 ELSE 0 END;
 """
 
 
@@ -290,29 +322,42 @@ def record_response(status_code: int, url: str, retry_after: Optional[str] = Non
     """
     host = worker_host()
     if status_code in OUTAGE_STATUSES:
-        old, new, now = _run(SQL_EXTEND, (OUTAGE_PAUSE_SEC, KEY_OUTAGE_UNTIL, KEY_OUTAGE_START), url)
+        old, new, now, began, start = _run(
+            SQL_EXTEND,
+            (OUTAGE_PAUSE_SEC, KEY_OUTAGE_UNTIL, KEY_OUTAGE_START, KEY_OUTAGE_LAST_ERROR, RECOVERY_CONFIRM_SEC), url)
         _forget_state()
-        began = old is None or old <= now
+        if began:
+            note = "（障害の開始）"
+        else:
+            minutes = (now - start) // 60 if start is not None else None
+            note = f"（同じ障害の継続: 開始={_sec_text(start)} 経過={minutes}分）"
         print(f"[RAKUMA OUTAGE] status={status_code} host={host} → 全台のラクマのアクセスを {_sec_text(new)} まで止めます"
-              f"{'（障害の開始）' if began else '（継続・延長）'} url={url}", flush=True)
+              f"{note} url={url}", flush=True)
         return
 
     if status_code == RATE_LIMIT_STATUS:
         pause = _retry_after_sec(retry_after)
-        old, new, now = _run(SQL_EXTEND, (pause, rate_limit_key(host), None), url)
+        old, new, now, _, _ = _run(SQL_EXTEND, (pause, rate_limit_key(host), None, None, RECOVERY_CONFIRM_SEC), url)
         _forget_state()
         print(f"[RAKUMA RATE_LIMIT] status=429 retry_after={retry_after} → この台({host})のラクマのアクセスを "
               f"{_sec_text(new)} まで止めます url={url}", flush=True)
         return
 
     if status_code < 400 or status_code == 404:
-        if _current_state(url)["open"] > 0:
-            start, outage, rl, now = _run(SQL_CLEAR_EXPIRED, (rate_limit_key(host),), url)
-            _forget_state()
-            if outage:
-                minutes = (now - start) // 60 if start is not None else None
-                print(f"[RAKUMA RECOVERED] ラクマへのアクセスが成功したため、障害を終了しました host={host} "
-                      f"開始={_sec_text(start)} 所要={minutes}分", flush=True)
+        state = _current_state(url)
+        if state["open"] > 0:
+            start, last, ended, rl, now, waiting = _run(SQL_CLEAR_EXPIRED, (rate_limit_key(host), RECOVERY_CONFIRM_SEC), url)
+            if waiting and not rl:
+                # 障害の終了の確認待ち（最後の 5xx から RECOVERY_CONFIRM_SEC 秒たっていない）。成功のたびに DB を書かないよう、
+                # 覚えを読み直す（RAKUMA_STATE_CACHE_SEC ごと）まではこの台から終了の記録に行かない
+                state["open"] = 0
+            else:
+                _forget_state()
+            if ended:
+                minutes = (last - start) // 60 if start is not None and last is not None else None
+                print(f"[RAKUMA RECOVERED] 最後の 5xx から{RECOVERY_CONFIRM_SEC // 60}分以上 5xx が無く、アクセスが"
+                      f"成功したため、障害を終了しました host={host} 開始={_sec_text(start)} "
+                      f"最後の5xx={_sec_text(last)} 障害の長さ={minutes}分", flush=True)
             if rl:
                 print(f"[RAKUMA RECOVERED] この台({host})の 429 による停止を終了しました", flush=True)
 

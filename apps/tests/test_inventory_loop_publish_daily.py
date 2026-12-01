@@ -333,7 +333,7 @@ class InventoryMainTest(TempStatusMixin, unittest.TestCase):
             "launch_remaining_workers": lambda: self.calls.append("launch_remaining"),
             "notify_undetermined_remaining": lambda c, start: self.calls.append("notify_undetermined"),
             "notify_no_preset_listings": lambda c: self.calls.append("notify_no_preset"),
-            "notify_error_jobs": lambda c, cycle_no, started: self.calls.append("notify_errors"),
+            "notify_error_jobs": lambda c, cycle_no, started, prev: self.calls.append("notify_errors"),
             "should_stop_daily_check": should_stop,
             "send_mail": lambda s, b: self.mails.append((s, b)) or True,
         }
@@ -760,49 +760,141 @@ NO_RETRY_403 = (
 )
 
 
+class FakeErrorJobConn(FakeConn):
+    """notify_error_jobs 用: 1つ目の SELECT（このサイクルの error）は rows、2つ目（前のサイクルの error のキー）は prev_keys。"""
+
+    def __init__(self, rows, prev_keys=()):
+        super().__init__()
+        self.results = [list(rows), [tuple(k) for k in prev_keys]]
+        self.executed = []
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, *params):
+                conn.executed.append((sql, params))
+
+            def fetchall(self):
+                return conn.results[len(conn.executed) - 1]
+
+        return _Cur()
+
+
 class ErrorJobNotifyTest(TempStatusMixin, unittest.TestCase):
+    """2026-12-01 から: 1サイクルだけの失敗はメールしない。同じ処理が2サイクル連続で失敗した時だけ。
+    広範囲な障害として ops_alerts が通知した仕入先は送らない。"""
+    PREV = datetime(2026, 10, 27, 21, 0)
+    STARTED = datetime(2026, 10, 28, 1, 0)
+    ROWS = [
+        (11, "fetch_active_ebay", "ラクマ", "P1", RETRY_OUT_503),
+        (12, "fetch_active_ebay", "ラクマ", "P2", RETRY_OUT_503),
+        (13, "fetch_sold_ebay", "ラクマ", "P3", NO_RETRY_403),
+        (14, "fetch_active_ebay", "メルカリ", "P4", "Traceback\nValueError: boom\n"),
+    ]
+
     def setUp(self):
         super().setUp()
         self.mails = []
         p = mock.patch.object(il, "send_mail", lambda s, b: self.mails.append((s, b)) or True)
         p.start()
         self.addCleanup(p.stop)
+        # ops_alerts の状態ファイルは一時ファイル（既定は障害なし）
+        self.ops_state = Path(self._tmp.name) / "ops_alerts_state.json"
+        p = mock.patch.object(il, "OPS_ALERTS_STATE_PATH", self.ops_state)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def notify(self, rows, prev_keys=(), prev=PREV):
+        conn = FakeErrorJobConn(rows, prev_keys)
+        il.notify_error_jobs(conn, 3, self.STARTED, prev)
+        return conn
 
     def test_no_error_jobs_no_mail(self):
-        conn = FakeSelectConn([])
-        started = datetime(2026, 10, 28, 1, 0)
-        il.notify_error_jobs(conn, 3, started)
+        conn = self.notify([])
         self.assertEqual(self.mails, [])
         # このサイクルで投入したジョブだけを対象にする
         sql, params = conn.executed[0]
         self.assertIn("status = 'error'", sql)
         self.assertIn("created_at >= ?", sql)
-        self.assertEqual(params, (started,))
+        self.assertEqual(params, (self.STARTED,))
+        self.assertEqual(len(conn.executed), 1)
 
-    def test_one_error_job_is_notified_with_breakdown(self):
-        rows = [
-            (11, "fetch_active_ebay", "ラクマ", "P1", RETRY_OUT_503),
-            (12, "fetch_active_ebay", "ラクマ", "P2", RETRY_OUT_503),
-            (13, "fetch_sold_ebay", "ラクマ", "P3", NO_RETRY_403),
-            (14, "fetch_active_ebay", "メルカリ", "P4", "Traceback\nValueError: boom\n"),
-        ]
-        il.notify_error_jobs(FakeSelectConn(rows), 3, datetime(2026, 10, 28, 1, 0))
+    def test_one_cycle_only_no_mail_but_logged(self):
+        conn = self.notify(self.ROWS, prev_keys=[("fetch_active_ebay", "ラクマ", "別のプリセット")])
+        self.assertEqual(self.mails, [])
+        # 前のサイクルは「前のサイクルの開始〜このサイクルの開始」で探す
+        sql, params = conn.executed[1]
+        self.assertIn("created_at < ?", sql)
+        self.assertEqual(params, (self.PREV, self.STARTED))
+        self.assertTrue(any("error のジョブ 4 件" in s for s in self.logs))
+        self.assertTrue(any("メールしない" in s for s in self.logs))
+
+    def test_two_cycles_in_a_row_mails_only_repeated(self):
+        prev = [("fetch_active_ebay", "ラクマ", "P1"), ("fetch_active_ebay", "メルカリ", "P4"),
+                ("fetch_sold_ebay", "ラクマ", "P2")]   # P2 は種別が違う（同じ処理ではない）
+        self.notify(self.ROWS, prev_keys=prev)
         self.assertEqual(len(self.mails), 1)
         subject, body = self.mails[0]
-        self.assertIn("4 件", subject)
-        self.assertIn("2 件  fetch_active_ebay / ラクマ / [再試行を使い切った retry=6/6] HTTP 503", body)
-        self.assertIn("1 件  fetch_sold_ebay / ラクマ / [再試行対象外 retry=0/6] HTTP 403", body)
+        self.assertIn("2サイクル続けて", subject)
+        self.assertIn("2 件", subject)
+        self.assertIn("1 件  fetch_active_ebay / ラクマ / [再試行を使い切った retry=6/6] HTTP 503", body)
         self.assertIn("1 件  fetch_active_ebay / メルカリ / ValueError: boom", body)
         self.assertIn("job_id=11 fetch_active_ebay / ラクマ / P1", body)
+        self.assertNotIn("P2", body)
+        self.assertNotIn("P3", body)
+        self.assertIn("10/27 21:00 開始", body)
 
-        # 1件だけでも通知する
-        self.mails.clear()
-        il.notify_error_jobs(FakeSelectConn(rows[:1]), 4, datetime(2026, 10, 28, 5, 0))
+    def test_unknown_previous_cycle_no_mail(self):
+        self.notify(self.ROWS, prev_keys=[("fetch_active_ebay", "ラクマ", "P1")], prev=None)
+        self.assertEqual(self.mails, [])
+        self.notify(self.ROWS, prev_keys=[("fetch_active_ebay", "ラクマ", "P1")], prev=self.STARTED)
+        self.assertEqual(self.mails, [])
+
+    def test_vendor_with_notified_outage_is_left_to_ops_alerts(self):
+        prev = [("fetch_active_ebay", "ラクマ", "P1"), ("fetch_active_ebay", "メルカリ", "P4")]
+        # ラクマの広範囲な障害を通知済み（続いている）→ ラクマの分は送らず、メルカリの分だけ
+        self.ops_state.write_text(json.dumps({"outages": {"vendor:ラクマ": {"notified": "2026-10-28T00:10:00"}}}),
+                                  encoding="utf-8")
+        self.notify(self.ROWS, prev_keys=prev)
         self.assertEqual(len(self.mails), 1)
+        self.assertNotIn("ラクマ", self.mails[0][1].split("内訳")[1])
+        self.assertIn("メルカリ", self.mails[0][1])
+        # 通知して前のサイクルの開始より後に解消した障害も同じ
+        self.mails.clear()
+        self.ops_state.write_text(json.dumps({"outages": {}, "history": [
+            {"key": "vendor:ラクマ", "first_at": "2026-10-27T22:00:00", "recovered_at": "2026-10-27T23:30:00"},
+            {"key": "vendor:メルカリ", "first_at": "2026-10-27T10:00:00", "recovered_at": "2026-10-27T12:00:00"}]}),
+            encoding="utf-8")
+        self.notify(self.ROWS, prev_keys=prev)
+        self.assertEqual(len(self.mails), 1)
+        self.assertIn("1 件", self.mails[0][0])   # メルカリの障害は前のサイクルより前に解消（対象外にしない）
+        # 通知していない障害（notified なし）は対象外にしない
+        self.mails.clear()
+        self.ops_state.write_text(json.dumps({"outages": {"vendor:ラクマ": {"notified": None}}}), encoding="utf-8")
+        self.notify(self.ROWS, prev_keys=prev)
+        self.assertIn("2 件", self.mails[0][0])
+        # 全部が障害の仕入先ならメールしない
+        self.mails.clear()
+        self.ops_state.write_text(json.dumps({"outages": {"vendor:ラクマ": {"notified": "x"},
+                                                          "vendor:メルカリ": {"notified": "x"}}}), encoding="utf-8")
+        self.notify(self.ROWS, prev_keys=prev)
+        self.assertEqual(self.mails, [])
+
+    def test_previous_cycle_started_from_status(self):
+        self.assertIsNone(il.previous_cycle_started())
+        il.write_status(cycle_started_at="2026-10-27T21:00:00")
+        self.assertEqual(il.previous_cycle_started(), self.PREV)
 
     def test_examples_are_limited(self):
         rows = [(i, "fetch_active_ebay", "ラクマ", f"P{i}", RETRY_OUT_503) for i in range(50)]
-        il.notify_error_jobs(FakeSelectConn(rows), 1, datetime(2026, 10, 28))
+        self.notify(rows, prev_keys=[("fetch_active_ebay", "ラクマ", f"P{i}") for i in range(50)])
         body = self.mails[0][1]
         self.assertIn("50 件  fetch_active_ebay", body)
         self.assertIn("job_id=19 ", body)

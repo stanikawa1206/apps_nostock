@@ -878,9 +878,14 @@ def _is_transient_inventory_error(resp: Dict[str, Any]) -> bool:
 
 PRICE_PENDING_PREFIX = "価格更新失敗(再試行待ち)"
 RETRY_AFTER_MAX_SEC = 60
-# 値下げの失敗は赤字にならないため初回は通知せず、最初の失敗からこの時間を過ぎても失敗した時に1回だけ通知する
-# （2026-10-24 eBay障害の約7分間に、値下げ失敗15件で警告メールが15通送られていた）。
+# 値下げの失敗は赤字にならないため通知しない（2026-12-01。再試行・次のサイクルでの価格更新は続ける）。
+# 以前は最初の失敗から6時間を過ぎても失敗した時に1回通知していた（2026-10-24 eBay障害の約7分間に値下げ失敗15件で15通）。
+# ただし 25019（"...the listing or seller may be in violation of eBay policy"）は商品・アカウントのポリシー問題の
+# 疑いがあり、恒久的な拒否か一時的なものかをエラーだけでは判別できない（2026-11-27〜30 シャオミの時計2件は26回失敗し続け、
+# 11/18 以前の6件は1回だけで次から通った）ため、この時間を過ぎても続く場合だけ従来どおり1回通知する。
 PRICE_DOWN_NOTIFY_AFTER_SEC = 6 * 3600
+PRICE_DOWN_CATEGORY = "値下げ"
+PRICE_DOWN_POLICY_CATEGORY = "値下げ・ポリシーの疑い"
 # 値上げの失敗のうち eBay 側のシステム障害と明確に判断できるものは、単発なら次の在庫管理の再試行で直るため初回は通知せず、
 # 最初の失敗からこの時間を過ぎても失敗した時（次のサイクルの再試行でも失敗した時）に1回だけ通知する
 # （2026-11-23 BUZZ② getOffers HTTP 500/25001 は4台・24秒だけの障害で、値上げの要確認メールが1通送られていた）。
@@ -888,7 +893,9 @@ PRICE_UP_OUTAGE_CATEGORY = "値上げ・eBay障害"
 PRICE_UP_OUTAGE_NOTIFY_AFTER_SEC = 3 * 3600
 # getOffers の HTTP 5xx・通信エラー、PUT/publish の 25001、本文の無い失敗。25002 は本文が "System error" の時だけ。
 _EBAY_SYSTEM_ERROR_RE = re.compile(
-    r"^(getoffers_http_5\d\d:|getoffers_request_error:|(inventory_put|publish)_error_25001:|(inventory_put|publish)_failed$)"
+    r"^(getoffers_http_5\d\d:|getoffers_request_error:|(inventory_put|publish)_error_25001:|(inventory_put|publish)_failed$"
+    # トークンサーバーの 5xx・429・通信エラー（2026-12-01。11/30 に HTTP 500 server_error が2回）
+    r"|get_token_failed:(http_5\d\d|http_429|request_error):)"
 )
 _EBAY_SYSTEM_ERROR_25002_RE = re.compile(r"^(inventory_put|publish)_error_25002:")
 
@@ -928,7 +935,8 @@ def _record_price_update_pending(
     """
     価格更新できなかった出品中の行に失敗内容を記録する（is_deleted は変えず管理対象に残す）。
     error_at は最初に失敗した時刻のまま保持する。
-    通知: 値上げ等は初回から、値下げは最初の失敗から PRICE_DOWN_NOTIFY_AFTER_SEC 経過後の失敗時に通知する。
+    通知: 値上げ等は初回から。値下げ(PRICE_DOWN_CATEGORY)は通知しない。値下げのポリシーの疑い(PRICE_DOWN_POLICY_CATEGORY)は
+    最初の失敗から PRICE_DOWN_NOTIFY_AFTER_SEC 経過後の失敗時に通知する。
     値上げの eBay 障害(PRICE_UP_OUTAGE_CATEGORY)は最初の失敗から PRICE_UP_OUTAGE_NOTIFY_AFTER_SEC 経過後の失敗時に通知する。
     同じ分類(category)で通知済みなら再通知しない。
     """
@@ -948,7 +956,9 @@ def _record_price_update_pending(
     first_at = row[1] if prev_tag is not None and row[1] else datetime.now()
     notified = prev_tag is not None and prev_tag.startswith("通知済")
 
-    if category == "値下げ":
+    if category == PRICE_DOWN_CATEGORY:
+        notify = False
+    elif category == PRICE_DOWN_POLICY_CATEGORY:
         notify = (
             prev_tag is not None
             and not notified
@@ -1156,18 +1166,22 @@ def handle_listing_price_update(
 
     if resp.get("db_deleted"):
         # 終了済みofferのため価格更新(再出品)を行わず、GetItem で終了を確認してDBも削除済みにした。
-        # こちらから終了した場合(販売上限・IP違反)は結果を通知する。
-        # 重複出品(25002 identical item)は想定済みの処理で人の対応が要らないため、終了・確認・DB反映まで成功したら
-        # 通知せずログだけ残す（2026-11-24。終了できなかった場合は下の「出品終了未確認」で従来どおり通知する）。
-        if end_reason == "重複出品":
-            print(f"[PRICE_DUPLICATE_ENDED] account={account} sku={vendor_item_id} listing_id={listing_id} "
-                  f"error={error} → 出品終了・GetItem終了確認・DB削除済み（通知なし）", flush=True)
-        elif end_reason:
+        # 重複出品(25002 identical item)・販売上限・eBayポリシー削除(25097)は想定済みの処理で人の対応が要らないため、
+        # 終了・確認・DB反映（25097 は出品不可も）まで成功したら通知せずログだけ残す（重複出品は 2026-11-24、
+        # 販売上限・eBayポリシー削除は 2026-12-01 から。終了できなかった場合は下の「出品終了未確認」で従来どおり通知する）。
+        if end_reason:
+            info = mail_info.strip().replace("\n", " / ")
+            print(f"[PRICE_FAIL_ENDED] reason={end_reason} account={account} sku={vendor_item_id} listing_id={listing_id} "
+                  f"{info} → 出品終了・GetItem終了確認・DB削除済み（通知なし）", flush=True)
+        if resp.get("ng_flag_error"):
+            # 出品の終了・DB反映はできたが、同じ商品を出品不可にできなかった（再出品されて再び削除される恐れ）
             send_mail(
-                f"【通知】eBay価格更新失敗のため出品終了({end_reason}) {account} {vendor_item_id}",
-                "eBayの価格更新に失敗したため出品を終了し、GetItem で終了を確認してDBも削除済みにしました。\n\n"
+                f"【要確認】eBayポリシー削除の商品を出品不可にできませんでした {account} {vendor_item_id}",
+                "eBay がポリシー違反で削除した出品を終了し、GetItem で終了を確認してDBも削除済みにしましたが、"
+                "同じ商品を出品不可（trx.vendor_item.出品不可flg = 1）にできませんでした。"
+                "再出品されないよう確認してください。\n\n"
                 f"account: {account}\nlisting_id: {listing_id}\nsku: {vendor_item_id}\n{mail_info}"
-                "出品終了: 成功\n",
+                f"出品不可の設定エラー: {resp['ng_flag_error']}\n",
             )
         return
 
@@ -1179,8 +1193,12 @@ def handle_listing_price_update(
     if end_reason:
         category = "出品終了未確認"
         mail_info += f"出品終了: 失敗（{end_reason}のため終了を試みたが、eBayの終了を確認できずDB削除なし）\n"
+    elif not is_up and "_error_25019:" in str(error):
+        category = PRICE_DOWN_POLICY_CATEGORY
+        mail_info += ("出品終了: 未実施（出品維持・再試行待ち。25019 はポリシー違反の疑いだが一時的な場合もあるため"
+                      f"自動では終了しない。最初の失敗から{PRICE_DOWN_NOTIFY_AFTER_SEC // 3600}時間以上 失敗が続いたため通知）\n")
     elif not is_up:
-        category = "値下げ"
+        category = PRICE_DOWN_CATEGORY
         mail_info += "出品終了: 未実施（出品維持・再試行待ち）\n"
     elif resp.get("transient") and _is_ebay_system_error(error):
         category = PRICE_UP_OUTAGE_CATEGORY

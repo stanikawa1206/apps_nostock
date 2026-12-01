@@ -17,7 +17,9 @@ B. 仕入先の広範囲な障害（M・MS・R・Y ごと）
      （ラクマの自動停止による再試行待ちは数えない）
      失敗率 VENDOR_FAIL_RATE 以上かつ失敗 VENDOR_FAIL_MIN 件以上。
    - 件数が少ない仕入先も、直近60分に試行が VENDOR_DEAD_MIN_ATTEMPTS 件以上あって成功0件なら通知。
-   - ラクマ障害の自動停止（mst.control ラクマ障害_開始）が RAKUMA_PAUSE_ALERT_MIN 分以上続いたら通知。
+   - ラクマ障害の自動停止（mst.control ラクマ障害_開始）が RAKUMA_PAUSE_ALERT_MIN 分以上続いたら通知（vendor:ラクマ にまとめる）。
+     開始は途中の一部の成功では消えず、最後の 5xx から30分 5xx が無くなった時に障害の終了になる（rakuma_outage、2026-12-01）。
+   - 通知した障害は、解消後も state["history"] に HISTORY_KEEP_HOURS 時間残す（取得できなかったジョブのメールとの重複を避ける）。
 C. eBay API の広範囲な障害
    - 直近60分の価格更新・出品終了のうち「一時的」（5xx・25001・通信エラー等）な失敗が、率 EBAY_FAIL_RATE 以上かつ
      EBAY_FAIL_MIN 件以上、または2アカウント以上で合計 EBAY_MULTI_ACCOUNT_MIN 件以上。個別商品のエラー（規約・重複等）は数えない。
@@ -81,6 +83,10 @@ EBAY_MULTI_ACCOUNT_MIN = 30
 OUTAGE_RENOTIFY_HOURS = 6
 
 VENDORS = ("メルカリ", "メルカリshops", "ラクマ", "ＰａｙＰａｙフリマ")
+RAKUMA = "ラクマ"
+# 通知した障害が解消した後も、このキーの履歴（state["history"]）をこの時間残す。在庫管理のサイクル終了時の
+# 「取得できなかったジョブ」のメールが、同じ障害を重ねて通知しないために見る（inventory_loop.notify_error_jobs）
+HISTORY_KEEP_HOURS = 48
 ENDED_VENDOR_STATUSES = ("売り切れ", "削除", "公開停止", "オークション")
 AVAILABLE_VENDOR_STATUS = "販売中"
 
@@ -419,7 +425,11 @@ def vendor_outages(halves: dict, dead_window: dict, rakuma_pause_min, search_blo
         if sustained(h, HOST_FAIL_MIN, HOST_FAIL_RATE, HOST_HALF_FAIL_MIN):
             out[f"host:{host}"] = f"{host}（台）: 直近{VENDOR_WINDOW_MIN}分の在庫チェック・検索の失敗 {_fmt_half(h)}"
     if rakuma_pause_min is not None and rakuma_pause_min >= RAKUMA_PAUSE_ALERT_MIN:
-        out["rakuma_pause"] = f"ラクマ障害による自動停止が {rakuma_pause_min:.0f}分 続いています（mst.control ラクマ障害_開始）"
+        # ラクマの検索ジョブ・在庫チェックの失敗と同じ障害なので、同じキー vendor:ラクマ の1行にまとめる（2026-12-01。
+        # 以前は別のキー rakuma_pause で、同じ障害で通知・回復メールが別々に届くことがあった）
+        pause = f"ラクマ障害による自動停止が {rakuma_pause_min:.0f}分 続いています（mst.control ラクマ障害_開始）"
+        key = f"vendor:{RAKUMA}"
+        out[key] = out[key] + " / " + pause if key in out else f"{RAKUMA}: {pause}"
     if search_block_min is not None and search_block_min >= SEARCH_BLOCK_ALERT_MIN:
         out["search_api_block"] = (f"メルカリ検索APIの停止（401・403・429）が {search_block_min:.0f}分 続いています。"
                                    "停止中は全台が検索ジョブを取りません（mst.control 検索API停止_開始。自動の確認で200なら全台再開）")
@@ -440,11 +450,21 @@ def ebay_outages(rows) -> dict:
 
 
 def _rakuma_pause_minutes(conn):
-    # 値は 2000-01-01 からの秒数（DB の時刻。rakuma_outage.py 参照）。NULL = 障害なし
+    """ラクマ障害の開始からの分数。障害中でなければ None。
+    値は 2000-01-01 からの秒数（DB の時刻。rakuma_outage.py 参照）。NULL = 障害なし。
+    最後の 5xx から rakuma_outage.RECOVERY_CONFIRM_SEC 秒以上たっていれば、終了の記録（アクセスの成功）がまだでも
+    障害は終わったとみなす（2026-12-01。開始は途中の成功では消えなくなったため、アクセスが無い間に残り続けても通知しない）。"""
+    from apps.adapters.rakuma_outage import KEY_OUTAGE_LAST_ERROR, KEY_OUTAGE_START, RECOVERY_CONFIRM_SEC
     with conn.cursor() as cur:
-        row = cur.execute("""SELECT DATEDIFF(SECOND, DATEADD(SECOND, TRY_CAST(param_value AS bigint), '2000-01-01'),
-                                    SYSDATETIME()) / 60.0
-                               FROM mst.control WHERE param_key = N'ラクマ障害_開始' AND param_value IS NOT NULL""").fetchone()
+        row = cur.execute(f"""SELECT DATEDIFF(SECOND, DATEADD(SECOND, TRY_CAST(s.param_value AS bigint), '2000-01-01'),
+                                     SYSDATETIME()) / 60.0
+                                FROM mst.control s
+                               WHERE s.param_key = ? AND s.param_value IS NOT NULL
+                                 AND EXISTS (SELECT 1 FROM mst.control l
+                                              WHERE l.param_key = ?
+                                                AND TRY_CAST(l.param_value AS bigint)
+                                                    > DATEDIFF(SECOND, '20000101', SYSDATETIME()) - ?)""",
+                          KEY_OUTAGE_START, KEY_OUTAGE_LAST_ERROR, RECOVERY_CONFIRM_SEC).fetchone()
     conn.commit()
     return float(row[0]) if row and row[0] is not None else None
 
@@ -479,6 +499,14 @@ def check_outages(conn, now: datetime) -> None:
         lines = [f"- {outages[k]['detail']}（{outages[k]['first']} から）" for k in notified_recovered]
         send_mail(f"【回復】在庫管理の障害が解消しました（{len(notified_recovered)}件）",
                   "次の障害の条件に当たらなくなりました。\n\n" + "\n".join(lines) + "\n")
+    history = state.setdefault("history", [])
+    for k in notified_recovered:
+        history.append({"key": k, "first_at": outages[k].get("first_at"), "recovered_at": now.isoformat(timespec="seconds")})
+    kept = [h for h in history
+            if now - datetime.fromisoformat(h["recovered_at"]) < timedelta(hours=HISTORY_KEEP_HOURS)]
+    if len(kept) != len(history):
+        state["history"] = kept
+        changed = True
     if recovered:
         for k in recovered:
             del outages[k]
@@ -488,7 +516,8 @@ def check_outages(conn, now: datetime) -> None:
     for k, detail in current.items():
         o = outages.get(k)
         if o is None:
-            outages[k] = {"first": f"{now:%m/%d %H:%M}", "detail": detail, "notified": None}
+            outages[k] = {"first": f"{now:%m/%d %H:%M}", "first_at": now.isoformat(timespec="seconds"),
+                          "detail": detail, "notified": None}
             o = outages[k]
             changed = True
         o["detail"] = detail

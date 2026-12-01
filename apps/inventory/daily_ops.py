@@ -25,7 +25,8 @@ CHECK_RESULTS = ("販売中", "売り切れ", "削除", "判定不可", "例外"
 NA = "集計不可"
 LONG_UNDETERMINED_HOURS = 24
 # 価格更新・出品終了以外の理由で「正常に」終了した出品（日次で件数だけ見る）
-NORMAL_END_REASONS_LIKE = ("価格更新失敗", "IP違反", "eBay削除%", "販売上限")
+# "IP違反" は 2026-12-01 から "eBayポリシー削除(25097)"（過去の行のため残す）
+NORMAL_END_REASONS_LIKE = ("価格更新失敗", "IP違反", "eBayポリシー削除%", "eBay削除%", "販売上限")
 
 SQL_STATS_DAYS = """
 SELECT CAST(bucket_at AS date) AS d, kind, vendor_name, result, cause,

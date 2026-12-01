@@ -129,9 +129,16 @@ class VendorOutageTest(unittest.TestCase):
 
     def test_rakuma_pause(self):
         """自動停止が30分以上続いたら通知（10分の停止→自動解除は通知しない）"""
-        self.assertIn("rakuma_pause", oa.vendor_outages(self.halves(), self.dead(), 30))
-        self.assertNotIn("rakuma_pause", oa.vendor_outages(self.halves(), self.dead(), 29))
-        self.assertNotIn("rakuma_pause", oa.vendor_outages(self.halves(), self.dead(), 10))
+        r = oa.vendor_outages(self.halves(), self.dead(), 30)
+        self.assertEqual(list(r), ["vendor:ラクマ"])  # 2026-12-01 から vendor:ラクマ にまとめる（rakuma_pause は使わない）
+        self.assertIn("自動停止が 30分", r["vendor:ラクマ"])
+        self.assertEqual(oa.vendor_outages(self.halves(), self.dead(), 29), {})
+        self.assertEqual(oa.vendor_outages(self.halves(), self.dead(), 10), {})
+        # 検索ジョブの失敗と同時なら1行（1つのキー）にまとめる → メール・回復メールは1通ずつ
+        r = oa.vendor_outages(self.halves(job={"ラクマ": [50, 50, 50, 50]}), self.dead(), 45)
+        self.assertEqual(list(r), ["vendor:ラクマ"])
+        self.assertIn("検索ジョブの失敗", r["vendor:ラクマ"])
+        self.assertIn("自動停止が 45分", r["vendor:ラクマ"])
 
     def test_search_api_block(self):
         self.assertIn("search_api_block", oa.vendor_outages(self.halves(), self.dead(), None, 30))
@@ -204,6 +211,21 @@ class OutageStateTest(unittest.TestCase):
         self.assertTrue(sent[0].startswith("【回復】"))
         self.assertEqual(json.loads(oa.STATE_PATH.read_text(encoding="utf-8"))["outages"], {})
         self.assertEqual(len(self.run_at(NOW + timedelta(hours=8), o)), 1)        # 新たな障害は再び通知
+
+    def test_history_of_notified_outages(self):
+        """通知した障害は解消後も history に残す（取得できなかったジョブのメールとの重複を避ける）。48時間で消す"""
+        o = {"vendor:ラクマ": "ラクマ: 失敗"}
+        self.run_at(NOW, o)
+        st = json.loads(oa.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(st["outages"]["vendor:ラクマ"]["first_at"], NOW.isoformat(timespec="seconds"))
+        self.run_at(NOW + timedelta(hours=1), {})
+        hist = json.loads(oa.STATE_PATH.read_text(encoding="utf-8"))["history"]
+        self.assertEqual(hist, [{"key": "vendor:ラクマ", "first_at": NOW.isoformat(timespec="seconds"),
+                                 "recovered_at": (NOW + timedelta(hours=1)).isoformat(timespec="seconds")}])
+        self.run_at(NOW + timedelta(hours=48), {})
+        self.assertEqual(len(json.loads(oa.STATE_PATH.read_text(encoding="utf-8"))["history"]), 1)
+        self.run_at(NOW + timedelta(hours=49, minutes=1), {})
+        self.assertEqual(json.loads(oa.STATE_PATH.read_text(encoding="utf-8"))["history"], [])
 
     def test_unnotified_outage_recovers_silently(self):
         """通知を送れていない（送信失敗）まま解消した障害は回復メールを送らず状態だけ消す"""

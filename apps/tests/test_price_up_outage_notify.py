@@ -64,7 +64,10 @@ class IsEbaySystemErrorTest(unittest.TestCase):
                   "inventory_put_error_25002:System error. Unable to process your request.",
                   "publish_error_25002:System error. Unable to process your request.",
                   "inventory_put_failed",
-                  "publish_failed"):
+                  "publish_failed",
+                  "get_token_failed:http_500:server_error",
+                  "get_token_failed:http_429:",
+                  "get_token_failed:request_error:ConnectionError"):
             self.assertTrue(mis._is_ebay_system_error(e), e)
 
     def test_not_clear_errors_keep_notification(self):
@@ -79,6 +82,8 @@ class IsEbaySystemErrorTest(unittest.TestCase):
                   "inventory_put_error_25002:A user error has occurred. identical items from the same seller",
                   "inventory_put_error_25002:You've reached the amount you can list",
                   "inventory_put_failed / eBayの出品終了を確認できずDB削除なし",
+                  "get_token_failed:http_400:invalid_grant",
+                  "get_token_failed",
                   "exception",
                   None):
             self.assertFalse(mis._is_ebay_system_error(e), e)
@@ -125,8 +130,21 @@ class RecordPendingTest(unittest.TestCase):
         mail.assert_not_called()
         mail, _ = self.record(pending("未通知:値下げ", 5), category="値下げ")
         mail.assert_not_called()
+        # 値下げは何時間続いても通知しない（2026-12-01）
         mail, _ = self.record(pending("未通知:値下げ", 6.1), category="値下げ")
+        mail.assert_not_called()
+        mail, _ = self.record(pending("未通知:値下げ", 72), category="値下げ")
+        mail.assert_not_called()
+        # 値下げのポリシーの疑い（25019）は従来どおり6時間後に1回だけ
+        pol = mis.PRICE_DOWN_POLICY_CATEGORY
+        mail, _ = self.record((None, None), category=pol)
+        mail.assert_not_called()
+        mail, _ = self.record(pending(f"未通知:{pol}", 5), category=pol)
+        mail.assert_not_called()
+        mail, _ = self.record(pending("未通知:値下げ", 6.1), category=pol)   # 旧形式の分類から続く場合も
         mail.assert_called_once()
+        mail, _ = self.record(pending(f"通知済:{pol}", 30), category=pol)
+        mail.assert_not_called()
 
 
 class HandleCategoryTest(unittest.TestCase):
@@ -174,6 +192,23 @@ class HandleCategoryTest(unittest.TestCase):
         resp = {"success": False, "error": "getoffers_http_500:25001:x", "transient": True, "old_price": "149.99"}
         self.assertEqual(self.run_handle(resp)[0], "値下げ")
 
+    def test_price_down_25019_is_policy_category(self):
+        resp = {"success": False, "old_price": "149.99",
+                "error": "inventory_put_error_25019:Cannot revise listing. ... may be in violation of eBay policy."}
+        self.assertEqual(self.run_handle(resp)[0], mis.PRICE_DOWN_POLICY_CATEGORY)
+        # 25019 以外の個別エラーの値下げは通常の値下げ（通知しない）
+        resp = {"success": False, "old_price": "149.99", "error": "inventory_put_error_25002:A user error has occurred."}
+        self.assertEqual(self.run_handle(resp)[0], "値下げ")
+
+    def test_token_server_error_is_outage(self):
+        # トークンサーバーの 500 は eBay 障害（値上げでも3時間後まで通知しない）。invalid_grant は従来どおり要確認
+        resp = {"success": False, "error": "get_token_failed:http_500:server_error", "transient": True}
+        category, calls = self.run_handle(resp)
+        self.assertEqual(category, OUTAGE)
+        self.assertEqual(calls, 4)   # 一時的な失敗としてその場で再試行する
+        resp = {"success": False, "error": "get_token_failed:http_400:invalid_grant"}
+        self.assertEqual(self.run_handle(resp)[0], "値上げ・要確認")
+
 
 class DuplicateEndedNoMailTest(unittest.TestCase):
     """重複出品(25002 identical item)で終了・GetItem確認・DB反映まで成功したら通知しない（2026-11-24）。"""
@@ -206,7 +241,7 @@ class DuplicateEndedNoMailTest(unittest.TestCase):
             self.assertFalse(r["raised"])
             r["delete"].assert_called_once_with("貴文", "SKU1", self.DUP["error"], "価格更新失敗")
             self.assertEqual(r["upd"].call_count, 1)       # 個別エラーのため再試行しない（従来どおり）
-            self.assertIn("[PRICE_DUPLICATE_ENDED]", r["log"])
+            self.assertIn("[PRICE_FAIL_ENDED] reason=重複出品", r["log"])
             self.assertEqual(r["stats"].call_args.args[:3], ("価格更新", "メルカリ", "失敗"))
 
     def test_duplicate_end_not_confirmed_still_notifies(self):
@@ -216,19 +251,41 @@ class DuplicateEndedNoMailTest(unittest.TestCase):
         self.assertEqual(r["rec"].call_args.kwargs["category"], "出品終了未確認")
         self.assertIn("重複出品", r["rec"].call_args.kwargs["mail_info"])
 
-    def test_other_end_reasons_still_mail(self):
+    def test_limit_and_policy_removed_ended_ok_no_mail(self):
+        # 販売上限・eBayポリシー削除(25097)も、終了・GetItem確認・DB反映まで成功したら通知しない（2026-12-01）
+        limit = {"success": False, "selling_limit": True, "old_price": "129.99",
+                 "error": "inventory_put_error_25002:You've reached the amount you can list"}
+        space = {"resp": dict(limit), "ended": ["237163865916"], "attempts": 2, "waited_sec": 30, "note": "候補なし"}
+        with mock.patch("apps.publish.make_listing_space.free_listing_space_for_price_up", return_value=space):
+            r = self.run_handle(limit, True)
+        r["mail"].assert_not_called()
+        r["rec"].assert_not_called()
+        self.assertFalse(r["raised"])
+        self.assertIn("[PRICE_FAIL_ENDED] reason=販売上限", r["log"])
+        self.assertIn("販売上限対応: 古い出品(watchers=0)を1件終了", r["log"])
+        ip = {"success": False, "db_deleted": True, "end_reason": "eBayポリシー削除", "old_price": "129.99",
+              "error": "inventory_put_error_25097:This listing has been removed for violating x policy."}
+        r = self.run_handle(ip, True)
+        r["mail"].assert_not_called()
+        self.assertIn("[PRICE_FAIL_ENDED] reason=eBayポリシー削除", r["log"])
+
+    def test_limit_end_not_confirmed_still_notifies(self):
         limit = {"success": False, "selling_limit": True, "old_price": "129.99",
                  "error": "inventory_put_error_25002:You've reached the amount you can list"}
         space = {"resp": dict(limit), "ended": [], "attempts": 0, "waited_sec": 0, "note": "候補なし"}
         with mock.patch("apps.publish.make_listing_space.free_listing_space_for_price_up", return_value=space):
-            r = self.run_handle(limit, True)
-        r["mail"].assert_called_once()
-        self.assertIn("販売上限", r["mail"].call_args.args[0])
-        ip = {"success": False, "db_deleted": True, "end_reason": "IP違反", "old_price": "129.99",
-              "error": "inventory_put_error_25097:x"}
+            r = self.run_handle(limit, False)
+        self.assertTrue(r["raised"])
+        self.assertEqual(r["rec"].call_args.kwargs["category"], "出品終了未確認")
+
+    def test_policy_removed_ng_flag_failed_mails(self):
+        # 終了・DB反映はできたが出品不可にできなかった → 要確認メール
+        ip = {"success": False, "db_deleted": True, "end_reason": "eBayポリシー削除", "old_price": "129.99",
+              "error": "inventory_put_error_25097:x", "ng_flag_error": "OperationalError: timeout"}
         r = self.run_handle(ip, True)
         r["mail"].assert_called_once()
-        self.assertIn("IP違反", r["mail"].call_args.args[0])
+        self.assertIn("出品不可にできませんでした", r["mail"].call_args.args[0])
+        self.assertIn("OperationalError: timeout", r["mail"].call_args.args[1])
 
 
 if __name__ == "__main__":

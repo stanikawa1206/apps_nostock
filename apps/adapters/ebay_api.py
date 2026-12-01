@@ -192,7 +192,8 @@ def _app_credentials(account: str) -> Optional[Tuple[str, str]]:
         return None
     return client_id, client_secret
 
-def _fetch_access_token_from_refresh(refresh_token: str, client_id: str, client_secret: str) -> Tuple[Optional[str], Optional[int]]:
+def _request_access_token(refresh_token: str, client_id: str, client_secret: str) -> Tuple[Optional[str], Optional[int], Optional[str]]:
+    """(access_token, expires_in, 失敗の内容)。失敗の内容は "http_<status>:<error>"（成功時は None）。"""
     data = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token
@@ -207,12 +208,23 @@ def _fetch_access_token_from_refresh(refresh_token: str, client_id: str, client_
     )
     if resp.status_code == 200:
         j = resp.json()
-        return j.get("access_token"), int(j.get("expires_in", 0)) or None
+        return j.get("access_token"), int(j.get("expires_in", 0)) or None, None
     else:
         print("❌ TOKEN REFRESH ERROR")
         print("status:", resp.status_code)
         print(resp.text)
-        return None, None
+        return None, None, f"http_{resp.status_code}:{(_safe_json(resp) or {}).get('error') or ''}"[:200]
+
+
+def _fetch_access_token_from_refresh(refresh_token: str, client_id: str, client_secret: str) -> Tuple[Optional[str], Optional[int]]:
+    token, expires_in, _ = _request_access_token(refresh_token, client_id, client_secret)
+    return token, expires_in
+
+
+# アカウントごとの直近のトークン取得失敗の内容（get_access_token_new が None を返した理由。価格更新で一時的な失敗かを見分ける）
+_TOKEN_LAST_ERROR: dict[str, str] = {}
+# 一時的なトークン取得失敗（トークンサーバーの 5xx・429）
+_TOKEN_TRANSIENT_RE = re.compile(r"^http_(5\d\d|429):")
 
 def get_access_token_new(account: str) -> Optional[str]:
     now = time.time()
@@ -224,13 +236,16 @@ def get_access_token_new(account: str) -> Optional[str]:
 
     if not rt:
         print(f"❌ refresh_token が DB にありません: {account}")
+        _TOKEN_LAST_ERROR[account] = "no_refresh_token"
         return None
     credentials = _app_credentials(account)
     if credentials is None:
+        _TOKEN_LAST_ERROR[account] = "no_app_credentials"
         return None
-    token, expires_in = _fetch_access_token_from_refresh(rt, *credentials)
+    token, expires_in, error = _request_access_token(rt, *credentials)
     if not token:
         print("❌ access_token 取得失敗")
+        _TOKEN_LAST_ERROR[account] = error or "no_access_token"
         return None
     _TOKEN_CACHE[account] = {"token": token, "exp": now + (expires_in or 3600)}
     return token
@@ -1478,7 +1493,10 @@ def mark_listing_deleted_if_ended(
     removed_policy = status.get("removed_by_ebay")
     if removed_policy:
         delete_reason = f"eBay削除({removed_policy})"[:100]
-        error_message = (status.get("error") or error_message or "")[:1000] or None
+        # GetItem の削除理由に、削除を見つけた処理のエラー（価格更新の 25097 等）を続けて残す（2026-12-01。
+        # 以前は GetItem の内容だけで、どの処理で見つけたか・元のエラー番号が残らなかった）
+        parts = [p for p in (status.get("error"), f"検知: {error_message}" if error_message else None) if p]
+        error_message = " / ".join(parts)[:1000] or None
 
     conn = get_sql_server_connection()
     try:
@@ -1846,6 +1864,64 @@ def _is_duplicate_listing_failure(error_id, error_message: str) -> bool:
     return error_id == 25002 and "identical items from the same seller" in (error_message or "").lower()
 
 
+# 価格更新の 25097（"This listing has been removed for violating ... policy."）で出品を終了した時の終了理由。
+# 以前は「IP違反」としていたが、実際は電子機器・偽物など知的財産以外のポリシー削除も含む（2026-12-01）。
+# GetItem で eBay の削除理由が取れた場合、DB の削除理由は「eBay削除(<ポリシー名>)」になる（mark_listing_deleted_if_ended）。
+POLICY_REMOVED_END_REASON = "eBayポリシー削除"
+POLICY_REMOVED_DELETE_REASON = "eBayポリシー削除(25097)"
+
+
+def _price_error_message(where: str, error_id, msg: str, res: Dict[str, Any]) -> str:
+    """
+    価格更新(PUT/publish)の失敗を "<where>_error_<errorId>:<message>" にする。
+    25019 は message が共通の定型文（不適切な語・出品やセラーのポリシー違反）で、商品ごとの違反理由や
+    アカウント制限の内容は parameters にしか無いため、説明文と規則名を " / " で続けて残す（2026-12-01。後日の調査用）。
+    """
+    out = f"{where}_error_{error_id}:{msg}"
+    if error_id == ACCOUNT_LISTING_BLOCK_ERROR_ID:
+        details = _extract_error_details(res or {})
+        if details:
+            out += " / " + " / ".join(details)
+    return out
+
+
+def _end_after_policy_removal(account: str, sku: str, error_message: str, old_price_str: str) -> Dict[str, Any]:
+    """
+    25097（eBay がポリシー違反で出品を削除済み）: 同じ商品を再出品しないよう出品不可にし、出品を終了して
+    GetItem で終了を確かめて DB を削除済みにする。出品不可にできなかった場合は ng_flag_error に内容を入れる
+    （呼び出し元が通知する。DB の終了反映は続ける）。
+    """
+    ng_flag_error = None
+    try:
+        conn = get_sql_server_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE trx.vendor_item
+                SET 出品不可flg = 1
+                WHERE vendor_item_id = ?
+            """, (sku,))
+            if cursor.rowcount == 0:
+                ng_flag_error = "trx.vendor_item に該当の行がありません"
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        ng_flag_error = f"{type(e).__name__}: {e}"[:300]
+    if ng_flag_error:
+        print(f"[POLICY_REMOVED_NG_FLAG_FAILED] account={account} sku={sku} {ng_flag_error}", flush=True)
+
+    db_deleted = _delete_listing_after_price_failure(account, sku, error_message, POLICY_REMOVED_DELETE_REASON)
+
+    out = {
+        "success": False, "sku": sku, "error": error_message, "db_deleted": db_deleted,
+        "end_reason": POLICY_REMOVED_END_REASON, "old_price": old_price_str,
+    }
+    if ng_flag_error:
+        out["ng_flag_error"] = ng_flag_error
+    return out
+
+
 def update_ebay_price_rest(
     account: str,
     sku: str,
@@ -1860,9 +1936,20 @@ def update_ebay_price_rest(
     price_str = _to_price_str(new_price_usd)
 
     # 1) token取得
-    token = get_access_token_new(account)
+    # トークンサーバーの 5xx・429・通信エラーは一時的な失敗として再試行に回す（2026-11-30 17:10・17:30 に
+    # HTTP 500 server_error が谷川②・BUZZ② で1回ずつあり、個別の失敗に数えていた。値上げなら即メールになっていた）。
+    # invalid_grant（400）等は従来どおり一時的としない（トークンの再設定が要るため）。
+    try:
+        token = get_access_token_new(account)
+    except requests.exceptions.RequestException as e:
+        return {"success": False, "sku": sku, "error": f"get_token_failed:request_error:{type(e).__name__}",
+                "transient": True}
     if not token:
-        return {"success": False, "sku": sku, "error": "get_token_failed"}
+        reason = _TOKEN_LAST_ERROR.get(account) or ""
+        out = {"success": False, "sku": sku, "error": f"get_token_failed:{reason}" if reason else "get_token_failed"}
+        if _TOKEN_TRANSIENT_RE.match(reason):
+            out["transient"] = True
+        return out
 
     # 2) offer_id取得
     found = _inventory_find_offer_by_sku(token, sku)
@@ -1982,7 +2069,7 @@ def update_ebay_price_rest(
             e = errors[0]
             error_id = e.get("errorId")
             msg = e.get("message", "")
-            error_message = f"inventory_put_error_{error_id}:{msg}"
+            error_message = _price_error_message("inventory_put", error_id, msg, put_res)
         else:
             error_id = None
             error_message = "inventory_put_failed"
@@ -1999,24 +2086,7 @@ def update_ebay_price_rest(
         # 25097 → 削除＋出品不可
         # =========================
         if error_id == 25097:
-            conn = get_sql_server_connection()
-            cursor = conn.cursor()
-
-            cursor.execute("""
-                UPDATE trx.vendor_item
-                SET 出品不可flg = 1
-                WHERE vendor_item_id = ?
-            """, (sku,))
-
-            conn.commit()
-            conn.close()
-
-            db_deleted = _delete_listing_after_price_failure(account, sku, error_message, "IP違反")
-
-            return {
-                "success": False, "sku": sku, "error": error_message, "db_deleted": db_deleted,
-                "end_reason": "IP違反", "old_price": old_price_str,
-            }
+            return _end_after_policy_removal(account, sku, error_message, old_price_str)
 
         # 販売上限・その他のエラーでは、ここでは出品を終了しない。
         # 値上げか値下げかで終了の要否が変わるため、呼び出し元(handle_listing_price_update)で判断する
@@ -2115,7 +2185,7 @@ def update_ebay_price_rest(
             e = errors[0]
             error_id = e.get("errorId")
             msg = e.get("message", "")
-            error_message = f"publish_error_{error_id}:{msg}"
+            error_message = _price_error_message("publish", error_id, msg, pub_res)
         else:
             error_id = None
             error_message = "publish_failed"
@@ -2128,24 +2198,7 @@ def update_ebay_price_rest(
 
         # 25097 → 削除＋出品不可
         if error_id == 25097:
-            conn = get_sql_server_connection()
-            cursor = conn.cursor()
-
-            cursor.execute("""
-                UPDATE trx.vendor_item
-                SET 出品不可flg = 1
-                WHERE vendor_item_id = ?
-            """, (sku,))
-
-            conn.commit()
-            conn.close()
-
-            db_deleted = _delete_listing_after_price_failure(account, sku, error_message, "IP違反")
-
-            return {
-                "success": False, "sku": sku, "error": error_message, "db_deleted": db_deleted,
-                "end_reason": "IP違反", "old_price": old_price_str,
-            }
+            return _end_after_policy_removal(account, sku, error_message, old_price_str)
 
         # その他 → ここでは終了しない（PUT失敗時と同じく呼び出し元で判断する）
         return {

@@ -33,7 +33,7 @@ sw._log_file.close()
 from apps.adapters import rakuma_outage as _ro  # noqa: E402
 _RO_PATCHES = [
     mock.patch.object(_ro, "_current_state", return_value={"paused_until": None, "kind": None, "open": 0}),
-    mock.patch.object(_ro, "_run", return_value=(None, 100, 50)),  # (変更前の期限, 変更後の期限, 今)
+    mock.patch.object(_ro, "_run", return_value=(None, 100, 50, 1, 50)),  # (変更前の期限, 変更後の期限, 今, 開始にしたか, 開始)
 ]
 
 
