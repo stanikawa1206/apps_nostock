@@ -66,6 +66,7 @@ import xml.etree.ElementTree as ET
 
 # 自前ユーティリティ（pyodbc統一）
 from apps.common.utils import get_sql_server_connection, log_listings_change, send_mail
+from apps.common import policy_event
 
 from dotenv import load_dotenv, find_dotenv
 load_dotenv(find_dotenv())
@@ -1527,7 +1528,7 @@ def mark_listing_deleted_if_ended(
                 delete_reason = ?,
                 error_message = ISNULL(?, error_message),
                 error_at = CASE WHEN ? IS NULL THEN error_at ELSE SYSDATETIME() END
-            OUTPUT deleted.listing_id
+            OUTPUT deleted.listing_id, deleted.vendor_name, deleted.vendor_item_id
             WHERE account = ?
               AND listing_id = ?
               AND is_deleted = 0
@@ -1541,6 +1542,26 @@ def mark_listing_deleted_if_ended(
 
     for _ in updated:
         log_listings_change("DELETE", account, listing_id, sku, delete_reason)
+
+    # eBay がポリシー違反で削除した出品を DB に反映した: ポリシー履歴（trx.policy_event）に確定違反として残し、
+    # 同じ出品の価格更新の未解決の行を出品終了で解決にする（2026-12-01。月単位の分析用。処理・通知は変えない）。
+    # 削除済みにした時だけ記録するので、同じ出品を何度確認しても1件になる。
+    if updated and (removed_policy or str(delete_reason).startswith(POLICY_REMOVED_END_REASON)):
+        try:
+            row = updated[0]
+            src = str(error_message or "")
+            policy_event.record(
+                policy_event.CATEGORY_REMOVED, account, row[2] or sku,
+                "25097" if "25097" in src or "25097" in str(delete_reason) else "eBay削除",
+                f"{delete_reason} / {src}" if src else str(delete_reason),
+                result=policy_event.RESULT_REMOVED, vendor_name=row[1],
+                listing_id=listing_id, judgement=policy_event.JUDGE_CONFIRMED, rule_name=removed_policy,
+                resolve=True,
+            )
+            policy_event.resolve_price_ended(account, listing_id, str(delete_reason))
+        except Exception as e:
+            print(f"[POLICY_EVENT] 履歴の記録に失敗（処理は続ける） listing_id={listing_id} {type(e).__name__}: {e}",
+                  flush=True)
 
     print(
         f"[ENDED_CHECK_OK] account={account} listing_id={listing_id} sku={sku} "
@@ -1912,6 +1933,9 @@ def _end_after_policy_removal(account: str, sku: str, error_message: str, old_pr
         print(f"[POLICY_REMOVED_NG_FLAG_FAILED] account={account} sku={sku} {ng_flag_error}", flush=True)
 
     db_deleted = _delete_listing_after_price_failure(account, sku, error_message, POLICY_REMOVED_DELETE_REASON)
+    if db_deleted and ng_flag_error:
+        policy_event.set_result(policy_event.CATEGORY_REMOVED, account, sku,
+                                f"{policy_event.RESULT_REMOVED}・出品不可にできず（{ng_flag_error}）")
 
     out = {
         "success": False, "sku": sku, "error": error_message, "db_deleted": db_deleted,

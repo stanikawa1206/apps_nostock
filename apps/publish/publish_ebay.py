@@ -75,6 +75,7 @@ from apps.adapters.mercari_item_status import (
 from apps.adapters.mercari_item_status import fetch_shops_api_data,fetch_mercari_api_data,_parse_status_from_res,detect_status_from_mercari_shops
 from apps.adapters.rakuma_item_status import parse_detail_rakuma, RakumaItemUnavailableError, is_rakuma_update_too_old
 from apps.adapters import rakuma_outage
+from apps.common import policy_event
 from apps.adapters.rakuma_outage import RakumaHttpError
 from apps.adapters import yahoo_fleamarket as yahoo
 from apps.publish import listing_class
@@ -2206,6 +2207,25 @@ def format_ebay_error_detail(e: ApiHandledError) -> str:
     """出品状況詳細に保存する内容。「コード: メッセージ」に eBay の説明文（parameters）があれば続ける。"""
     return " / ".join([str(e), *e.details])
 
+
+def record_policy_event(acct, vendor_name, sku, e: ApiHandledError, policy, *, preset=None, title_en=None) -> None:
+    """
+    ポリシー関連の出品失敗（25019・説明文の javascript）を trx.policy_event に残す（2026-12-01。月単位の分析用）。
+    ポリシーNG は商品が候補から外れて再試行されないため、記録と同時に解決にする（後で出品不可が外れて
+    再び失敗した場合は新しい1件になる）。アカウント制限の 25019 は候補に戻して再試行されるため未解決のまま残し、
+    その後そのアカウントで出品できた時に毎晩の付け替えで解決にする。記録に失敗しても出品処理は止めない。
+    """
+    is_js = "cannot contain javascript" in (e.message or "").lower()
+    if e.code != 25019 and not is_js:
+        return
+    detail = format_ebay_error_detail(e)
+    code = "javascript" if is_js and e.code != 25019 else str(e.code)
+    policy_event.record(
+        policy_event.CATEGORY_PUBLISH, acct, sku, code, detail,
+        result=policy_event.RESULT_POLICY_NG if policy else policy_event.RESULT_PUBLISH_FAILED,
+        vendor_name=vendor_name, preset=preset, title_en=title_en, resolve=bool(policy),
+    )
+
 def extract_camera_model(title_jp: str, description_jp: str) -> dict:
     """
     デジタルカメラの商品名・説明から日本型番と国際型番を返す。
@@ -2892,6 +2912,12 @@ def post_to_ebay(
 
         rec["listing_head"] = "出品停止(出品制限)"
         rec["listing_detail"] = str(e)
+        policy_event.record(
+            policy_event.CATEGORY_PUBLISH, acct, sku, str(e.code), format_ebay_error_detail(e),
+            result=policy_event.RESULT_ACCOUNT_BLOCKED, vendor_name=vendor_name,
+            judgement=policy_event.JUDGE_ACCOUNT, rule_name=e.block_name,
+            preset=preset, title_en=rec.get("title_en"),
+        )
         rec["processing_by"] = None
         rec["processing_at"] = None
 
@@ -3049,6 +3075,7 @@ def post_to_ebay(
         rec["listing_detail"] = format_ebay_error_detail(e)
         if e.details:
             print(f"   └ 詳細: {' / '.join(e.details)}")
+        record_policy_event(acct, vendor_name, sku, e, policy, preset=preset, title_en=rec.get("title_en"))
 
         upsert_vendor_item(conn, rec)
         writes_since_commit += 1

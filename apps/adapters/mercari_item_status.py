@@ -29,6 +29,7 @@ from apps.adapters.ebay_api import (
 )
 from apps.common.utils import get_sql_server_connection, log_listings_change, send_mail
 from apps.inventory import ops_stats
+from apps.common import policy_event
 
 # ================================
 # 例外定義  
@@ -1018,12 +1019,19 @@ def _clear_price_update_pending(conn, account: str, listing_id: str) -> None:
         cur.execute("""
             UPDATE trx.listings
                SET error_message = NULL, error_at = NULL
+            OUTPUT deleted.error_message
              WHERE account = ?
                AND listing_id = ?
                AND is_deleted = 0
                AND error_message LIKE ?
         """, (account, listing_id, PRICE_PENDING_PREFIX + "%"))
+        cleared = [str(r[0] or "") for r in cur.fetchall()]
     conn.commit()
+    # 25019 で失敗していた出品の価格更新が通った: ポリシー履歴（trx.policy_event）を解消にする（2026-12-01）。
+    # 25019 以外の失敗からの回復では何もしない（通常の価格更新に DB の書き込みを増やさない）。
+    # 記録できなくても、毎晩の付け替え（db_archive_daily）が同じ条件で解消にする。
+    if any("_error_25019:" in m for m in cleared):
+        policy_event.resolve_price_ok(account, listing_id)
 
 def handle_listing_price_update(
     conn,
@@ -1210,6 +1218,14 @@ def handle_listing_price_update(
     else:
         category = "値上げ・要確認"
         mail_info += "出品終了: 未実施（原因を判断できないため出品維持・再試行待ち）\n"
+    if "_error_25019:" in str(error):
+        # ポリシー関連の価格更新失敗を履歴に残す（2026-12-01。月単位の分析用。通知・処理は変えない）。
+        # 同じ出品で失敗が続く間は1件（回数と最後の日時だけ更新）。価格更新が通るか出品が終わると解決にする。
+        policy_event.record(
+            policy_event.CATEGORY_PRICE, account, vendor_item_id, "25019", str(error),
+            result=policy_event.RESULT_PRICE_PENDING + f"（{'値上げ' if is_up else '値下げ'}）",
+            vendor_name=vendor_name, listing_id=listing_id,
+        )
     _record_price_update_pending(
         conn, account, listing_id, vendor_item_id, error, category=category, mail_info=mail_info
     )

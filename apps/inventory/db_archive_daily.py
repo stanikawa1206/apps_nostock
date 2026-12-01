@@ -6,6 +6,8 @@
   2) trx.vendor_item: 古い商品を別DB nostock_archive の trx.vendor_item に移す。
                        1バッチ（既定1,000件）ごとに「アーカイブへ保存 → 本番から削除」を同じトランザクションで行い、
                        件数が合わなければそのバッチを取り消す。
+  3) trx.policy_event: ポリシー履歴の解決の付け替え（出品終了・価格更新の成功・出品の再開）と、
+                       解決から400日より古い行の削除（継続中の行は消さない。apps/common/policy_event.py。2026-12-01）
 
   2:30（--deadline）を過ぎたら次のバッチに入らずに終わり、残りは翌日の実行で続ける。
   失敗したバッチはロールバックするだけなので、そのまま再実行してよい。
@@ -329,6 +331,9 @@ def main() -> int:
         if not a.skip_scrape_job:
             sj = purge_scrape_job(conn, deadline)
         purge_ops_tables(conn)
+        # ポリシー履歴（trx.policy_event）の解決の付け替えと、解決から400日より古い行の削除（継続中は残す。2026-12-01）
+        from apps.common import policy_event
+        policy_event.resolve_and_purge(conn, log)
         if not a.skip_vendor_item:
             vi = archive_vendor_item(conn, a.archive_db, deadline, a.max_rows, a.batch)
             if vi["errors"]:
