@@ -170,9 +170,107 @@ class ListingBlockCheckTest(unittest.TestCase):
     def test_different_title(self):
         self.assertIsNone(lb.check(None, "メルカリ", "m4", "CHANEL シャネル ストール カシミヤ", self.desc))
 
-    def test_errors_do_not_stop(self):
+    def test_errors_hold_the_item(self):
+        # 照合できない時は出品しないが、出品不可にもしない（2026-12-02。以前は None で止めずに出品）
         with mock.patch.object(lb, "_load", side_effect=RuntimeError("db down")):
-            self.assertIsNone(lb.check(None, "メルカリ", "m5", self.title, self.desc))
+            head, reason, cf = lb.check(None, "メルカリ", "m5", self.title, self.desc)
+        self.assertEqual(head, lb.CHECK_FAILED)
+        self.assertIn("db down", reason)
+        self.assertFalse(cf)
+
+
+class ListingBlockReleaseTest(unittest.TestCase):
+    """解除の仕組み（2026-12-02）。SQL の文面と呼び出しの順を確認する（DB には接続しない）。"""
+
+    def test_load_ignores_released(self):
+        self.assertIn("WHERE released_at IS NULL", inspect.getsource(lb._load))
+
+    def test_add_reactivates_released(self):
+        sql = lb.ADD_SQL
+        self.assertIn("t.released_at IS NOT NULL OR", sql)
+        self.assertIn("released_at = NULL", sql)
+        self.assertIn("N'再登録'", sql)
+        # プレースホルダーの数と add() が渡す値の数が合う
+        cur = mock.MagicMock()
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cur
+        with mock.patch.object(lb, "_disabled", return_value=False), mock.patch.object(lb, "_host", return_value="h"):
+            self.assertTrue(lb.add("メルカリ", "m1", "eBay削除(x)", is_counterfeit=True, conn=conn))
+        sql_arg, params = cur.execute.call_args[0]
+        self.assertEqual(sql_arg.count("?"), len(params))
+
+    def test_release_resets_both_in_one_transaction(self):
+        cur = mock.MagicMock()
+        cur.rowcount = 1
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cur
+        r = lb.release(conn, [("メルカリ", "m1"), ("ラクマ", "r1")], "誤判定の解消", by="test")
+        self.assertEqual(r["block"], 2)
+        self.assertEqual(r["vendor_item"], 2)
+        self.assertEqual(conn.commit.call_count, 1)
+        sqls = [c[0][0] for c in cur.execute.call_args_list]
+        self.assertIn("released_at = SYSDATETIME()", sqls[0])
+        self.assertIn("[出品不可flg] = 0", sqls[1])
+        for c in cur.execute.call_args_list:
+            self.assertEqual(c[0][0].count("?"), len(c[0][1]))
+
+    def test_release_keeps_other_ng_and_rolls_back(self):
+        cur = mock.MagicMock()
+        cur.rowcount = 0
+        cur.fetchone.return_value = ("NG(危険素材)", 1)
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cur
+        r = lb.release(conn, [("メルカリ", "m1")], "x", by="test")
+        self.assertEqual(r["skipped"], [("メルカリ", "m1", "NG(危険素材)", 1)])
+        cur.execute.side_effect = RuntimeError("db")
+        with self.assertRaises(RuntimeError):
+            lb.release(conn, [("メルカリ", "m1")], "x", by="test")
+        conn.rollback.assert_called_once()
+
+    def test_release_block_only(self):
+        cur = mock.MagicMock()
+        cur.rowcount = 1
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cur
+        r = lb.release(conn, [("メルカリ", "m1")], "x", by="test", reset_vendor_item=False)
+        self.assertEqual((r["block"], r["vendor_item"]), (1, 0))
+        self.assertEqual(cur.execute.call_count, 1)
+
+    def test_sync_sources(self):
+        labels = [l for l, _ in lb.SYNC_SQLS]
+        self.assertEqual(labels, ["policy_event", "listings", "vendor_item", "再登録(policy_event)", "再登録(listings)"])
+        sqls = dict(lb.SYNC_SQLS)
+        # 解除した行も登録済みとして扱う（NOT EXISTS は released_at を見ない）
+        for k in ("policy_event", "listings", "vendor_item"):
+            self.assertIn("NOT EXISTS (SELECT 1 FROM trx.listing_block b", sqls[k])
+            self.assertNotIn("released_at", sqls[k])
+        # trx.listings の eBay ポリシー削除関連の終了理由
+        for w in ("eBay削除(%", "eBayポリシー削除%", "N'IP違反'", "偽物疑い(手動終了)%"):
+            self.assertIn(w, sqls["listings"])
+        # 違反ではないポリシーNG は取り込まない
+        self.assertIn("v.[出品状況] = N'ポリシーNG' AND", sqls["vendor_item"])
+        # 解除より後の新しい違反だけ再登録
+        for k in ("再登録(policy_event)", "再登録(listings)"):
+            self.assertIn("b.released_at IS NOT NULL AND x.", sqls[k])
+            self.assertIn("> b.released_at", sqls[k])
+
+    def test_policy_detail_rule(self):
+        import re as _re
+        # SQL の LIKE と同じ判定を Python で再現して、12/02 の実データの理由を分類する
+        def is_policy(d):
+            d = d or ""
+            return (d.strip() == "" or "25019" in d or "cannot be listed or modified" in d.lower()
+                    or "javascr" in d.lower())
+        self.assertIn("cannot be listed or modified", lb.POLICY_DETAIL_SQL)
+        self.assertTrue(is_policy(""))
+        self.assertTrue(is_policy("Cannot revise listing. The item cannot be listed or modified. "))
+        self.assertTrue(is_policy("A user error has occurred. Your listing cannot contain javascript"))
+        for d in ("rating_count=33 < threshold=50", "A user error has occurred. The item specific Game is missing.",
+                  "'Page' object has no attribute 'wait_for_response'", "allow_new_items != 1",
+                  "Listing limit (publish): 25002 A user error has occurred.", "最新価格:8000 (Range:14680-56195)"):
+            self.assertFalse(is_policy(d), d)
+        self.assertTrue(_re.search(r"SUBSTRING\(b\.reason, 9, 300\)", lb.NON_POLICY_BLOCK_WHERE))
+        self.assertEqual(len("ポリシーNG: "), 8)
 
 
 class PolicyEventRoutingTest(unittest.TestCase):
@@ -226,7 +324,15 @@ class IntegrationSourceTest(unittest.TestCase):
         i_cf = src.index("cf_reason = counterfeit_reason")
         i_en = src.index('brand_check.other_model_reason(title_en_now')
         i_desc = src.index("generate_ebay_description(")
+        i_nov = src.index("novelty_reason(jp_title, desc_jp, category_group)")
         self.assertLess(i_block, i_jp)
+        self.assertLess(i_nov, i_tr)      # ノベルティも翻訳の前
+        self.assertIn('"NG(ノベルティ)"', src[i_nov:i_nov + 300])
+        # 照合の失敗は出品せず、出品不可にもしない（_precheck_ng より前に返す）
+        i_fail = src.index("blk[0] == listing_block.CHECK_FAILED")
+        self.assertLess(i_fail, src.index("_precheck_ng(conn, rec, vendor_name, sku, preset, account, blk_head"))
+        self.assertNotIn("upsert_vendor_item", src[i_fail:src.index("if blk:", i_fail)])
+        self.assertNotIn("release_vendor_item", src[i_fail:src.index("if blk:", i_fail)])
         self.assertLess(i_jp, i_tr)       # 日本語の判定は翻訳の前（翻訳の費用をかけない）
         self.assertLess(i_cf, i_en)
         self.assertLess(i_en, i_desc)     # 英語タイトルの判定は説明文の生成の前

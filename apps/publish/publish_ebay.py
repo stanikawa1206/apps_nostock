@@ -86,6 +86,7 @@ from apps.publish.material_check import (
 from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en
 from apps.publish import card_listing_check
 from apps.publish import brand_check
+from apps.publish.novelty_check import novelty_reason
 from apps.common import listing_block
 from datetime import datetime
 
@@ -1639,6 +1640,12 @@ def heavy_check_detail(
     # vendor_item の整理で出品不可flg が消えた SKU と、eBay が偽物関連で削除した商品を別の仕入先から出すのを止める。
     blk = listing_block.check(conn, vendor_name, sku, rec.get("title_jp") or "", rec.get("description") or "",
                               rec.get("images") or [])
+    if blk and blk[0] == listing_block.CHECK_FAILED:
+        # 照合できなかった（DB の障害等）。出品不可が確定したわけではないので、出品状況・出品不可flg は書かずに
+        # 出品しない。確保した候補（processing_at）はそのまま残すので、当日は取り直さず、翌日 3:00 のロック解除の後に
+        # もう一度照合する（2026-12-02 ユーザー指示。以前は止めずに出品していた）。
+        print(f"  └─ [SKIP] {blk[1][:200]}（次回以降に再照合）", flush=True)
+        return None, debug_unavailable_dump, writes_since_commit, 0, 0
     if blk:
         blk_head, blk_reason, blk_cf = blk
         return _precheck_ng(conn, rec, vendor_name, sku, preset, account, blk_head, blk_reason,
@@ -2037,6 +2044,14 @@ def heavy_check_detail(
             )
 
             return None, debug_unavailable_dump, writes_since_commit, 1, 0   
+
+    # === 5.8) ノベルティ・非売品（2026-12-02 apps/publish/novelty_check.py。全アカウント・全仕入先） ===
+    # ブランド公式の物・付属品だけがノベルティの物も出品しない。出品不可flg=1 にして、出品前除外として記録する
+    # （eBay の違反ではないので trx.listing_block には入れない）。
+    nov_reason = novelty_reason(jp_title, desc_jp, category_group)
+    if nov_reason:
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ノベルティ)", nov_reason,
+                            "ノベルティ", debug_unavailable_dump, writes_since_commit)
 
     # === 5.9) 日本語の商品名: 他社モデル名（腕時計）・ブランド不一致（2026-12-02 apps/publish/brand_check.py） ===
     # 翻訳の前に止める（翻訳の費用をかけない）。英語タイトルは翻訳の後（6.1）で同じ判定をする。
