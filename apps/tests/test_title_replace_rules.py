@@ -17,7 +17,7 @@ from unittest import mock
 from apps.publish import publish_ebay as pe
 
 # 2026-11-03 時点の mst.title_replace_rules（rule_id 順）
-DB_RULES = [
+DB_RULES = [(pat, rep, None) for pat, rep in [
     ("★", ""), ("Regular price: 120,000", ""), ("Super beautiful condition", "Excellent"),
     ("Extremely beautiful condition", "Excellent"), ("Like new", "Excellent"), ("[Like new]", "Excellent"),
     ("[Almost New]", "Excellent"), ("Almost New", "Excellent"), ("Unused grade", "Excellent"),
@@ -25,6 +25,9 @@ DB_RULES = [
     ("since1854/", "Since 1854"), ("Emprent", "Empreinte"), ("Emprete", "Empreinte"), ("Emprene", "Empreinte"),
     ("Emplant", "Empreinte"), ("Portefeuille Sara", "Portefeuille Sarah"), ("IC installed", ""),
     ("IC*Vuitton", "Louis Vuitton"),
+]] + [
+    # 2026-12-02 トレカ単品（183454）だけ。英語タイトルの Unopened で eBay が複数枚と判断して拒否していた
+    ("Unopened Item", "", "183454"), ("Unopened", "", "183454"),
 ]
 
 
@@ -98,13 +101,48 @@ class FinalizeTitleTest(unittest.TestCase):
             self.assertEqual(pe.finalize_title_en("★Like New★ Wallet"), "Excellent Wallet")
 
 
+class CategoryRuleTest(unittest.TestCase):
+    """カテゴリー指定のルール（2026-12-02 トレカ単品 183454 の Unopened 削除）。"""
+    def setUp(self):
+        p = mock.patch.object(pe, "TITLE_RULES", list(DB_RULES))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_unopened_removed_only_for_183454(self):
+        f = pe.finalize_title_en
+        self.assertEqual(f("Black Magician PSEC-JP002 Unopened", "", "183454"), "Black Magician PSEC-JP002")
+        self.assertEqual(f("Raichu PROMO 058/ADV-P Meiji Unopened Item", "", "183454"), "Raichu PROMO 058/ADV-P Meiji")
+        self.assertEqual(f("Unopened Celebi PROMO P - ePromo042/P Stamp Rally", "", "183454"),
+                         "Celebi PROMO P - ePromo042/P Stamp Rally")
+        # ほかのカテゴリー・カテゴリー不明では消さない
+        self.assertEqual(f("SEIKO Watch Unopened Box", "", "31387"), "SEIKO Watch Unopened Box")
+        self.assertEqual(f("SEIKO Watch Unopened Box"), "SEIKO Watch Unopened Box")
+
+    def test_separators_tidied_only_when_scoped_rule_applied(self):
+        f = pe.finalize_title_en
+        self.assertEqual(f("Yu-Gi-Oh Chaos Emperor Dragon - Envoy of the End - Unopened", "", "183454"),
+                         "Yu-Gi-Oh Chaos Emperor Dragon - Envoy of the End")
+        self.assertEqual(f("New, unopened, Poképark, Gombe, Promo 040/PCG-P", "", "183454"),
+                         "New, Poképark, Gombe, Promo 040/PCG-P")
+        self.assertEqual(f("Unopened, Free Shipping Deck Shield", "", "183454"), "Free Shipping Deck Shield")
+        self.assertEqual(f("Pikachu (Unopened) 001/SV-P", "", "183454"), "Pikachu 001/SV-P")
+        # カテゴリー指定のルールが当たらなければ区切りは従来どおり（他カテゴリーの結果を変えない）
+        self.assertEqual(f("Envoy of the End -", "", "183454"), "Envoy of the End -")
+        self.assertEqual(f("Chanel Wallet - Unopened -", "", "1234"), "Chanel Wallet - Unopened -")
+
+    def test_word_boundary(self):
+        self.assertEqual(pe.finalize_title_en("Unopenedness Card", "", "183454"), "Unopenedness Card")
+
+
 class LoadRulesTest(unittest.TestCase):
     def test_load_title_rules(self):
         cur = mock.MagicMock()
-        cur.fetchall.return_value = [(1, " ★ ", None), (5, "Like new", "Excellent"), (9, "  ", "x")]
+        cur.fetchall.return_value = [(1, " ★ ", None, None), (5, "Like new", "Excellent", None), (9, "  ", "x", None),
+                                     (21, "Unopened", None, " 183454 ")]
         conn = mock.MagicMock()
         conn.cursor.return_value.__enter__.return_value = cur
-        self.assertEqual(pe.load_title_rules(conn), [("★", ""), ("Like new", "Excellent")])
+        self.assertEqual(pe.load_title_rules(conn),
+                         [("★", "", None), ("Like new", "Excellent", None), ("Unopened", "", "183454")])
 
     def test_main_loads_rules(self):
         # main() が起動時に TITLE_RULES を読み込むこと（2026-02-20 に抜けていた行）
@@ -119,8 +157,8 @@ class CallSitesTest(unittest.TestCase):
     def test_both_paths_use_finalize(self):
         import inspect
         src = inspect.getsource(pe)
-        self.assertIn("finalize_title_en(adjust_title_materials(existing_en, material_result), jp_title), material_label_keys))", src)
-        self.assertIn("title_en = finalize_title_en(adjust_title_materials(title_en_post, material_result), jp_title)", src)
+        self.assertIn("finalize_title_en(adjust_title_materials(existing_en, material_result), jp_title, category_id_ebay)", src)
+        self.assertIn("title_en = finalize_title_en(adjust_title_materials(title_en_post, material_result), jp_title, category_id_ebay)", src)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,66 @@ class NotSingleTest(unittest.TestCase):
             self.assertIsNone(ng("メルカリ", t), t)
 
 
+class AttrSingleTitleTest(unittest.TestCase):
+    """2026-12-02 種別=シングルカード 1枚 でも明らかに単品ではないタイトルは NG。例は eBay に拒否された・出品できた実際のタイトル。"""
+    SINGLE = attrs(種別="シングルカード 1枚")
+
+    def test_clearly_multi_is_ng(self):
+        for t in ["PSA10 ブラック・マジシャン・ガール 711E-JP002 遊戯王　7枚",
+                  "【PSA10】青眼の白龍 浮世絵 25th ブルーアイズホワイトドラゴン 2枚",
+                  "日版 遊戯王OCG青眼の白龍ブルーアイズホワイトドラゴンSE(カラー)おまけ2枚",
+                  "遊戯王 ULTIMATE KAIBA 新品未開封　ダンボール　海馬セット",
+                  "遊戯王　ブラックマジシャンガール　wcs2026 デュエルセット　未開封",
+                  "遊戯王　械刀婪魔皇断/ゴルディオンシュナイダー　シークレット　２枚",
+                  "遊戯王 オシリスの天空龍 25th vジャンプ 応募者サービス 未開封 1パック",
+                  "未開封 シュリンク付き プレミアムパック 25th 決闘者伝説 遊戯王 デュエルモンスターズ",
+                  "J077[PK]Y8961(カード) 遊戯王　LIMITED　EDITION　5　未開封　パック 新品、未使用 11/19出品",
+                  "遊戯王 gtP.9 ゲートボール 汎用 EX 全ゴールドレア まとめ セット 全26種",
+                  "ポケモンカード　ニンジャスピナー　m4 AR コンプリート12類セット",
+                  "遊戯王OCG デュエルモンスターズ ストラクチャーデッキ パワー・オブ・フェローズ"]:
+            r = ng("メルカリ", t, self.SINGLE)
+            self.assertIsNotNone(r, t)
+            self.assertEqual(r[0], cc.NG_HEAD_NOT_SINGLE, t)
+            self.assertIn("種別=シングルカード 1枚", r[1])
+
+    def test_unopened_single_promo_passes(self):
+        # 未開封だけでは止めない（eBay に拒否された未開封の単品プロモ。英語タイトルの Unopened はタイトル置換で消す）
+        for t in ["ブラック・マジシャン PSEC-JP002 未開封",
+                  "遊戯王 ブラック・マジシャン・ガール WCS2026 未開封 5つ目",
+                  "超希少 YCS2026 プロモ 神の宣告 未開封 遊戯王",
+                  "未開封　希少　セレビィ PROMO P - eプロモ042/P スタンプラリー",
+                  "ブラックマジシャンガール dvd未開封",
+                  "【未開封】処刑人マキュラ",
+                  "[SV-P]未開封ビクティニ【No mark】271/SV-P ITE7TOOBQ9IQ"]:
+            self.assertIsNone(ng("メルカリ", t, self.SINGLE), t)
+
+    def test_single_card_product_names_pass(self):
+        # 出品できた単品のタイトル（発行枚数・収録商品名・引退品・まとめ買い割引）
+        for t in ["【世界244枚】ミニリュウ ● 第1弾基本拡張パック 031/128",
+                  "【アンリミ】ポケカ ホウオウ LEGEND レジェンド 5000枚限定 懸賞品",
+                  "ポケモンカード ピカチュウV 25th ゴールデンボックス 001/015",
+                  "リザードン スターターパック 012/029",
+                  "ロッシのホエルコ 劇場限定VSパック 005/018",
+                  "レックウザex 構築済みスターター レックウザデッキ 008/015 11s",
+                  "ウッウ：見返り美人・月に雁セット PROMO S-Pプロモカード 226/S-P",
+                  "ポケカ ゼクロム SR BW1 ホワイトコレクション 055/053 引退品",
+                  "まとめ買い割引有り★ アンズ SR SM9a ナイトユニゾン 062/055",
+                  "セネトの啓示者－ネフェルタリ アジア版 PSE DBGV-JP001 デッキビルドパック - グロリアス・ヴィクターズ - 遊戯王OCG",
+                  "【YAS3】 英語 青眼の白龍 ブルーアイズホワイトドラゴン / 遊戯王 オリジナル アートワーク デュエルセット 海馬瀬人",
+                  "【状態ランクA】ピカチュウ 《25th》 (ミラー) {003/015} [S8a-G/25th ANNIVERSARY GOLDEN BOX] [SS] 1枚"]:
+            self.assertIsNone(ng("メルカリshops", t, self.SINGLE), t)
+
+    def test_fullwidth_digits_without_kind_attr(self):
+        # 全角数字も半角と同じに判定する（属性なしの判定も NFKC で判定する）
+        self.assertEqual(ng("メルカリshops", "B・L・A・C・Kパルフェ　ブラックパルフェ　遊戯王 ３枚 Vジャンプ")[0], cc.NG_HEAD_NOT_SINGLE)
+        self.assertEqual(ng("メルカリshops", "遊戯王 ＢＯＸ")[0], cc.NG_HEAD_NOT_SINGLE)
+
+    def test_title_itself_not_changed(self):
+        t = "遊戯王　ブラック・マジシャン　３枚"
+        ng("メルカリ", t, self.SINGLE)
+        self.assertEqual(t, "遊戯王　ブラック・マジシャン　３枚")
+
+
 class GradeTest(unittest.TestCase):
 
     def test_mercari_parsable_grade_passes(self):

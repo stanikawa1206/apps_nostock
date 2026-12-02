@@ -202,7 +202,7 @@ SCHEMA_SQL = [
     """CREATE TABLE mst.presets_categories (category_id INT NOT NULL, vendor_group NVARCHAR(50) NOT NULL,
         brand_id INT NOT NULL DEFAULT 0, is_collectibles BIT, PRIMARY KEY (category_id, vendor_group, brand_id))""",
     # main() が起動時に読み込む（2026-11-03 にタイトル置換ルールの読み込みを復活）
-    "CREATE TABLE mst.title_replace_rules (rule_id INT NOT NULL PRIMARY KEY, pattern NVARCHAR(200), replacement NVARCHAR(200))",
+    "CREATE TABLE mst.title_replace_rules (rule_id INT NOT NULL PRIMARY KEY, pattern NVARCHAR(200), replacement NVARCHAR(200), category_id_ebay NVARCHAR(50))",
     # LIMIT 対応（make_listing_space）・定期削除（delete_ebay_daily）が読む eBay の出品中一覧（2026-11-18。本番と同じ列）
     "CREATE SCHEMA ext",
     """CREATE TABLE ext.ebay_active_download (account NVARCHAR(100), vendor_item_id NVARCHAR(200), title_en NVARCHAR(510),

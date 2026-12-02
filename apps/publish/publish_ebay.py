@@ -814,23 +814,26 @@ def _truncate_for_db(s: str, limit: int) -> str:
     return s if len(s) <= limit else s[:max(0, limit-1)] + "…"
 
 # ===== タイトルルール / 文字列補助 =====
-TITLE_RULES: List[Tuple[str, str]] = []
+# (pattern, replacement, category_id_ebay)。category_id_ebay が None のルールは全カテゴリー、
+# 値があるルールはその eBay カテゴリーの出品だけに適用する（2026-12-02 列を追加。トレカ単品 183454 の Unopened 削除）。
+TITLE_RULES: List[Tuple[str, str, Optional[str]]] = []
 
-def load_title_rules(conn) -> List[Tuple[str, str]]:
+def load_title_rules(conn) -> List[Tuple[str, str, Optional[str]]]:
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT rule_id, pattern, replacement
+            SELECT rule_id, pattern, replacement, category_id_ebay
               FROM mst.title_replace_rules
              WHERE pattern IS NOT NULL AND LTRIM(RTRIM(pattern)) <> N''
              ORDER BY rule_id
         """)
         rows = cur.fetchall()
-    rules: List[Tuple[str, str]] = []
-    for _id, pat, rep in rows:
+    rules: List[Tuple[str, str, Optional[str]]] = []
+    for _id, pat, rep, cat in rows:
         pat = (pat or "").strip()
         rep = (rep or "")
+        cat = (cat or "").strip() or None
         if pat:
-            rules.append((pat, rep))
+            rules.append((pat, rep, cat))
     return rules
 
 def clean_for_ebay(text: str) -> str:
@@ -856,12 +859,30 @@ def _replace_literal_ignorecase(text: str, old: str, new: str) -> str:
     pattern = re.compile(head + re.escape(old) + tail, flags=re.IGNORECASE)
     return pattern.sub(lambda _m: new, text)
 
-def apply_title_rules_literal_ci(title_en: str, rules: List[Tuple[str, str]]) -> str:
-    s = title_en or ""
-    for pat, rep in rules:
-        s = _replace_literal_ignorecase(s, pat, rep)
+def _tidy_after_word_removal(s: str) -> str:
+    """語を消した後に残る区切りを整える（"A, , B" → "A, B"、先頭・末尾の , - / : と空の括弧を消す）。"""
+    s = re.sub(r"\(\s*\)|\[\s*\]|【\s*】", " ", s)
+    s = re.sub(r",\s*(?:,\s*)+", ", ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    return s
+    s = re.sub(r"^(?:[,/:\-]\s*)+|(?:\s*[,/:\-])+$", "", s)
+    return s.strip()
+
+def apply_title_rules_literal_ci(title_en: str, rules, category_id_ebay: Optional[str] = None) -> str:
+    """
+    title_replace_rules を順に適用する。カテゴリー指定のあるルールは category_id_ebay が一致する時だけ。
+    カテゴリー指定のルールで変わった時だけ、消した語の前後に残る区切りを整える（全カテゴリーのルールの結果は従来どおり）。
+    """
+    s = title_en or ""
+    scoped_changed = False
+    for pat, rep, cat in rules:
+        if cat is None:
+            s = _replace_literal_ignorecase(s, pat, rep)
+        elif cat == (category_id_ebay or ""):
+            t = _replace_literal_ignorecase(s, pat, rep)
+            scoped_changed = scoped_changed or t != s
+            s = t
+    s = re.sub(r"\s+", " ", s).strip()
+    return _tidy_after_word_removal(s) if scoped_changed else s
 
 # eBay がタイトルで拒否する表現（25019 / 2026-11-03 調査で、成功した出品には1件も無かったもの）。
 #  - "like new" 系（LP_KWS_LikeNew）: 新品の検索結果に出る表現として禁止。"Excellent" に置き換える
@@ -891,17 +912,17 @@ def sanitize_title_policy_words(title: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r" ([,.;:!?])", r"\1", s)
 
-def finalize_title_en(title_en: str, title_jp: str = "") -> str:
+def finalize_title_en(title_en: str, title_jp: str = "", category_id_ebay: Optional[str] = None) -> str:
     """
     出品に使う英語タイトルの最終整形。新しく翻訳したタイトルにも、DB に保存済みのタイトルにも適用する。
       0) 素材を表す Fake を Faux / Simulated にする（Fake Pearl → Faux Pearl。2026-11-08 偽物ポリシー対策）
       1) eBay が拒否する表現・記号の除去（sanitize_title_policy_words。記号は空白に置き換えて単語がくっつかないようにする）
-      2) mst.title_replace_rules（TITLE_RULES。main() の起動時に読み込む）
+      2) mst.title_replace_rules（TITLE_RULES。main() の起動時に読み込む。category_id_ebay 指定のルールはそのカテゴリーだけ）
       3) 80文字に収める
     """
     s = fix_faux_material_en(title_en or "", title_jp)
     s = sanitize_title_policy_words(s)
-    s = apply_title_rules_literal_ci(s, TITLE_RULES)
+    s = apply_title_rules_literal_ci(s, TITLE_RULES, category_id_ebay)
     return smart_truncate80(s)
 
 def shipping_usd_from_jpy(jpy: int, usd_jpy_rate: float) -> str:
@@ -1984,7 +2005,8 @@ def heavy_check_detail(
     if existing_en:
         # 保存済みのタイトルにも置換ルールと禁止表現の除去を出品時に適用する（結果は upsert で DB にも残る）
         rec["title_en"] = clean_for_ebay(ensure_title_labels(
-            finalize_title_en(adjust_title_materials(existing_en, material_result), jp_title), material_label_keys))
+            finalize_title_en(adjust_title_materials(existing_en, material_result), jp_title, category_id_ebay),
+            material_label_keys))
     else:
         expected_brand_en = default_brand_en
         title_en_raw = translate_to_english(
@@ -2002,7 +2024,7 @@ def heavy_check_detail(
             return None, debug_unavailable_dump, writes_since_commit, 0, 1
 
         title_en_post = postprocess_title(rec.get("title_jp") or "", rec.get("description") or "", title_en_raw)
-        title_en = finalize_title_en(adjust_title_materials(title_en_post, material_result), jp_title)
+        title_en = finalize_title_en(adjust_title_materials(title_en_post, material_result), jp_title, category_id_ebay)
         rec["title_en"] = clean_for_ebay(ensure_title_labels(title_en, material_label_keys))
 
     # === 6.1) 偽ブランド品の疑い（2026-11-08 apps/publish/counterfeit_check.py） ===
