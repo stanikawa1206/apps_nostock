@@ -19,6 +19,7 @@
   - NG   : 出品しない（出品状況 NG(危険素材)）
   - HOLD : 判断不能・AIエラー・記載の矛盾・輸入申告が必要・使用歴不明（出品状況 保留(素材確認)）
   - OK   : 規制素材の語が無い、STYLE だけ、AI が全て対象外と高確信度で判定、中古のラビット毛皮
+           （象牙だけは STYLE・記載のみでも NG。2026-12-03）
   一次の REAL は AI が対象外と答えても覆らない（AI は UNKNOWN の時だけ呼ぶ）。
 
 判定結果は trx.material_check に保存し、同じ文面の商品は再判定しない（AI を呼ばない）。
@@ -48,7 +49,9 @@ _FUR_RX = (
     r"キーホルダー|キーリング|ブレス|バングル|ブローチ|ピアス|イヤ|カフ|ジャケット|カラー|トリム|ポーチ)"
 )
 MATERIALS: List[Tuple[str, str, str]] = [
-    ("象牙", "NG", r"象牙(?!ヤシ|椰子|色)|ぞうげ|マンモス(?:の)?牙|セイウチ(?:の)?牙"),
+    # 2026-12-03: 象牙の牙・製品の言い方を追加。「象牙色・象牙カラー」（色）・象牙ヤシ・象牙の塔・象牙海岸は対象外
+    ("象牙", "NG", r"象牙(?!ヤシ|椰子|色|カラー|の塔|海岸)|ぞうげ|マンモス(?:の)?牙|セイウチ(?:の)?牙|"
+                   r"(?:象|ぞう)の牙|(?:ゾウ|カバ|イッカク)の?牙|牙彫|(?:本|天然)アイボリー|アイボリー(?=[ 　]*(?:製|彫))"),
     ("べっ甲", "NG", r"べっ甲|鼈甲|べっこう|ベッコウ|タイマイ|トータス"),
     ("サンゴ", "NG", r"珊瑚(?!礁)|さんご(?!しょう)|サンゴ(?!礁)"),
     ("鯨", "NG", r"鯨(?:の)?(?:髭|ひげ|骨|歯)|クジラ(?:の)?(?:髭|ひげ|骨|歯)"),
@@ -347,6 +350,13 @@ def judge_stage1(hits: Sequence[Hit], usage: str = "UNKNOWN") -> Tuple[str, str]
             else:
                 decisions.append(("OK", "毛皮: フェイク・柄のみ"))
             continue
+        if mat == "象牙":
+            # 2026-12-03: 象牙は本物・象牙モチーフ/調/風・模造象牙・記載のみのどれでも出品しない（色の象牙色は語の段階で対象外）。
+            # 柄・模造でも英語にすると "Ivory Motif" 等になり、eBay の象牙の規制に当たる。AI で対象外にもしない
+            h = real[0] if real else hs[0]
+            what = "本物の記載" if real else ("象牙風・模造の記載" if "STYLE" in kinds else "象牙の記載")
+            decisions.append(("NG", f"{mat}: {what} {h.context}"))
+            continue
         if real and "STYLE" in kinds:
             # 例: タイトルは「型押し クロコ」、説明文は「クロコのレザーベルト」。本物とも柄とも決められないので保留
             decisions.append(("HOLD", f"{mat}: 本物と型押し・柄の記載が矛盾 {real[0].context}"))
@@ -578,6 +588,8 @@ def check_material_with_cache(conn, vendor_name: str, vendor_item_id: str, title
         return MaterialCheckResult("OK", 0, "", [])
     thash = text_hash(build_text(title_jp, description, attributes))
     cached = load_cached(conn, vendor_name, vendor_item_id, thash)
+    if cached is not None and cached.result != "NG" and cached.stage != 9 and any(h.material == "象牙" for h in hits):
+        cached = None  # 2026-12-03 以前に象牙モチーフ等を OK・AI判定とした結果は使わない（象牙は判定し直す）
     if cached is not None:
         cached.hits = hits
         if any(h.material == "毛皮" for h in hits):
@@ -596,7 +608,7 @@ def check_material_with_cache(conn, vendor_name: str, vendor_item_id: str, title
 #   - 日本語に記載が無いのに「〇〇 Leather/Skin」とある誤訳: 素材名を消す（例: Elephant Leather → Leather）
 #   - 出品可の本物の動物素材: 英語タイトルに動物名を入れ、説明文に素材・学名・毛皮の原産国を書く
 #     （eBay 動物製品ポリシーは種の明記、米国の毛皮製品表示法は動物名と原産国の表示を求める）
-#   - 象牙(Ivory) は色名のため変更しない
+#   - 象牙(Ivory) の色名は apps/publish/ivory_check.py で Cream に言い換える（2026-12-03）
 # ------------------------------------------------------------------
 _EN_WORDS = [
     (r"Crocodile|Croc|Alligator|Caiman", "ワニ"),

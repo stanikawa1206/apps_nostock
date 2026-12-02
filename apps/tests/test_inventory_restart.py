@@ -13,7 +13,8 @@ from unittest import mock
 
 from apps.inventory import inventory_restart as ir
 
-T0 = datetime(2026, 12, 2, 20, 0, 0)
+# 要求の時刻は実行時刻の2時間前にする（固定の日時だと、日がたつと「要求から10時間」のメールが出てテストが失敗する）
+T0 = datetime.now().replace(microsecond=0) - timedelta(hours=2)
 
 
 def iso(dt):

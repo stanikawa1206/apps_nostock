@@ -87,6 +87,7 @@ from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material
 from apps.publish import card_listing_check
 from apps.publish import brand_check
 from apps.publish.novelty_check import novelty_reason
+from apps.publish import ivory_check
 from apps.common import listing_block
 from datetime import datetime
 
@@ -890,7 +891,7 @@ def apply_title_rules_literal_ci(title_en: str, rules, category_id_ebay: Optiona
 # eBay がタイトルで拒否する表現（25019 / 2026-11-03 調査で、成功した出品には1件も無かったもの）。
 #  - "like new" 系（LP_KWS_LikeNew）: 新品の検索結果に出る表現として禁止。"Excellent" に置き換える
 #  - ★・ハート・絵文字などの装飾記号（LP_SNB_CutsieCharacters）: 削除する
-# ×・【】・°・℃・® など意味のある記号は残す。Ivory（色名）はここでは扱わない。
+# ×・【】・°・℃・® など意味のある記号は残す。Ivory（色名）はここでは扱わない（heavy_check_detail の 6.9 で言い換える）。
 _TITLE_LIKE_NEW_RE = re.compile(
     r"[\[\(\u3010]?\s*\b(?:like|almost|near(?:ly)?)[\s\-]*new\b\s*[\]\)\u3011]?",  # [ ( 【 で囲まれていれば囲みごと
     flags=re.IGNORECASE,
@@ -919,11 +920,13 @@ def finalize_title_en(title_en: str, title_jp: str = "", category_id_ebay: Optio
     """
     出品に使う英語タイトルの最終整形。新しく翻訳したタイトルにも、DB に保存済みのタイトルにも適用する。
       0) 素材を表す Fake を Faux / Simulated にする（Fake Pearl → Faux Pearl。2026-11-08 偽物ポリシー対策）
+         GUCCI の Marmont（マーモント・マンモート）の誤訳 Mammoth を Marmont にする（2026-12-03）
       1) eBay が拒否する表現・記号の除去（sanitize_title_policy_words。記号は空白に置き換えて単語がくっつかないようにする）
       2) mst.title_replace_rules（TITLE_RULES。main() の起動時に読み込む。category_id_ebay 指定のルールはそのカテゴリーだけ）
       3) 80文字に収める
     """
     s = fix_faux_material_en(title_en or "", title_jp)
+    s = ivory_check.fix_marmont(s, title_jp)
     s = sanitize_title_policy_words(s)
     s = apply_title_rules_literal_ci(s, TITLE_RULES, category_id_ebay)
     return smart_truncate80(s)
@@ -1983,6 +1986,10 @@ def heavy_check_detail(
             f"{' (前回の判定)' if material_result.cached else ''} {material_result.reason[:150]}",
             flush=True,
         )
+    if material_result.result == "NG" and "象牙" in material_result.materials:
+        # 象牙（本物・象牙モチーフ/調/風・模造象牙。2026-12-03）は出品不可flg=1 にし、出品前除外として trx.policy_event に残す
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(危険素材)", material_result.reason,
+                            "象牙", debug_unavailable_dump, writes_since_commit)
     if material_result.result in ("NG", "HOLD"):
         rec["listing_head"] = "NG(危険素材)" if material_result.result == "NG" else "保留(素材確認)"
         rec["listing_detail"] = material_result.reason
@@ -2199,6 +2206,7 @@ def heavy_check_detail(
                 model_us=_model_us_desc,
             )
             desc_en = fix_faux_material_en(clean_for_ebay(desc_en_raw))  # 説明文の Fake Pearl 等も Faux に
+            desc_en = ivory_check.fix_marmont(desc_en, jp_title, desc_jp)  # GG Mammoth → GG Marmont（誤訳）
         except Exception as e:
             print(f"[WARN] description_gen_failed SKU={sku}: {e}")
 
@@ -2211,6 +2219,20 @@ def heavy_check_detail(
     if material_label_keys:
         # 動物素材の種と毛皮の原産国（eBay 動物製品ポリシー・米国の毛皮製品表示法）
         desc_en = desc_en.rstrip() + "\n\n" + description_material_note(material_label_keys)
+
+    # === 6.9) 象牙（2026-12-03 apps/publish/ivory_check.py。全アカウント・全仕入先・全カテゴリー） ===
+    # 日本語の象牙は 4.9 で止めてある。ここでは翻訳後の英語タイトル・説明文の規制素材の表現（Carved Ivory・Mammoth Ivory・
+    # Walrus Tusk・Ivory Netsuke 等）を、言い換えの前に判定して出品しない。通った商品だけ色の Ivory を Cream に言い換える
+    # （eBay は色の Ivory でも PI_APW_Ivory_ItemSpecifics_Block_102014 で拒否する）。言い換えで象牙が出品可能になることはない。
+    iv_reason = ivory_check.english_material_reason(rec.get("title_en") or "", desc_en)
+    if iv_reason:
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(危険素材)", iv_reason,
+                            "象牙(英語)", debug_unavailable_dump, writes_since_commit)
+    title_color = ivory_check.replace_ivory_color(rec.get("title_en") or "")
+    if title_color != (rec.get("title_en") or ""):
+        print(f"  └─ [IVORY] 色の Ivory を言い換え: {title_color[:80]}", flush=True)
+        rec["title_en"] = smart_truncate80(title_color)
+    desc_en = ivory_check.replace_ivory_color(desc_en)
     rec["description_en"] = desc_en
     heavy = {
         "vendor_name": vendor_name,
