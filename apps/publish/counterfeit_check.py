@@ -60,6 +60,22 @@ _EN_COUNTERFEIT_RE = re.compile(
     r"\b(?:fake|replica|counterfeit|knock[\s\-]?offs?|bootleg|imitation)\b", re.IGNORECASE)
 
 
+# ポケモンカード「にせオーキドはかせ」（英語名 Imposter Professor Oak）・「にせオーキドの逆襲」（Imposter Oak's Revenge）。
+# 翻訳が "Fake Professor Oak"・"Fake Oakido's Counterattack" にし、偽物の疑いとして出品不可になっていた（2026-12-02）。
+# 日本語の商品名にカード名がある時だけ、英語の正式名にする。
+_JP_IMPOSTER_OAK_RE = re.compile(r"にせ\s*オーキド")
+_EN_FAKE_OAK_RE = re.compile(
+    r"\b(?:fake|false|imitation|phony|bogus)[\s\-]+((?:professor|prof\.?|dr\.?|doctor)[\s\-]+)?(?:oak|okido|oakido)\b",
+    re.IGNORECASE,
+)
+_EN_OAK_REVENGE_RE = re.compile(r"\bImposter Oak's (?:Counterattack|Counter[\s\-]Attack|Revenge)\b", re.IGNORECASE)
+
+
+def _imposter_oak_en(s: str) -> str:
+    s = _EN_FAKE_OAK_RE.sub(lambda m: "Imposter " + ("Professor " if m.group(1) else "") + "Oak", s)
+    return _EN_OAK_REVENGE_RE.sub("Imposter Oak's Revenge", s)
+
+
 def _keep_case(word: str, src: str) -> str:
     if src.isupper():
         return word.upper()
@@ -93,6 +109,8 @@ def fix_faux_material_en(text: str, title_jp: str = "") -> str:
                              m.group(1) or m.group(2))
         + " " + (m.group(1) or m.group(2)), s)
     s = _FAUX_DUP_RE.sub(lambda m: m.group(1), s)
+    if title_jp and _JP_IMPOSTER_OAK_RE.search(title_jp):
+        s = _imposter_oak_en(s)
     s = _DOC_COPY_RE.sub(lambda m: _keep_case("Photocopied", m.group(1)) + " " + m.group(1), s)
     s = _COPY_OF_DOC_RE.sub(lambda m: _keep_case("Photocopied", m.group(1)) + " " + m.group(1), s)
     if title_jp and _TRAILING_FAKE_RE.search(s):

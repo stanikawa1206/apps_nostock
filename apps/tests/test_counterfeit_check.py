@@ -55,6 +55,16 @@ class FauxMaterialTest(unittest.TestCase):
         self.check("LOEWE Pearl-like Earrings Vintage", "LOEWE Faux Pearl Earrings Vintage")
         self.check("Christian Dior CD Logo & Pearl Style Crystal Earrings", "Christian Dior CD Logo & Faux Pearl Crystal Earrings")
 
+    def test_imposter_professor_oak_20261202(self):
+        # ポケモンカード「にせオーキドはかせ」の英語名は Imposter Professor Oak（"Fake Professor Oak" で偽物疑いになっていた）
+        self.check("Fake Professor Oak 《25th》 (Promo) {004/025}", "Imposter Professor Oak 《25th》 (Promo) {004/025}",
+                   jp="【状態ランクA】にせオーキドはかせ 《25th》 (プロモ) {004/025}")
+        self.check("Fake Oakido's Counterattack ◆ Expansion Pack 4 Team Rocket",
+                   "Imposter Oak's Revenge ◆ Expansion Pack 4 Team Rocket", jp="にせオーキドの逆襲 ◆ 第4弾拡張パック ロケット団")
+        self.assertIsNone(cc.counterfeit_reason("にせオーキドはかせ 《25th》", "", "Fake Professor Oak 《25th》"))
+        # 日本語にカード名が無ければ直さない（偽物の疑いのまま）
+        self.check("Fake Professor Oak", "Fake Professor Oak", jp="オーキドはかせ")
+
     def test_document_copy_20261202(self):
         # 9/16 エルメス「インボイスコピー可」→ Invoice Copy が削除された。コピーが付く事実は Photocopied で残す
         self.check("HERMÈS Chaine d'Ancre Earrings Invoice Copy Available",
