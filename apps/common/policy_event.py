@@ -6,6 +6,9 @@ policy_event.py — eBay のポリシー関連エラーの履歴（trx.policy_ev
   - 新規出品     : publish_ebay の出品失敗が確定した 25019・説明文の javascript（ポリシーNG）と、アカウントの出品制限
   - 価格更新     : 価格更新の 25019（出品は維持して再試行する）
   - eBay削除     : eBay がポリシー違反で削除した出品を DB に反映した時（GetItem の削除理由・価格更新の 25097）
+  - 出品前除外   : 出品前の判定で出品しなかった商品（2026-12-02。偽物疑い・他社モデル名・ブランド不一致・同一商品・登録済み）。
+                   account は出品しようとしたアカウント、judgement は「出品前判定」、記録と同時に解決。
+eBay削除・新規出品のポリシーNG・出品前除外の偽物関連は trx.listing_block にも控える（apps/common/listing_block.py）。
 
 重複集計の防止:
   - 同じ (区分, アカウント, SKU, listing_id, エラー番号) の未解決の行があれば、新しい行を作らず
@@ -41,12 +44,16 @@ KEEP_DAYS = 400
 CATEGORY_PUBLISH = "新規出品"
 CATEGORY_PRICE = "価格更新"
 CATEGORY_REMOVED = "eBay削除"
+# 2026-12-02: 出品前の判定で出品しなかった商品（偽物疑い・他社モデル名・ブランド不一致・同じ商品の違反歴）。
+# eBay のエラーではないが、偽物ポリシー対策の効果（eBay削除・新規出品の拒否が減ったか）と並べて月ごとに数えるため記録する。
+CATEGORY_PRECHECK = "出品前除外"
 
 JUDGE_CONFIRMED = "確定違反"
 JUDGE_SUSPECTED = "違反の疑い"
 JUDGE_ACCOUNT = "アカウント制限"
 JUDGE_TRANSIENT = "一時的"
 JUDGE_UNKNOWN = "不明"
+JUDGE_PRECHECK = "出品前判定"   # 出品前除外の判定（eBay には出していない）
 
 RESULT_POLICY_NG = "ポリシーNG（出品不可）"
 RESULT_PUBLISH_FAILED = "出品失敗（候補に戻して後日再試行）"
@@ -54,6 +61,9 @@ RESULT_ACCOUNT_BLOCKED = "出品停止（アカウントの当日の出品を終
 RESULT_PRICE_PENDING = "出品維持・再試行中"
 RESULT_PRICE_OK = "価格更新成功で解消"
 RESULT_REMOVED = "eBay削除・終了確認・DB反映済み"
+RESULT_PRECHECK = "出品前に除外（出品不可）"
+# 出品前除外のうち、trx.listing_block に偽物関連として控える判定（error_code）
+PRECHECK_COUNTERFEIT_CODES = ("偽物疑い", "他社モデル名", "同一商品")
 
 # 新規出品のアカウント制限は商品ではなくアカウント単位のエラーなので、商品ごとに数えず、アカウントごとに1件にする
 # （SKU の代わりにこの値を使い、失敗した商品の SKU はエラー内容の先頭に残す。11/3 BUZZ は 2,729商品が同じ制限で失敗した）
@@ -69,7 +79,7 @@ IF OBJECT_ID(N'trx.policy_event') IS NULL
 BEGIN
     CREATE TABLE trx.policy_event (
         event_id       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_policy_event PRIMARY KEY,
-        category       NVARCHAR(20)   NOT NULL,   -- 新規出品 / 価格更新 / eBay削除
+        category       NVARCHAR(20)   NOT NULL,   -- 新規出品 / 価格更新 / eBay削除 / 出品前除外
         judgement      NVARCHAR(20)   NOT NULL,   -- 確定違反 / 違反の疑い / アカウント制限 / 一時的 / 不明
         account        NVARCHAR(100)  NOT NULL,
         vendor_name    NVARCHAR(100)  NULL,
@@ -247,9 +257,28 @@ def record(category: str, account: str, vendor_item_id: str, error_code: str, er
             conn.close()
         print(f"[POLICY_EVENT] {category} {jd} account={account} sku={vendor_item_id} listing_id={lid or ''} "
               f"code={code} result={res}", flush=True)
+        _add_listing_block(category, jd, account, vendor_name, vendor_item_id, lid, code, rn, msg, res)
     except Exception as e:
         print(f"[POLICY_EVENT] 履歴の記録に失敗（処理は続ける） {category} account={account} sku={vendor_item_id} "
               f"code={error_code} {type(e).__name__}: {e}", flush=True)
+
+
+def _add_listing_block(category, jd, account, vendor_name, vendor_item_id, listing_id, code, rule, msg, res) -> None:
+    """
+    出品できない商品の控え（trx.listing_block。vendor_item の整理で出品不可が消えても・別の仕入先の同じ商品も止める）。
+    eBay削除・新規出品のポリシーNG（アカウント制限を除く）・出品前除外の偽物関連を登録する（2026-12-02）。
+    """
+    from apps.common import listing_block
+    if category == CATEGORY_REMOVED:
+        reason = f"eBay削除({rule or code})"
+    elif category == CATEGORY_PUBLISH and jd != JUDGE_ACCOUNT and res == RESULT_POLICY_NG:
+        reason = f"ポリシーNG({rule or code})"
+    elif category == CATEGORY_PRECHECK and code in PRECHECK_COUNTERFEIT_CODES:
+        reason = f"NG(偽物疑い): {msg}"
+    else:
+        return
+    cf = category == CATEGORY_PRECHECK or listing_block.is_counterfeit_reason(rule, msg)
+    listing_block.add(vendor_name, vendor_item_id, reason, is_counterfeit=cf, account=account, listing_id=listing_id)
 
 
 def _execute(label: str, sql: str, params: tuple) -> int:

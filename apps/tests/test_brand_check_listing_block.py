@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+"""
+偽物ポリシー対策（2026-12-02）のテスト:
+  - apps/publish/brand_check.py（腕時計の他社モデル名・ブランド不一致）
+  - apps/common/listing_block.py（出品できない商品の控え・別の仕入先の同じ商品）
+  - apps/common/policy_event.py（出品前除外の記録・listing_block への登録の振り分け）
+  - publish_ebay / utils の組み込み（判定の位置・翻訳のブランド指示）
+DB・eBay・OpenAI・画像の取得はしない（モック）。題材は trx.policy_event の Counterfeit items と出品中の実例。
+実行: python -m unittest apps.tests.test_brand_check_listing_block -v
+"""
+import datetime
+import inspect
+import unittest
+from unittest import mock
+
+from apps.common import listing_block as lb
+from apps.common import policy_event as pe_mod
+from apps.common import utils
+from apps.publish import brand_check as bc
+from apps.publish import publish_ebay as pe
+
+WATCH = "腕時計"
+
+
+class OtherModelTest(unittest.TestCase):
+    def ng(self, text, brand, label="商品名"):
+        r = bc.other_model_reason(text, brand, WATCH, label)
+        self.assertIsNotNone(r, text)
+        return r
+
+    def ok(self, text, brand, group=WATCH):
+        self.assertIsNone(bc.other_model_reason(text, brand, group), text)
+
+    def test_removed_by_ebay(self):
+        # eBay が偽物ポリシーで削除した腕時計（8/18・9/01・11/12・11/14・11/15）
+        self.assertIn("OMEGA", self.ng("【稼動】 SEIKO スピードマスター 腕時計 黒文字盤 クロノグラフ メンズ", "SEIKO"))
+        self.assertIn("OMEGA", self.ng("SEIKO Speedmaster 1/100 Chronograph", "SEIKO"))
+        self.assertIn("ROLEX", self.ng("TECHNOS テクノス　ゴールド×グリーン　クロノグラフ　デイトナ", "TECHNOS"))
+        self.assertIn("ROLEX", self.ng("90s Vintage Seiko 5 Gold Datejust Working", "SEIKO"))
+
+    def test_active_examples(self):
+        self.ng("腕時計 ダイバーズウォッチ オリエント ORIENT 自動巻 サブマリーナ マコ XL MAKO", "ORIENT")
+        self.ng("【新品電池】SEIKO レクタンギュラー サントス ヴィンテージ tank 美品", "SEIKO")
+        self.ng("薄型ミルガウス！　セイコー　ドルチェ '91年10月製造", "SEIKO")
+        self.ng("Disney MICKEY ディズニー ミッキー コラボ 腕時計 デイトナ", "Disney")
+        self.ng("Citizen Eco-Drive Watch Tudor Homage Watch", "Citizen")
+        self.ng("【美品】テクノス　クロノグラフ　似) ロレックス　デイトナ　アイスブルー", "TECHNOS")
+
+    def test_owner_brand_is_ok(self):
+        self.ok("OMEGA オメガ スピードマスター プロフェッショナル", "OMEGA")
+        self.ok("ROLEX Datejust 16234", "ROLEX")
+        self.ok("Cartier Santos Galbee", "Cartier")
+
+    def test_generic_words_are_ok(self):
+        # 一般的な機能名・形の言葉は他社のモデル名として扱わない
+        for t in ["SEIKO 5 Automatic Day-Date 7S26", "SEIKO Tank Roman Ladies Watch", "EMPORIO ARMANI WORLD EXPLORER",
+                  "Vivienne Westwood Watch Constellation Pattern", "CASIO Chronograph Oyster color", "Grace Monaco"]:
+            self.ok(t, "SEIKO")
+
+    def test_only_watches(self):
+        self.ok("Montblanc Ballpoint Pen Grace Monaco Princess", "Montblanc", "ペン")
+        self.ok("オメガ アポロ11号 スピードマスター USBメモリ", "Montblanc", "ペン")
+
+
+class BrandMismatchTest(unittest.TestCase):
+    ALIASES = {"COACH": {"Coach", "コーチ"}, "SWATCH": {"swatch"}, "S.T.DUPONT": {"S.T.Dupont"},
+               "MONTEGRAPPA": {"Montegrappa"}, "PARKER": {"Parker"},
+               "DOLCE & GABBANA": {"Dolce & Gabbana", "ドルチェ＆ガッバーナ"}}
+
+    def r(self, text, brand, label="日本語の商品名"):
+        return bc.brand_mismatch_reason(text, brand, self.ALIASES, label)
+
+    def test_removed_by_ebay(self):
+        # 8/17 ジバンシーのプリセットのシャネル、5/02 ロエベの財布を "CHANEL"、5/14 ディオールを "HERMES"
+        self.assertIn("CHANEL", self.r("シャネル CHANEL フェイクパール イヤリング 29刻印 ゴールド", "Givenchy"))
+        self.assertIsNone(self.r("【普段使いの美品！】ロエベ 2つ折り財布/アナグラム/スウェード/茶系", "Loewe"))
+        self.assertIn("CHANEL", self.r("CHANEL Suede Bifold Wallet Brown/Camel", "Loewe", "英語タイトル"))
+        self.assertIn("HERMES", self.r("HERMES Silk Scarf Gear Pattern", "Christian Dior", "英語タイトル"))
+
+    def test_active_examples(self):
+        self.assertIn("CARTIER", self.r("Cartier カルティエ トリニティリング 9号 K18 ゴールド Au750", "HERMÈS"))
+        self.assertIn("CHANEL", self.r("【中古】美品 CHANEL シャネル ヴィンテージ ゴールド", "Coach"))
+        self.assertIn("CITIZEN", self.r("CITIZEN COSMOSTAR DATE 自動巻き レディース", "SEIKO"))
+        self.assertIn("SEIKO", self.r("SEIKO Dolce QZ アイボリー ラウンド メンズ", "Dolce & Gabbana"))
+
+    def test_same_brand_and_collab_are_ok(self):
+        self.assertIsNone(self.r("HERMES エルメス カレ90 スカーフ", "HERMÈS"))
+        self.assertIsNone(self.r("Christian Dior ディオール ネックレス", "dior"))
+        self.assertIsNone(self.r("CASIO カシオ G-SHOCK Baby-G", "G-SHOCK"))
+        self.assertIsNone(self.r("グランドセイコー クレドール", "SEIKO"))
+        self.assertIsNone(self.r("Supreme × Louis Vuitton ルイヴィトン コラボ", "Louis Vuitton"))
+        self.assertIsNone(self.r("値下げ可 シチズン バーバリー ワールドタイムウォッチ", "Citizen"))
+        # 英語表記しか分からないブランドは日本語では判断しない（英語タイトルで確認する）
+        self.assertIsNone(self.r("オメガ スウォッチ ムーンスウォッチ", "swatch"))
+        self.assertIsNone(self.r("Omega Swatch MoonSwatch Neptune", "swatch", "英語タイトル"))
+        self.assertIsNone(self.r("Dupont ballpoint pen. Limited edition FENDI collaboration", "S.T.Dupont", "英語タイトル"))
+        self.assertIn("MONTBLANC", self.r("Montblanc Fountain Pen Black", "Montegrappa", "英語タイトル"))
+
+    def test_not_brand_words(self):
+        self.assertEqual(bc.brands_in("SEIKO セイコー エクセリーヌ V110"), {"SEIKO"})
+        self.assertEqual(bc.brands_in("カシオペア (SAR) {091/064}"), set())
+        self.assertEqual(bc.brands_in("K18 オメガチェーン ネックレス"), set())
+        self.assertEqual(bc.brands_in("ティファニーブルー ポーチ"), set())
+        self.assertEqual(bc.brands_in("オリエンタル 柄"), set())
+        self.assertEqual(bc.brands_in("ORIENTAL pattern DIORAMA"), set())
+        self.assertEqual(bc.brands_in("HERMÈS エルメス"), {"HERMES"})
+
+    def test_katakana_kept(self):
+        r = bc.other_model_reason("SEIKO スピードマスター", "SEIKO", WATCH)
+        self.assertIn("スピードマスター", r)
+
+
+class ListingBlockCheckTest(unittest.TestCase):
+    def setUp(self):
+        lb._invalidate()
+        when = datetime.datetime(2026, 11, 5)
+        self.skus = {("ラクマ", "r1"): (1, "eBay削除(偽物ポリシー)", when),
+                     ("メルカリ", "m9"): (2, "ポリシーNG(LP_KWS_LikeNew)", when)}
+        title = "CHANEL シャネル ココマーク イヤリング アクセサリー 11A GP フェイクパール カラーストーン ゴールド レディース"
+        desc = "家族が大手リユースショップまたは正規店で購入したもので、確実な正規品です。" * 3
+        sm = lb.difflib.SequenceMatcher(None)
+        sm.set_seq2(lb.norm_text(title))
+        self.cf = [(1, "ラクマ", "r1", "eBay削除(偽物ポリシー)", lb.norm_text(title), lb.norm_text(desc),
+                    "https://example/r1.jpg", None, sm)]
+        self.title, self.desc = title, desc
+        p = mock.patch.object(lb, "_load", return_value=(self.skus, self.cf))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_same_sku(self):
+        head, reason, cf = lb.check(None, "メルカリ", "m9", "何か", "")
+        self.assertEqual(head, "ポリシーNG")
+        self.assertIn("LP_KWS_LikeNew", reason)
+        self.assertFalse(cf)
+        head, _, cf = lb.check(None, "ラクマ", "r1", "x", "")
+        self.assertEqual(head, "NG(eBay削除)")
+        self.assertTrue(cf)
+
+    def test_same_item_other_vendor_by_description(self):
+        # 画像が取れない時は説明文で決める
+        with mock.patch.object(lb, "dhash", return_value=None):
+            head, reason, cf = lb.check(None, "ＰａｙＰａｙフリマ", "z1", self.title, self.desc + "即購入OK", ["u"])
+        self.assertEqual(head, "NG(偽物疑い)")
+        self.assertIn("ラクマ r1", reason)
+
+    def test_template_description_but_different_image_or_number(self):
+        # 同じショップの定型の説明文でも、画像が違えば別の商品（12/02 ポケモンカードのプロモ）
+        with mock.patch.object(lb, "dhash", side_effect=[0, (1 << 40) - 1]), mock.patch.object(lb, "_save_hash"):
+            self.assertIsNone(lb.check(None, "ＰａｙＰａｙフリマ", "z1", self.title, self.desc, ["u"]))
+        # 商品名の数字が違えば別の商品（画像も取らない）
+        with mock.patch.object(lb, "dhash") as dh:
+            self.assertIsNone(lb.check(None, "ＰａｙＰａｙフリマ", "z2", self.title.replace("11A", "12A"), self.desc, ["u"]))
+        dh.assert_not_called()
+
+    def test_same_item_by_image(self):
+        with mock.patch.object(lb, "dhash", side_effect=[0b1011, 0b1010]), \
+             mock.patch.object(lb, "_save_hash") as save:
+            r = lb.check(None, "ＰａｙＰａｙフリマ", "z1", self.title, "", ["u"])
+        self.assertEqual(r[0], "NG(偽物疑い)")
+        self.assertIn("画像の差1", r[1])
+        save.assert_called_once()
+
+    def test_title_only_is_not_enough(self):
+        # 商品名が同じでも、説明文も画像も違えば別の商品（型番が同じ別の出品者の商品）
+        with mock.patch.object(lb, "dhash", side_effect=[0, (1 << 40) - 1]), mock.patch.object(lb, "_save_hash"):
+            self.assertIsNone(lb.check(None, "メルカリ", "m2", self.title, "まったく別の説明文です。" * 5, ["u"]))
+        with mock.patch.object(lb, "dhash", return_value=None):
+            self.assertIsNone(lb.check(None, "メルカリ", "m3", self.title, "", ["u"]))
+
+    def test_different_title(self):
+        self.assertIsNone(lb.check(None, "メルカリ", "m4", "CHANEL シャネル ストール カシミヤ", self.desc))
+
+    def test_errors_do_not_stop(self):
+        with mock.patch.object(lb, "_load", side_effect=RuntimeError("db down")):
+            self.assertIsNone(lb.check(None, "メルカリ", "m5", self.title, self.desc))
+
+
+class PolicyEventRoutingTest(unittest.TestCase):
+    def route(self, category, jd, code, rule, msg, res):
+        with mock.patch.object(lb, "add") as add:
+            pe_mod._add_listing_block(category, jd, "BUZZ", "メルカリ", "m1", "123", code, rule, msg, res)
+        return add
+
+    def test_removed(self):
+        add = self.route(pe_mod.CATEGORY_REMOVED, pe_mod.JUDGE_CONFIRMED, "eBay削除", "Counterfeit items", "x",
+                         pe_mod.RESULT_REMOVED)
+        args, kw = add.call_args
+        self.assertEqual(args[2], "eBay削除(Counterfeit items)")
+        self.assertTrue(kw["is_counterfeit"])
+        add = self.route(pe_mod.CATEGORY_REMOVED, pe_mod.JUDGE_CONFIRMED, "25097", "Electronic equipment", "x",
+                         pe_mod.RESULT_REMOVED)
+        self.assertFalse(add.call_args[1]["is_counterfeit"])
+
+    def test_publish_policy_ng(self):
+        add = self.route(pe_mod.CATEGORY_PUBLISH, pe_mod.JUDGE_SUSPECTED, "25019",
+                         "INF_TM_General_Donotsellcounterfeits_Block", "x", pe_mod.RESULT_POLICY_NG)
+        self.assertTrue(add.call_args[1]["is_counterfeit"])
+        add = self.route(pe_mod.CATEGORY_PUBLISH, pe_mod.JUDGE_ACCOUNT, "25019", "Tutorial_Block_7D_NR", "x",
+                         pe_mod.RESULT_POLICY_NG)
+        add.assert_not_called()
+        add = self.route(pe_mod.CATEGORY_PUBLISH, pe_mod.JUDGE_SUSPECTED, "25019", None, "x",
+                         pe_mod.RESULT_PUBLISH_FAILED)
+        add.assert_not_called()
+
+    def test_precheck(self):
+        add = self.route(pe_mod.CATEGORY_PRECHECK, pe_mod.JUDGE_PRECHECK, "他社モデル名", "NG(偽物疑い)", "x",
+                         pe_mod.RESULT_PRECHECK)
+        self.assertTrue(add.call_args[1]["is_counterfeit"])
+        add = self.route(pe_mod.CATEGORY_PRECHECK, pe_mod.JUDGE_PRECHECK, "ブランド不一致", "NG(ブランド不一致)", "x",
+                         pe_mod.RESULT_PRECHECK)
+        add.assert_not_called()
+
+    def test_record_disabled_in_tests(self):
+        with mock.patch.object(lb, "add") as add, mock.patch.object(pe_mod, "get_sql_server_connection") as gc:
+            pe_mod.record(pe_mod.CATEGORY_REMOVED, "BUZZ", "m1", "eBay削除", "x", result=pe_mod.RESULT_REMOVED)
+        gc.assert_not_called()
+        add.assert_not_called()
+
+
+class IntegrationSourceTest(unittest.TestCase):
+    def test_heavy_check_order(self):
+        src = inspect.getsource(pe.heavy_check_detail)
+        i_block = src.index("listing_block.check(")
+        i_jp = src.index('brand_check.other_model_reason(jp_title')
+        i_tr = src.index("title_en_raw = translate_to_english(")
+        i_cf = src.index("cf_reason = counterfeit_reason")
+        i_en = src.index('brand_check.other_model_reason(title_en_now')
+        i_desc = src.index("generate_ebay_description(")
+        self.assertLess(i_block, i_jp)
+        self.assertLess(i_jp, i_tr)       # 日本語の判定は翻訳の前（翻訳の費用をかけない）
+        self.assertLess(i_cf, i_en)
+        self.assertLess(i_en, i_desc)     # 英語タイトルの判定は説明文の生成の前
+        self.assertIn("translate_to_english(jp_title", src)   # 英語タイトルだけ違う時は1回翻訳し直す
+        self.assertIn("card_listing_check.CARD_CATEGORY_GROUPS", src[src.index("brand_check_on ="):i_jp])
+
+    def test_precheck_commits_before_record(self):
+        src = inspect.getsource(pe._precheck_ng)
+        self.assertLess(src.index("conn.commit()"), src.index("policy_event.record("))
+        self.assertIn("出品不可flg = 1", src)
+
+    def test_call_site_passes_account(self):
+        self.assertIn("account=acct.account,", inspect.getsource(pe.main))
+
+    def test_translate_prompt_does_not_force_brand(self):
+        src = inspect.getsource(utils.translate_to_english)
+        self.assertNotIn('The brand must be "{expected_brand_en}"', src)
+        self.assertNotIn("Do NOT output any other brand names", src)
+        self.assertIn("NEVER replace it with", src)
+
+
+if __name__ == "__main__":
+    unittest.main()

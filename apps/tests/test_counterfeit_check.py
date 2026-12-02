@@ -34,8 +34,33 @@ class FauxMaterialTest(unittest.TestCase):
         self.check("Gucci Wallet Fake", "Gucci Wallet Fake", jp="グッチ 財布")
 
     def test_unrelated_words_unchanged(self):
-        for t in ["Mistake Proof Wallet", "Fakey Bag", "Imitation Pearl Earrings", "Gucci 636167 FAKE NOT GG Supreme"]:
+        for t in ["Mistake Proof Wallet", "Fakey Bag", "Gucci 636167 FAKE NOT GG Supreme",
+                  "Hermes Amulet Necklace Gold Like New", "Pearls Like New", "Staedtler Triangle Scale Copy Down",
+                  "Art Deco Style Necklace"]:
             self.check(t, t, jp="x")
+
+    def test_imitation_to_faux_20261202(self):
+        # 11/29 BUZZ のシャネル（Imitation Pearl）が偽物ポリシーで削除された。素材の Imitation は Faux / Simulated にする
+        self.check("Chanel Earring Coco Mark Imitation Pearl A25 V 2025 Single",
+                   "Chanel Earring Coco Mark Faux Pearl A25 V 2025 Single")
+        self.check("Dior Tribales Earrings Pearl Gold White Faux Pearl Imitation 4882",
+                   "Dior Tribales Earrings Pearl Gold White Faux Pearl 4882")
+        self.check("Pandora Bracelet SV925/K14 Imitation Stone", "Pandora Bracelet SV925/K14 Simulated Stone")
+        self.check("GIVENCHY Earrings Fake Mabe Pearl Double Drop", "GIVENCHY Earrings Faux Mabe Pearl Double Drop")
+
+    def test_gem_style_to_simulated_20261202(self):
+        # 6/02 ディオール「ダイヤモンド風」→ Diamond Style が削除された
+        self.check("New Dior Silver Necklace Diamond Style", "New Dior Silver Necklace Simulated Diamond")
+        self.check("Dior Necklace Emerald Style Color Stone", "Dior Necklace Simulated Emerald Color Stone")
+        self.check("LOEWE Pearl-like Earrings Vintage", "LOEWE Faux Pearl Earrings Vintage")
+        self.check("Christian Dior CD Logo & Pearl Style Crystal Earrings", "Christian Dior CD Logo & Faux Pearl Crystal Earrings")
+
+    def test_document_copy_20261202(self):
+        # 9/16 エルメス「インボイスコピー可」→ Invoice Copy が削除された。コピーが付く事実は Photocopied で残す
+        self.check("HERMÈS Chaine d'Ancre Earrings Invoice Copy Available",
+                   "HERMÈS Chaine d'Ancre Earrings Photocopied Invoice Available")
+        self.check("HERMÈS Twilly Silk Pink Used + Receipt Copy", "HERMÈS Twilly Silk Pink Used + Photocopied Receipt")
+        self.check("Includes copy of the warranty card", "Includes photocopied warranty card")
 
 
 class CounterfeitReasonTest(unittest.TestCase):
@@ -80,6 +105,15 @@ class CounterfeitReasonTest(unittest.TestCase):
         self.assertIsNone(cc.counterfeit_reason("メタル フェイクパール", "", "Vivienne Westwood Necklace Metal Fake"))
         self.assertIn("Fake", cc.counterfeit_reason("グッチ 財布", "", "Fake Gucci Wallet"))
         self.assertIn("Replica", cc.counterfeit_reason("ロレックス", "", "Rolex Replica Watch"))
+        # 素材ではない Imitation は偽物の疑い（素材の Imitation Pearl は Faux にしてから判定するので対象外）
+        self.assertIsNone(cc.counterfeit_reason("ディオール イミテーションパール", "", "Dior Imitation Pearl Necklace"))
+        self.assertIn("Imitation", cc.counterfeit_reason("バッグ", "", "Imitation Designer Bag"))
+
+    def test_major_brand_style_in_japanese_title_20261202(self):
+        self.assertIn("シャネル風", cc.counterfeit_reason("シャネル風 ツイード バッグ", "", ""))
+        self.assertIn("ロレックスタイプ", cc.counterfeit_reason("ロレックスタイプ 腕時計", "", ""))
+        self.assertIsNone(cc.counterfeit_reason("シャネル タイプライター柄 スカーフ", "", ""))
+        self.assertIsNone(cc.counterfeit_reason("CHANEL シャネル ストール", "", ""))
 
 
 class PublishIntegrationTest(unittest.TestCase):
@@ -92,7 +126,7 @@ class PublishIntegrationTest(unittest.TestCase):
     def test_heavy_check_has_counterfeit_step(self):
         src = inspect.getsource(pe.heavy_check_detail)
         self.assertIn('cf_reason = counterfeit_reason(jp_title, desc_jp, rec.get("title_en") or "")', src)
-        self.assertIn('rec["listing_head"] = "NG(偽物疑い)"', src)
+        self.assertIn('"NG(偽物疑い)", cf_reason', src)   # 2026-12-02 から _precheck_ng（出品不可flg=1・出品前除外の記録）
         self.assertIn("desc_en = fix_faux_material_en(clean_for_ebay(desc_en_raw))", src)
         # 偽物判定は英語タイトル確定の後、説明文生成の前
         self.assertLess(src.index("cf_reason = counterfeit_reason"), src.index("generate_ebay_description("))

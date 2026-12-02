@@ -408,12 +408,19 @@ def translate_to_english(
     else:
         use_model = "gpt-4o-mini"
 
+    # 2026-12-02: 以前は「ブランドは必ず expected_brand_en、他のブランド名は書かない」としていたため、
+    # 別ブランドの商品がプリセットに混ざると実物と違うブランドのタイトルになった（ロエベの財布 → "CHANEL ..."。
+    # eBay に偽物として削除された）。商品名に書かれたブランドをそのまま英語にし、置き換えない。
+    # プリセットのブランドと違う場合は、出品前のブランド不一致の判定（apps/publish/brand_check.py）で出品しない。
     brand_rule = ""
     if expected_brand_en:
         brand_rule = f"""
 ### BRAND RULE
-- The brand must be "{expected_brand_en}".
-- Do NOT output any other brand names.
+- This item was found by searching for the brand "{expected_brand_en}".
+- Write the brand exactly as the Japanese title names it (in its usual English spelling).
+- If the Japanese title names a different brand, write that brand. NEVER replace it with "{expected_brand_en}".
+- Use "{expected_brand_en}" only when the Japanese title itself names "{expected_brand_en}" or names no brand at all.
+- Do NOT add any other brand names.
 """.strip()
 
     prompt = f"""

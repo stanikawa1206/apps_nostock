@@ -8,6 +8,8 @@
                        件数が合わなければそのバッチを取り消す。
   3) trx.policy_event: ポリシー履歴の解決の付け替え（出品終了・価格更新の成功・出品の再開）と、
                        解決から400日より古い行の削除（継続中の行は消さない。apps/common/policy_event.py。2026-12-01）
+  4) trx.listing_block: 出品できない商品の控え（eBay削除・ポリシーNG・偽物疑い）の取り込み。この表は削除しない
+                       （apps/common/listing_block.py。2026-12-02）
 
   2:30（--deadline）を過ぎたら次のバッチに入らずに終わり、残りは翌日の実行で続ける。
   失敗したバッチはロールバックするだけなので、そのまま再実行してよい。
@@ -334,6 +336,10 @@ def main() -> int:
         # ポリシー履歴（trx.policy_event）の解決の付け替えと、解決から400日より古い行の削除（継続中は残す。2026-12-01）
         from apps.common import policy_event
         policy_event.resolve_and_purge(conn, log)
+        # 出品できない商品の控え（trx.listing_block）。記録の経路を通らなかった eBay削除・ポリシーNG・偽物疑いを
+        # vendor_item のアーカイブより前に控える（2026-12-02。apps/common/listing_block.py）
+        from apps.common import listing_block
+        listing_block.sync(conn, log)
         if not a.skip_vendor_item:
             vi = archive_vendor_item(conn, a.archive_db, deadline, a.max_rows, a.batch)
             if vi["errors"]:

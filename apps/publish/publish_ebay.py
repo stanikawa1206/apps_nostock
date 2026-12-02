@@ -85,6 +85,8 @@ from apps.publish.material_check import (
 )
 from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en
 from apps.publish import card_listing_check
+from apps.publish import brand_check
+from apps.common import listing_block
 from datetime import datetime
 
 # ========= 固定値／運用設定 =========
@@ -1454,6 +1456,31 @@ def release_vendor_item(conn, vendor_name, sku):
     conn.commit()
 
 
+def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, code,
+                 debug_unavailable_dump, writes_since_commit):
+    """
+    出品前の判定で出品しない（偽物疑い・他社モデル名・ブランド不一致・同一商品・登録済み。2026-12-02）。
+    出品不可flg=1 にして候補から外し、trx.policy_event に「出品前除外」として残す（偽物関連は trx.listing_block にも控える）。
+    記録は別の接続で vendor_item を読むので、先に commit してから記録する。
+    """
+    print(f"  └─ [NG] {head}: {reason[:200]}", flush=True)
+    rec["listing_head"] = head
+    rec["listing_detail"] = reason
+    upsert_vendor_item(conn, rec)
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE trx.vendor_item SET 出品不可flg = 1 WHERE vendor_name = ? AND vendor_item_id = ?",
+            vendor_name, sku,
+        )
+    conn.commit()
+    policy_event.record(
+        policy_event.CATEGORY_PRECHECK, account or "(不明)", sku, code, reason,
+        result=policy_event.RESULT_PRECHECK, vendor_name=vendor_name, judgement=policy_event.JUDGE_PRECHECK,
+        rule_name=head, preset=preset, title_en=rec.get("title_en") or None, resolve=True,
+    )
+    return None, debug_unavailable_dump, 0, 1, 0
+
+
 def heavy_check_detail(
     conn,
     page,
@@ -1471,8 +1498,9 @@ def heavy_check_detail(
     writes_since_commit,
     low_jpy_target,   # ★追加
     high_jpy_target,   # ★追加
-    driver, 
-    item_condition_id   # ← これを追加
+    driver,
+    item_condition_id,   # ← これを追加
+    account=None,        # 出品しようとしているアカウント（出品前除外の記録用。2026-12-02）
 ):
     """
     ✅ ここでは「詳細解析」「NG判定」「翻訳生成」まで。
@@ -1606,6 +1634,16 @@ def heavy_check_detail(
         writes_since_commit += 1
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
+
+    # === 出品できない商品として控えてある商品・その同じ商品（2026-12-02 apps/common/listing_block.py） ===
+    # vendor_item の整理で出品不可flg が消えた SKU と、eBay が偽物関連で削除した商品を別の仕入先から出すのを止める。
+    blk = listing_block.check(conn, vendor_name, sku, rec.get("title_jp") or "", rec.get("description") or "",
+                              rec.get("images") or [])
+    if blk:
+        blk_head, blk_reason, blk_cf = blk
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account, blk_head, blk_reason,
+                            "同一商品" if blk_reason.startswith("eBay の偽物") else "登録済み",
+                            debug_unavailable_dump, writes_since_commit)
 
     # === トレカ: 単品以外（BOX・パック・まとめ等）と、グレードを正しく渡せない鑑定品の NG（2026-11-24） ===
     # 183454（単品カード）への誤出品と、鑑定品を未鑑定の Condition で出すのを防ぐ。
@@ -2000,6 +2038,21 @@ def heavy_check_detail(
 
             return None, debug_unavailable_dump, writes_since_commit, 1, 0   
 
+    # === 5.9) 日本語の商品名: 他社モデル名（腕時計）・ブランド不一致（2026-12-02 apps/publish/brand_check.py） ===
+    # 翻訳の前に止める（翻訳の費用をかけない）。英語タイトルは翻訳の後（6.1）で同じ判定をする。
+    # Item Specifics の Brand はプリセットのブランド（default_brand_en）なので、商品名が別のブランドなら出品しない。
+    brand_check_on = bool(default_brand_en) and category_group not in card_listing_check.CARD_CATEGORY_GROUPS
+    if brand_check_on:
+        model_ng = brand_check.other_model_reason(jp_title, default_brand_en, category_group, "日本語の商品名")
+        if model_ng:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(偽物疑い)", model_ng,
+                                "他社モデル名", debug_unavailable_dump, writes_since_commit)
+        brand_ng = brand_check.brand_mismatch_reason(
+            jp_title, default_brand_en, brand_check.load_brand_aliases(conn), "日本語の商品名")
+        if brand_ng:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ブランド不一致)", brand_ng,
+                                "ブランド不一致", debug_unavailable_dump, writes_since_commit)
+
     # === 6) 翻訳/整形（OKルート） ===
     existing_en = fetch_existing_title_en(conn, vendor_name, sku)
     if existing_en:
@@ -2030,20 +2083,48 @@ def heavy_check_detail(
     # === 6.1) 偽ブランド品の疑い（2026-11-08 apps/publish/counterfeit_check.py） ===
     # 出品者が真贋を保証しない記載・FAKE/NOT・素材の言い換え後も英語タイトルに残る fake/replica 等。
     # 語を消して出品はしない（規制の回避になるため）。出品不可flg=1 にして候補から外す。
+    # 2026-12-02: 出品前除外として trx.policy_event に残し、別の仕入先の同じ商品も止める（trx.listing_block）。
     cf_reason = counterfeit_reason(jp_title, desc_jp, rec.get("title_en") or "")
     if cf_reason:
-        print(f"  └─ [NG] 偽物疑い: {cf_reason[:150]}", flush=True)
-        rec["listing_head"] = "NG(偽物疑い)"
-        rec["listing_detail"] = cf_reason
-        upsert_vendor_item(conn, rec)
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE trx.vendor_item SET 出品不可flg = 1 WHERE vendor_name = ? AND vendor_item_id = ?",
-                vendor_name, sku,
-            )
-        writes_since_commit += 1
-        writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
-        return None, debug_unavailable_dump, writes_since_commit, 1, 0
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(偽物疑い)", cf_reason,
+                            "偽物疑い", debug_unavailable_dump, writes_since_commit)
+
+    # === 6.2) 英語タイトル: 他社モデル名（腕時計）・ブランド不一致（2026-12-02） ===
+    # 保存済みの英語タイトル（2026-05 にロエベの財布の保存済みタイトルが "CHANEL ..." になっていた）と、
+    # 翻訳がプリセットのブランドと違うブランドを書いた場合を止める。Brand（Item Specifics）= default_brand_en。
+    if brand_check_on:
+        title_en_now = rec.get("title_en") or ""
+        model_ng = brand_check.other_model_reason(title_en_now, default_brand_en, category_group, "英語タイトル")
+        if model_ng:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(偽物疑い)", model_ng,
+                                "他社モデル名", debug_unavailable_dump, writes_since_commit)
+        brand_ng = brand_check.brand_mismatch_reason(
+            title_en_now, default_brand_en, brand_check.load_brand_aliases(conn), "英語タイトル")
+        if brand_ng:
+            # 日本語の商品名は合っている（5.9 を通った）のに英語タイトルだけ違う = 誤訳・保存済みタイトルの誤り。
+            # 1回だけ翻訳し直す（モンテグラッパ → "Montblanc"、ロエベ → 保存済みの "CHANEL ..." 等）。それでも違えば出品しない。
+            print(f"  └─ [BRAND] {brand_ng} → 翻訳し直す: {title_en_now[:80]}", flush=True)
+            retry_raw = translate_to_english(jp_title, rec.get("description") or "",
+                                             expected_brand_en=default_brand_en) or ""
+            if retry_raw.strip():
+                retry_en = clean_for_ebay(ensure_title_labels(
+                    finalize_title_en(adjust_title_materials(postprocess_title(jp_title, rec.get("description") or "",
+                                                                               retry_raw), material_result),
+                                      jp_title, category_id_ebay),
+                    material_label_keys))
+                retry_ng = (brand_check.other_model_reason(retry_en, default_brand_en, category_group, "英語タイトル")
+                            or brand_check.brand_mismatch_reason(
+                                retry_en, default_brand_en, brand_check.load_brand_aliases(conn), "英語タイトル")
+                            or counterfeit_reason(jp_title, desc_jp, retry_en))
+                if not retry_ng:
+                    print(f"  └─ [BRAND] 翻訳し直したタイトル: {retry_en[:80]}", flush=True)
+                    rec["title_en"] = retry_en
+                    brand_ng = None
+                else:
+                    brand_ng = f"{brand_ng}（翻訳し直しても: {retry_ng}）"
+        if brand_ng:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ブランド不一致)", brand_ng,
+                                "ブランド不一致", debug_unavailable_dump, writes_since_commit)
 
     # カメラモデル取得 (デジカメのみ)
     camera_models = None
@@ -3942,7 +4023,8 @@ def main():
                         heavy, _, writes_since_commit, _, _ = heavy_check_detail(
                             conn, page, item_url, sku, row["preset"], vendor_name, row["mode"],
                             row["default_brand_en"], row["category_id_ebay"], row["department"], row["type_ebay"],row["category_group"],
-                            {}, writes_since_commit, row["low_jpy_target"], row["high_jpy_target"],driver,row["item_condition_id"] 
+                            {}, writes_since_commit, row["low_jpy_target"], row["high_jpy_target"],driver,row["item_condition_id"],
+                            account=acct.account,
                         )
 
                         if heavy:

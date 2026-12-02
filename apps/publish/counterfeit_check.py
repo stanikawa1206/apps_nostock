@@ -14,6 +14,14 @@ eBay に偽物ポリシー違反として削除された。英語タイトル・
    - 商品名に FAKE/NOT（グッチのコレクション名。eBay が同型番を2件偽物として削除した）
    - 素材の言い換え後も英語タイトルに fake / replica / counterfeit / knockoff が残る
    単語を消して出品することはしない（規制の回避になるため）。
+
+2026-12-02 追加（policy_event の Counterfeit items 31件の調査。素材・書類の表現と、商品が偽物という表現を分ける）:
+   - 素材: Imitation Pearl → Faux Pearl、Pearl Imitation → Faux Pearl、Imitation Stone → Simulated Stone、
+           Diamond Style / Emerald Style → Simulated Diamond / Emerald、Pearl-like / Pearl Style → Faux Pearl、
+           Fake Mabe Pearl → Faux Mabe Pearl（"Like New" は対象外）
+   - 書類: Invoice Copy / Receipt Copy / Copy of the warranty card → Photocopied Invoice 等（コピーが付く事実は残す）
+   - 素材の言い換え後も英語タイトルに Imitation が残れば偽物の疑い。日本語の「シャネル風」「ロレックスタイプ」も偽物の疑い。
+   - 腕時計の他社モデル名・ブランド不一致は apps/publish/brand_check.py。
 """
 
 from __future__ import annotations
@@ -23,18 +31,33 @@ from typing import Optional
 
 # 素材を表す Fake（Fake の直後が素材名のものだけ。区切りの空白・ハイフン・スラッシュは許す）
 _FAUX_MATERIALS = (
-    r"pearls?|leather|fur|suede|feathers?|shearling|mouton|"
+    r"(?:mabe|baroque|cotton|freshwater)[\s\-]+pearls?|pearls?|leather|fur|suede|feathers?|shearling|mouton|"
     r"crocodile|croc|alligator|python|snake(?:skin)?|ostrich|lizard|"
     r"wood|tortoise(?:shell)?"
 )
-_FAUX_RE = re.compile(r"\bfake[\s\-]*(" + _FAUX_MATERIALS + r")\b", re.IGNORECASE)
-# 宝石・貴石の Fake は Simulated（FTC の宝飾品ガイドの表記）
-_SIMULATED_RE = re.compile(
-    r"\bfake[\s\-]*(diamonds?|gems?|gemstones?|stones?|rub(?:y|ies)|emeralds?|sapphires?|crystals?|jewels?)\b",
+# 2026-12-02: Imitation（イミテーションパール等）も素材の言い換えにする（BUZZ のシャネル Imitation Pearl が 11/29 に削除された）
+_FAUX_RE = re.compile(r"\b(?:fake|imitation)[\s\-]*(" + _FAUX_MATERIALS + r")\b", re.IGNORECASE)
+# 素材名の後ろに付いた Imitation（"Faux Pearl Imitation"・"Pearl Imitation"）
+_FAUX_AFTER_RE = re.compile(r"\b(" + _FAUX_MATERIALS + r")[\s\-]+imitation\b", re.IGNORECASE)
+# 宝石・貴石の Fake / Imitation は Simulated（FTC の宝飾品ガイドの表記）
+_GEMS = r"diamonds?|gems?|gemstones?|stones?|rub(?:y|ies)|emeralds?|sapphires?|crystals?|jewels?"
+_SIMULATED_RE = re.compile(r"\b(?:fake|imitation)[\s\-]*(" + _GEMS + r")\b", re.IGNORECASE)
+# 「ダイヤモンド風」「パール調」の英訳（Diamond Style・Pearl Style・Pearl-like）。
+# 宝石の "-like" は使い方が広い（diamond-like carbon = DLC コーティング等）ので Style だけ。"Like New" は対象外。
+_GEM_STYLE_RE = re.compile(
+    r"\b(?:(diamonds?|rub(?:y|ies)|emeralds?|sapphires?|crystals?|pearls?)[\s\-]*style"
+    r"|(pearls?)[\s\-]*like(?![\s\-]*new\b))\b",
     re.IGNORECASE,
 )
-# 言い換え後に残っていれば偽物の疑いとする語（英語タイトル）
-_EN_COUNTERFEIT_RE = re.compile(r"\b(?:fake|replica|counterfeit|knock[\s\-]?offs?|bootleg)\b", re.IGNORECASE)
+_FAUX_DUP_RE = re.compile(r"\b(faux|simulated)(?:\s+\1)+\b", re.IGNORECASE)
+# 「インボイスコピー可」等: 書類のコピーが付くという事実は残し、Copy の語を使わない表現にする（Photocopied Invoice）
+_DOC = r"invoices?|receipts?|warranty(?:\s+cards?)?|guarantee(?:\s+cards?)?|certificates?"
+_DOC_COPY_RE = re.compile(r"\b(" + _DOC + r")[\s\-]+cop(?:y|ies)\b", re.IGNORECASE)
+_COPY_OF_DOC_RE = re.compile(r"\bcop(?:y|ies)\s+of\s+(?:the\s+|a\s+)?(" + _DOC + r")\b", re.IGNORECASE)
+# 言い換え後に残っていれば偽物の疑いとする語（英語タイトル）。素材・宝石の Imitation は上で Faux / Simulated にしてある。
+# Copy は書類以外（製図用品の「コピーダウン」等）にも使うので対象にしない（日本語の「コピー品」は _JP_TITLE_RE で判定）。
+_EN_COUNTERFEIT_RE = re.compile(
+    r"\b(?:fake|replica|counterfeit|knock[\s\-]?offs?|bootleg|imitation)\b", re.IGNORECASE)
 
 
 def _keep_case(word: str, src: str) -> str:
@@ -63,7 +86,15 @@ def fix_faux_material_en(text: str, title_jp: str = "") -> str:
     if not text:
         return text or ""
     s = _FAUX_RE.sub(lambda m: _keep_case("Faux", m.group(0)[:4]) + " " + m.group(1), text)
+    s = _FAUX_AFTER_RE.sub(lambda m: _keep_case("Faux", m.group(1)) + " " + m.group(1), s)
     s = _SIMULATED_RE.sub(lambda m: _keep_case("Simulated", m.group(0)[:4]) + " " + m.group(1), s)
+    s = _GEM_STYLE_RE.sub(
+        lambda m: _keep_case("Faux" if (m.group(1) or m.group(2)).lower().startswith("pearl") else "Simulated",
+                             m.group(1) or m.group(2))
+        + " " + (m.group(1) or m.group(2)), s)
+    s = _FAUX_DUP_RE.sub(lambda m: m.group(1), s)
+    s = _DOC_COPY_RE.sub(lambda m: _keep_case("Photocopied", m.group(1)) + " " + m.group(1), s)
+    s = _COPY_OF_DOC_RE.sub(lambda m: _keep_case("Photocopied", m.group(1)) + " " + m.group(1), s)
     if title_jp and _TRAILING_FAKE_RE.search(s):
         for rx, mat in _JP_FAUX:
             if rx.search(title_jp):
@@ -89,7 +120,11 @@ _JP_ADMISSION_RE = re.compile(
 _JP_CONDITIONAL_BEFORE = re.compile(r"(?:万が一|万一|もし|仮に)[、,\s　]*[^。！]{0,12}$")
 # 直後が仮定・否定の続きなら対象外（「本物ではない場合」「正規品ではないと判断された場合」）
 _JP_CONDITIONAL_AFTER = re.compile(r"^[^。！]{0,20}?(?:場合|際|とき|時|なら|であれば|と判断|と判明|と鑑定)")
-_JP_TITLE_RE = re.compile(r"偽物|コピー品|スーパーコピー|レプリカ品|N級|ブランド風")
+# 2026-12-02: 主要ブランド名＋風・タイプ・調（「シャネル風」等。他社ブランドに似せた商品）も追加
+_JP_TITLE_RE = re.compile(
+    r"偽物|コピー品|スーパーコピー|レプリカ品|N級|ブランド風"
+    r"|(?:シャネル|エルメス|ヴィトン|グッチ|ディオール|プラダ|セリーヌ|カルティエ|ティファニー|ロレックス|オメガ|ブルガリ)"
+    r"\s*(?:風|タイプ|調|ライク)(?!ー|ラ|ン)")
 _FAKE_NOT_RE = re.compile(r"FAKE\s*[/／]?\s*NOT", re.IGNORECASE)
 
 
