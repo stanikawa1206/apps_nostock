@@ -15,6 +15,8 @@ novelty_check.py — ノベルティ・非売品を出品しない（2026-12-02�
      - 顧客限定のセール・特招会（売っている物は通常の製品）
      - 「非売品として展示」（店頭で展示用に売らなかった、という経歴で、物は通常の製品）
      - 付属のショップ袋が非売品（「紙袋は非売品です」）
+     - 出品者の他の商品の列挙（「他 … 非売品ボールペン … など出品しています」。12/02 バーバリー）
+     - 撮影用の小物が非売品（「バッグチャームは写真用です。非売品です」。「ノベルティ」と書かれていれば対象。12/02 シャネル）
      - 否定（「ノベルティではありません」）
      - 検索用の語の羅列（「文具 ノベルティ グッズ」「メンズ レディース」と並ぶ所。ハッシュタグ「#ノベルティ」は対象）
   3) トレカ（card_listing_check.CARD_CATEGORY_GROUPS）: 正式なプロモカードは「非売品」「NOT FOR SALE」「特典」と
@@ -45,9 +47,14 @@ _CARD_GOODS_RE = re.compile(
     re.IGNORECASE)
 
 _DESC_RE = re.compile(f"(?:{_STRONG}|{_WEAK})", re.IGNORECASE)
+_WEAK_RE = re.compile(_WEAK, re.IGNORECASE)
 # ショップ全体の説明（直後の同じ文の中に「含みます」「取り扱って」「多数ございます」等）
 _SHOP_WIDE_AFTER = re.compile(
     r"^[^。\n]{0,60}?(?:含み|含ま|含ん|取り?扱|扱って|扱い|出品して(?:い|お)|多数|取引実績|出品予定|順次出品)")
+# 出品者の他の商品の列挙（「他 リバティ / 非売品ボールペン / ポロラルフローレン / など出品しています」。改行をまたぐ）
+_SHOP_LIST_AFTER = re.compile(r"^[^。]{0,80}?(?:など|等)\s*(?:も)?\s*出品")
+# 撮影用の小物（「バッグチャームは写真用です。非売品です」。出品者の小物で、ブランドのノベルティではない）
+_PROP_BEFORE = re.compile(r"(?:写真用|撮影用|撮影小物|ディスプレイ用)[^\n]{0,15}$")
 _NEGATION_AFTER = re.compile(r"^(?:品|商品|製品)?(?:では|じゃ)(?:ありません|ない|御座いません|ございません)")
 _DISPLAY_AFTER = re.compile(r"^として展示")
 # 付属のショップ袋が非売品（袋は商品ではない）
@@ -76,7 +83,10 @@ def _is_seo_list(text: str, start: int, end: int) -> bool:
 def _desc_hit(desc: str) -> Optional[str]:
     for m in _DESC_RE.finditer(desc):
         after = desc[m.end():m.end() + 80]
-        if _SHOP_WIDE_AFTER.search(after) or _NEGATION_AFTER.search(after) or _DISPLAY_AFTER.search(after):
+        if (_SHOP_WIDE_AFTER.search(after) or _SHOP_LIST_AFTER.search(after) or _NEGATION_AFTER.search(after)
+                or _DISPLAY_AFTER.search(after)):
+            continue
+        if _WEAK_RE.fullmatch(m.group(0)) and _PROP_BEFORE.search(desc[max(0, m.start() - 30):m.start()]):
             continue
         if _BAG_BEFORE.search(desc[max(0, m.start() - 12):m.start()]):
             continue

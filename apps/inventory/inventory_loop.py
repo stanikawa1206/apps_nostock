@@ -14,7 +14,8 @@ inventory_loop.py
   - 完全 fetch_sold の後、check_remaining の前に WAIT_SECONDS 待つ（旧 daily_check と同じ）。
   - サイクル開始時に presets_lookup を作り直す（ブランド・カテゴリーの変更を反映）。
   - サイクル終了時だけ mst.control『日次処理停止』を確認し、1 なら NULL に戻して正常終了する。
-    自動再開はしない（再開は手動起動）。
+    自動再開はしない（再開は手動起動）。ただし再起動の要求（apps/inventory/inventory_restart.py）があれば、
+    停止メールを送らずに終了し、監視タスク inventory_monitor が起動し直す（2026-12-02）。
 
 監視:
   - 進捗（残りジョブ数・remaining 残件数）が STALL_ALERT_MINUTES 変化しなければメール（回復時も1通）。
@@ -45,6 +46,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from apps.common.utils import send_mail
+from apps.inventory import inventory_restart
 from apps.inventory.daily_check import (
     FETCH_ACTIVE,
     FETCH_SOLD,
@@ -504,9 +506,15 @@ def main() -> int:
                 break
             cycle_no += 1
 
+        restart = inventory_restart.is_requested()
         write_status(state="stopped", phase="停止", stopped_at=_now().isoformat(timespec="seconds"),
-                     stop_reason="mst.control 日次処理停止")
-        log(f"=== inventory_loop 正常終了（停止フラグ、{cycle_no} サイクル完了） ===")
+                     stop_reason="mst.control 日次処理停止" + ("（再起動の要求）" if restart else ""))
+        log(f"=== inventory_loop 正常終了（停止フラグ、{cycle_no} サイクル完了"
+            + ("、再起動の要求あり → 監視タスクが起動し直す" if restart else "") + "） ===")
+        if restart:
+            # 起動し直すのは監視タスク（inventory_monitor）。すぐ実行させる（失敗しても10分以内に定期実行で拾う）
+            inventory_restart.kick_monitor()
+            return 0
         send_mail(
             "在庫管理を停止しました（停止フラグ）",
             f"mst.control『日次処理停止』を検知したため、サイクル {cycle_no} の終了後に在庫管理を停止しました。\n"

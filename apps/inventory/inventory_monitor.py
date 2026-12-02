@@ -10,6 +10,7 @@ inventory_loop.py（在庫管理）の稼働状態を確認し、異常停止し
   - プロセスはあるが状態ファイルが更新されない → 通知（応答なし）
   - 異常終了したが inventory_loop 自身のメール送信に失敗していた → 通知
   - 停止フラグ・Ctrl+C による停止、未起動    → 通知しない
+  - 再起動の要求（inventory_restart.py）があれば、正常停止を確かめて起動し直す（失敗・停止しない時は通知。2026-12-02）
 同じ異常は1回だけ通知する（logs/inventory_monitor_state.json に記録）。
 異常が解消したら記録を消すため、その後にもう一度止まれば再び通知する。
 進捗（残り件数）の停止は inventory_loop 自身が通知する。
@@ -235,6 +236,12 @@ def check_ops_alerts() -> None:
 def main() -> int:
     HEARTBEAT_PATH.write_text(json.dumps({"at": datetime.now().isoformat(timespec="seconds")}), encoding="utf-8")
     check_inventory_loop()
+    # 再起動の要求（apps/inventory/inventory_restart.py）があれば、正常停止を確かめて起動し直す
+    try:
+        from apps.inventory import inventory_restart
+        inventory_restart.handle(_logger)
+    except Exception:
+        _logger.exception("在庫管理の再起動でエラー")
     # 在庫管理の監視（上）とは別の処理のため、こちらの失敗で上の監視を止めない（次回10分後に再実行）
     try:
         check_unpublished_recovery()
