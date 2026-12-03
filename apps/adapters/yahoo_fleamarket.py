@@ -20,7 +20,7 @@ Playwright/Selenium は使わず、サイト自身が使う JSON API を HTTP GE
 
 【カテゴリーグループごとの判定】（2026-11-16 谷川② のデジカメ・ビデオカメラ・レンズ・ペン・製図用品を追加）
   listing_ng_reason で、検索時（保存しない）と出品前（NG・出品不可flg=1）の両方で同じ判定をする。
-  - 腕時計: 腕時計以外（部品・ベルト・空箱など）。腕時計グループだけに適用する
+  - 腕時計: 腕時計以外（部品・ベルト・空箱・置時計・ペンダント／指輪時計など。apps/common/watch_check.py）。腕時計グループだけに適用する
     （他のグループに適用すると、ペンの「ギフトボックス入り」「ノブレス」などを誤って除外する）。
   - レンズ: Yahoo!フリマの交換レンズは単焦点／ズームの区別が無いので、タイトルから eBay の Type を決める
     （lens_type_from_title）。決められない商品（付属品・焦点距離の表記なし）は出品しない。
@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 from PIL import Image
 
+from apps.common import watch_check
 from apps.inventory import ops_stats
 
 VENDOR_NAME = "ＰａｙＰａｙフリマ"
@@ -94,109 +95,20 @@ TITLE_BRAND_RULES = {
 
 # =========================
 # 腕時計以外（部品・ベルト・空箱・冊子など）の判定
-# Yahoo!フリマの腕時計カテゴリーには本体以外の商品が多い（2026-11-11 実測: 販売中 7,354件中 約6%。
-# 高級ブランドのコマ・尾錠・箱・冊子・工具など）。タイトルで明確に分かるものだけを NG にする。
-#   1) 本体以外であることの明記（空箱・ベルトのみ・部品取り 等）
-#   2) 部品・付属品の語（コマ・尾錠・保証書・冊子・工具 等）があり、稼働・電池・クォーツ・本体などの記載が無い
-#   3) 箱・ベルト・ケース等の語があり、時計本体を表す語（腕時計・文字盤 等）が無い（スマートウォッチは対象外）
-# 「替えベルト付き」「箱あり」「コマ付属」のように後ろに 付き・あり 等が続く語は、本体に付いてくる物として数えない。
+# 2026-12-03 apps/common/watch_check.py に移して全仕入先に使う（置時計・ペンダントウォッチ・指輪時計も加えた）。
+# ここの関数名は検索時の除外・既存のテストのために残す。
 # =========================
-_NON_WATCH_EXPLICIT = re.compile(
-    r"空箱|(箱|ボックス|box|ケース|冊子|説明書|取説|保証書|ギャランティ|タグ|ベルト|バンド|ブレス|ストラップ|コマ|駒|文字盤"
-    r"|ムーブメント|尾錠|バックル|ベゼル|ガラス|部品|パーツ)(だけ|のみ)|部品取り|純正部品|修理用|補修用|リペア用"
-    r"|(ジェネリック|互換|社外)パーツ"
-)
-_ACCESSORY_PHRASE = re.compile(r"(時計|ウォッチ)\s*保護|保護\s*(ケース|カバー)|(ベゼル|リューズ)\s*ガード")
-_PART_WORDS = [
-    "部品", "パーツ", "コマ", "駒", "尾錠", "バックル", "中留", "クラスプ", "エンドピース", "弓カン", "弓菅", "バネ棒", "風防",
-    "巻き芯", "巻芯", "パッキン", "交換用", "替えベルト", "替えバンド", "時計ベルト", "時計バンド", "腕時計ベルト",
-    "ギャランティ", "ギャランティー", "ギャランティカード", "ギャランティーカード", "保証書", "冊子", "プライスタグ", "工具", "ツール", "ドライバー", "巾着", "ポーチ", "保存袋",
-    "ウォッチスタンド", "時計スタンド", "ディスプレイスタンド", "ワインディング", "巻き上げ機", "図鑑", "ムック",
-    "ウォレット", "財布", "時計用", "ウォッチ用", "watch用",
-]
-_AMBIGUOUS_WORDS = [
-    "ベルト", "バンド", "ブレスレット", "ブレス", "ストラップ", "箱", "ボックス", "box", "ケース", "収納", "スタンド",
-    "充電器", "ケーブル", "リューズ", "竜頭", "りゅうず", "ガード", "プロテクター", "説明書", "取説",
-]
-
-
-def _word_re(words):
-    return re.compile("(" + "|".join(sorted(map(re.escape, words), key=len, reverse=True)) + ")")
-
-
-_PART_RE = _word_re(_PART_WORDS)
-_AMBIGUOUS_RE = _word_re(_AMBIGUOUS_WORDS)
-_FOLLOWED_BY_EXTRA = re.compile(r"^[^。、]{0,10}?(付き|付属|付|つき|あり|有り|有|無し|なし|欠品|交換済|セット|式|タイプ)")
-# カタカナの語のすぐ後ろにカタカナが続く場合は別の語の一部（コマンダー・スポーチュラ 等）
-_KATAKANA_WORD = re.compile(r"^[ァ-ヶー]+$")
-_KATAKANA_NEXT = re.compile(r"[ァ-ヶー]")
-_LIVE_BODY = re.compile(r"本体|稼働|稼動|動作")
-_STRONG_BODY = re.compile(
-    r"本体|bt\d+%|バッテリー|稼働|稼動|動作|電池|クォーツ|クオーツ|quartz|自動巻|オートマチック|オート(?!バイ)|automatic"
-    r"|手巻|ソーラー|solar|電波|メカニカル|スマートウォッチ|apple ?watch|series ?\d"
-)
-_WEAK_BODY = re.compile(
-    r"(腕?時計|ウォッチ|watch)(?!\s*(用|ベルト|バンド|ケース|ボックス|box|箱|スタンド|尾錠|付属品|工具|ツール|ギャランティ"
-    r"|保証書|冊子|ポーチ|巾着|バックル|コマ|駒|携帯))|文字盤|ダイヤル|アナログ|デジタル|クロノグラフ|chronograph"
-)
-SMARTWATCH_CATEGORY_ID = 40976
-
-# 説明文: 本体が無いことの明記・「〜のみの出品」
-_DESC_NO_BODY = re.compile(
-    r"(時計)?本体(は|が)?(付属|含まれ|ついて|付いて|入って|ござい)(い)?(ません|おりません|ない)|本体(なし|無し)"
-    r"|本体は(含み|付き|つき)ません|時計(本体)?ではありません"
-)
-_DESC_ONLY = re.compile(
-    r"(ベルト|バンド|ブレス|ブレスレット|ストラップ|革ヒモ|コマ|駒|部品|パーツ|箱|ケース|ボックス|box|保証書|ギャランティ|冊子"
-    r"|説明書|取扱説明書|尾錠|バックル|ベゼル|リューズ|竜頭|風防|文字盤|ムーブメント)(部分)?(のみ|だけ)(の)?"
-    r"(出品|販売|お取引|お取り引き|です|となります|になります)"
-)
-
-
-def _part_hits(regex, t: str) -> List[str]:
-    out = []
-    for m in regex.finditer(t):
-        if _KATAKANA_WORD.match(m.group(0)) and _KATAKANA_NEXT.match(t, m.end()):
-            continue
-        if _FOLLOWED_BY_EXTRA.match(t[m.end():m.end() + 14]):
-            continue
-        out.append(m.group(0))
-    return out
+SMARTWATCH_CATEGORY_ID = watch_check.SMARTWATCH_CATEGORY_ID
 
 
 def non_watch_reason(title: Optional[str], category_id: Optional[int] = None) -> Optional[str]:
-    """タイトルから腕時計本体ではないと明確に分かる場合はその理由、それ以外は None。"""
-    t = _normalize_title(title)
-    m = _NON_WATCH_EXPLICIT.search(t)
-    if m:
-        return f"本体以外の明記「{m.group(0)}」"
-    m = _ACCESSORY_PHRASE.search(t)
-    if m and not _STRONG_BODY.search(t):
-        return f"付属品「{m.group(0)}」"
-    parts = _part_hits(_PART_RE, t)
-    if parts:
-        # 冊子だけの場合は、商品名の AUTOMATIC 等ではなく稼働・本体の記載だけを本体の印にする
-        body = _LIVE_BODY.search(t) if set(parts) == {"冊子"} else _STRONG_BODY.search(t)
-        if not body:
-            return f"部品・付属品「{parts[0]}」"
-    if category_id != SMARTWATCH_CATEGORY_ID:
-        amb = _part_hits(_AMBIGUOUS_RE, t)
-        if amb and not _STRONG_BODY.search(t) and not _WEAK_BODY.search(t):
-            return f"付属品のみ「{amb[0]}」"
-    return None
+    """タイトルから腕時計本体ではないと明確に分かる場合はその理由、それ以外は None（watch_check.non_watch_reason）。"""
+    return watch_check.non_watch_reason(title, category_id)
 
 
 def non_watch_reason_desc(description: Optional[str]) -> Optional[str]:
-    """説明文に本体が無いことが明記されていればその理由。「付属品は箱のみです」は本体の商品なので数えない。"""
-    t = _normalize_title(description)
-    m = _DESC_NO_BODY.search(t)
-    if m:
-        return f"説明文「{m.group(0)}」"
-    for m in _DESC_ONLY.finditer(t):
-        if "付属" in t[max(0, m.start() - 12):m.start()]:
-            continue
-        return f"説明文「{m.group(0)}」"
-    return None
+    """説明文に本体が無いことが明記されていればその理由（watch_check.non_watch_reason_desc）。"""
+    return watch_check.non_watch_reason_desc(description)
 
 
 # =========================
@@ -299,8 +211,9 @@ def listing_ng_reason(title: Optional[str], category_id: Optional[int], category
     腕時計以外の判定は腕時計グループだけ。
     """
     if category_group == WATCH_CATEGORY_GROUP:
-        nw = non_watch_reason(title, category_id)
-        return f"腕時計以外: {nw}" if nw else None
+        # 検索時は商品名だけ（置時計等・ペンダント／指輪時計・部品・付属品。2026-12-03 watch_check）
+        ng = watch_check.precheck(title, None, category_id)
+        return f"腕時計以外: {ng[1]}" if ng else None
     if category_group == LENS_CATEGORY_GROUP:
         lens_type, why = lens_type_from_title(title)
         return None if lens_type else f"レンズ種別不明: {why}"
@@ -648,10 +561,7 @@ def listing_ng_reason_rec(rec: Dict[str, Any], category_group: Optional[str]) ->
     出品前の確認用: 商品詳細から出品しないと分かればその理由（listing_ng_reason と同じ判定）。
     腕時計グループは説明文の「本体なし」等も見る。
     """
-    reason = listing_ng_reason(rec.get("title_jp"), rec.get("yahoo_category_id"), category_group)
-    if reason:
-        return reason
     if category_group == WATCH_CATEGORY_GROUP:
-        nw = non_watch_reason_desc(rec.get("description"))
-        return f"腕時計以外: {nw}" if nw else None
-    return None
+        ng = watch_check.precheck(rec.get("title_jp"), rec.get("description"), rec.get("yahoo_category_id"))
+        return f"腕時計以外: {ng[1]}" if ng else None
+    return listing_ng_reason(rec.get("title_jp"), rec.get("yahoo_category_id"), category_group)

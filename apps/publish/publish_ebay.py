@@ -89,6 +89,7 @@ from apps.publish import brand_check
 from apps.publish.novelty_check import novelty_reason
 from apps.publish import ivory_check
 from apps.common import listing_block
+from apps.common import watch_check
 from datetime import datetime
 
 # ========= 固定値／運用設定 =========
@@ -923,12 +924,15 @@ def finalize_title_en(title_en: str, title_jp: str = "", category_id_ebay: Optio
          GUCCI の Marmont（マーモント・マンモート）の誤訳 Mammoth を Marmont にする（2026-12-03）
       1) eBay が拒否する表現・記号の除去（sanitize_title_policy_words。記号は空白に置き換えて単語がくっつかないようにする）
       2) mst.title_replace_rules（TITLE_RULES。main() の起動時に読み込む。category_id_ebay 指定のルールはそのカテゴリーだけ）
+         腕時計・懐中時計（31387・3937）の Radio Clock → Radio-Controlled Watch・World Clock → World Time 等（2026-12-03）
+      2.5) 腕時計・懐中時計: Pocket Watch の重複と単独の Clock（watch_check.fix_watch_title。2026-12-03）
       3) 80文字に収める
     """
     s = fix_faux_material_en(title_en or "", title_jp)
     s = ivory_check.fix_marmont(s, title_jp)
     s = sanitize_title_policy_words(s)
     s = apply_title_rules_literal_ci(s, TITLE_RULES, category_id_ebay)
+    s = watch_check.fix_watch_title(s, title_jp, category_id_ebay)
     return smart_truncate80(s)
 
 def shipping_usd_from_jpy(jpy: int, usd_jpy_rate: float) -> str:
@@ -1655,6 +1659,20 @@ def heavy_check_detail(
                             "同一商品" if blk_reason.startswith("eBay の偽物") else "登録済み",
                             debug_unavailable_dump, writes_since_commit)
 
+    # === 腕時計グループ: 腕時計以外の除外と懐中時計のカテゴリー（2026-12-03 apps/common/watch_check.py。全アカウント・全仕入先） ===
+    # eBay は腕時計カテゴリーのタイトルの Clock を LP_KWS_ClockinWatches で拒否する。翻訳・英語の言い換えより前に、
+    # 置時計・掛時計等、ペンダントウォッチ・指輪時計、時計本体を含まない部品・付属品を出品しない（出品前除外として記録）。
+    # 懐中時計は仕入先で腕時計カテゴリーでも eBay 3937（Pocket Watches・Type=Pocket Watch）で出品する。
+    if category_group == watch_check.WATCH_CATEGORY_GROUP:
+        w_ng = watch_check.precheck(rec.get("title_jp"), rec.get("description"), rec.get("yahoo_category_id"))
+        if w_ng:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, watch_check.NG_HEAD, w_ng[1], w_ng[0],
+                                debug_unavailable_dump, writes_since_commit)
+        pocket = watch_check.pocket_route(rec.get("title_jp"))
+        if pocket and (str(category_id_ebay), type_ebay, department) != pocket:
+            print(f"  └─ [POCKET] 懐中時計: {category_id_ebay}/{type_ebay}/{department} → {'/'.join(pocket)}", flush=True)
+            category_id_ebay, type_ebay, department = pocket
+
     # === トレカ: 単品以外（BOX・パック・まとめ等）と、グレードを正しく渡せない鑑定品の NG（2026-11-24） ===
     # 183454（単品カード）への誤出品と、鑑定品を未鑑定の Condition で出すのを防ぐ。
     # 偽物疑いと同じく 出品不可flg=1 にして候補から外す（毎回の再判定をしない）。
@@ -1683,7 +1701,9 @@ def heavy_check_detail(
     # 検索時にタイトルで除外しているが、検索前から保存済みの商品と、説明文にだけ書かれている場合（腕時計）をここで止める。
     # 偽物疑いと同じく 出品不可flg=1 にして候補から外す（毎回の再判定をしない）。
     if vendor_name == yahoo.VENDOR_NAME:
-        ng_reason = yahoo.listing_ng_reason_rec(rec, category_group)
+        # 腕時計は上の watch_check で判定済み（2026-12-03 から全仕入先）
+        ng_reason = (yahoo.listing_ng_reason_rec(rec, category_group)
+                     if category_group != watch_check.WATCH_CATEGORY_GROUP else None)
         if ng_reason:
             ng_head = yahoo.LISTING_NG_HEADS[category_group]
             print(f"  └─ [NG] {ng_head}: {ng_reason}", flush=True)
@@ -2076,8 +2096,16 @@ def heavy_check_detail(
                                 "ブランド不一致", debug_unavailable_dump, writes_since_commit)
 
     # === 6) 翻訳/整形（OKルート） ===
+    is_watch = category_group == watch_check.WATCH_CATEGORY_GROUP
     existing_en = fetch_existing_title_en(conn, vendor_name, sku)
     if existing_en:
+        # 腕時計: 保存済みの英語タイトルに Desk/Table/Wall/Alarm Clock 等があれば、言い換え（finalize_title_en）の前に止める
+        clk = watch_check.clock_reason_en(existing_en) if is_watch else None
+        if clk:
+            rec["title_en"] = existing_en
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, watch_check.NG_HEAD,
+                                f"置時計・掛時計等: {clk}", watch_check.CODE_CLOCK, debug_unavailable_dump,
+                                writes_since_commit)
         # 保存済みのタイトルにも置換ルールと禁止表現の除去を出品時に適用する（結果は upsert で DB にも残る）
         rec["title_en"] = clean_for_ebay(ensure_title_labels(
             finalize_title_en(adjust_title_materials(existing_en, material_result), jp_title, category_id_ebay),
@@ -2088,6 +2116,7 @@ def heavy_check_detail(
             rec.get("title_jp") or "",
             rec.get("description") or "",
             expected_brand_en=expected_brand_en,
+            category_group=category_group,
         ) or ""
 
         if not title_en_raw.strip():
@@ -2099,6 +2128,12 @@ def heavy_check_detail(
             return None, debug_unavailable_dump, writes_since_commit, 0, 1
 
         title_en_post = postprocess_title(rec.get("title_jp") or "", rec.get("description") or "", title_en_raw)
+        clk = watch_check.clock_reason_en(title_en_post) if is_watch else None
+        if clk:   # 腕時計: 翻訳に Desk/Table/Wall/Alarm Clock 等があれば、言い換えの前に止める
+            rec["title_en"] = title_en_post
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, watch_check.NG_HEAD,
+                                f"置時計・掛時計等: {clk}", watch_check.CODE_CLOCK, debug_unavailable_dump,
+                                writes_since_commit)
         title_en = finalize_title_en(adjust_title_materials(title_en_post, material_result), jp_title, category_id_ebay)
         rec["title_en"] = clean_for_ebay(ensure_title_labels(title_en, material_label_keys))
 
@@ -2127,7 +2162,7 @@ def heavy_check_detail(
             # 1回だけ翻訳し直す（モンテグラッパ → "Montblanc"、ロエベ → 保存済みの "CHANEL ..." 等）。それでも違えば出品しない。
             print(f"  └─ [BRAND] {brand_ng} → 翻訳し直す: {title_en_now[:80]}", flush=True)
             retry_raw = translate_to_english(jp_title, rec.get("description") or "",
-                                             expected_brand_en=default_brand_en) or ""
+                                             expected_brand_en=default_brand_en, category_group=category_group) or ""
             if retry_raw.strip():
                 retry_en = clean_for_ebay(ensure_title_labels(
                     finalize_title_en(adjust_title_materials(postprocess_title(jp_title, rec.get("description") or "",
@@ -2204,6 +2239,7 @@ def heavy_check_detail(
                 expected_brand_en=expected_brand_en,
                 model_jp=_model_jp_desc,
                 model_us=_model_us_desc,
+                category_group=category_group,
             )
             desc_en = fix_faux_material_en(clean_for_ebay(desc_en_raw))  # 説明文の Fake Pearl 等も Faux に
             desc_en = ivory_check.fix_marmont(desc_en, jp_title, desc_jp)  # GG Mammoth → GG Marmont（誤訳）
@@ -2219,6 +2255,18 @@ def heavy_check_detail(
     if material_label_keys:
         # 動物素材の種と毛皮の原産国（eBay 動物製品ポリシー・米国の毛皮製品表示法）
         desc_en = desc_en.rstrip() + "\n\n" + description_material_note(material_label_keys)
+
+    # === 6.8) 腕時計: 英語の Clock（2026-12-03 apps/common/watch_check.py） ===
+    # 英語タイトル・説明文に Desk/Table/Wall/Alarm Clock 等があれば、言い換えの前に止める。通った商品だけ説明文の
+    # Radio-controlled clock・World clock・Railway clock 等を直す（タイトルは finalize_title_en の title_replace_rules と
+    # watch_check.fix_watch_title で直してある）。
+    if is_watch:
+        clk = watch_check.clock_reason_en(rec.get("title_en") or "", desc_en)
+        if clk:
+            return _precheck_ng(conn, rec, vendor_name, sku, preset, account, watch_check.NG_HEAD,
+                                f"置時計・掛時計等: {clk}", watch_check.CODE_CLOCK, debug_unavailable_dump,
+                                writes_since_commit)
+        desc_en = watch_check.fix_watch_description(desc_en, category_id_ebay)
 
     # === 6.9) 象牙（2026-12-03 apps/publish/ivory_check.py。全アカウント・全仕入先・全カテゴリー） ===
     # 日本語の象牙は 4.9 で止めてある。ここでは翻訳後の英語タイトル・説明文の規制素材の表現（Carved Ivory・Mammoth Ivory・

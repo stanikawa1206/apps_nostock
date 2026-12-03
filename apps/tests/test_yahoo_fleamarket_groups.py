@@ -31,11 +31,15 @@ class WatchRulesOnlyForWatchTest(unittest.TestCase):
     PEN_TITLES = [
         "クロス(cross) クラシックセンチュリー クラシックブラック プレミアムギフトボックス入り 高級",
         "o1174 希少な箱付新品同様品　MONTBLANC　モンブラン　ノブレス　ボールペン　ゴールド",
+        "パイロット 万年筆 専用ケース 本革",
     ]
+    # 腕時計の判定なら NG になる語（2026-12-03 の改善で「ギフトボックス入り」「ノブレス」は腕時計でも NG にしない）
+    WATCH_NG_PEN_TITLES = ["パイロット 万年筆 専用ケース 本革"]
 
     def test_pen_titles_are_watch_ng_but_not_pen_ng(self):
+        for t in self.WATCH_NG_PEN_TITLES:
+            self.assertIsNotNone(yf.non_watch_reason(t, BALLPOINT), t)
         for t in self.PEN_TITLES:
-            self.assertIsNotNone(yf.non_watch_reason(t, BALLPOINT), t)        # 腕時計の判定なら NG になる語
             self.assertIsNone(yf.listing_ng_reason(t, BALLPOINT, PEN), t)     # ペンでは判定しない
 
     def test_camera_titles_not_ng(self):

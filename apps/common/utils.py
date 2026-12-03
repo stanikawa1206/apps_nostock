@@ -37,6 +37,8 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
 
+from apps.common.watch_check import WATCH_CATEGORY_GROUP, WATCH_PROMPT_RULE
+
 
 # ------------------------------------------------------------
 # .env 読み込み（ここは import 時にやってOK）
@@ -390,10 +392,13 @@ def translate_to_english(
     jp_title: str,
     description_jp: str | None = None,
     expected_brand_en: str | None = None,
+    category_group: str | None = None,
 ) -> str:
     jp_title = (jp_title or "").strip()
     if not jp_title:
         return ""
+    # 腕時計グループは「時計」を Clock と訳さない（eBay LP_KWS_ClockinWatches。2026-12-03 apps/common/watch_check.py）
+    watch_rule = WATCH_PROMPT_RULE if category_group == WATCH_CATEGORY_GROUP else ""
 
     description_jp = description_jp or ""
 
@@ -460,6 +465,7 @@ STRICT RULES:
 
 Keep the title simple and factual.
 Use only information explicitly written in Japanese.
+{watch_rule}
 
 Output only the final English title (max 80 characters).
 No quotes. No explanations.
@@ -662,6 +668,7 @@ def generate_ebay_description(
     expected_brand_en: str | None = None,
     model_jp: str = "",
     model_us: str = "",
+    category_group: str | None = None,
 ) -> str:
     """
     eBay用 英語説明文生成
@@ -708,6 +715,7 @@ Rewrite the Japanese product description into clear English.
 - Never include the seller's store name, address, phone number, email, URL, SNS/messaging account, business hours, or any other way to contact the seller outside of eBay. Only describe the product itself.
 
 {brand_rule}
+{WATCH_PROMPT_RULE if category_group == WATCH_CATEGORY_GROUP else ""}
 """.strip()
 
     user_content = f"""
