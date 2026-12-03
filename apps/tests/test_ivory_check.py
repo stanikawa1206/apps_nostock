@@ -104,6 +104,11 @@ class EnglishMaterialTest(unittest.TestCase):
         self.assertIsNotNone(ic.english_material_reason("Brooch", "This brooch is made of ivory.<br>Size: 3cm"))
         self.assertIsNotNone(ic.english_material_reason("Brooch", "Material: Ivory\nSize: 3cm"))
         self.assertIsNotNone(ic.english_material_reason("Brooch", "This is not real ivory but resin."))  # 模造象牙
+        # 色と明らかでない「made of ivory」は止める（象牙と革でできた商品の可能性。12/03 ユーザー指示）
+        for desc in ["It is made of ivory and beige leather and PVC.", "Made of ivory, silver and leather.",
+                     "This is made of ivory leather.", "Material: Ivory, Leather", "Colors: genuine ivory and gold",
+                     "Material: Natural Ivory", "- **Material:** Ivory<br>- **Size:** 3cm", "Material: Leather × Ivory"]:
+            self.assertIsNotNone(ic.english_material_reason("Wallet", desc), desc)
 
     def test_no_false_hits(self):
         for title, desc in [
@@ -114,8 +119,13 @@ class EnglishMaterialTest(unittest.TestCase):
             ("HERMES Calvi Card Case", "- **Color:** Natural Ivory<br>- **Hardware Color:** Silver"),  # ナタ
             ("LV Kusama Zippy", "white dots have aged to a rich antique ivory color."),
             ("Joshua Ellis Stole", "The colors include solid ivory and concrete gray."),
-            ("GUCCI Wallet", "It is made of ivory and beige leather and PVC."),
             ("GUCCI Wallet", "The wallet is made of ivory-colored leather."),
+            ("GUCCI Wallet", "It is made of ivory color leather and PVC."),
+            ("HERMES Carre", "The scarf is made of ivory white silk twill."),
+            ("GUCCI Wallet", "Material: Leather\nColor: Ivory"),
+            ("GUCCI Wallet", "- **Material:** Leather<br>- **Color:** Ivory"),
+            ("GUCCI Wallet", "Material: Leather, Color: Ivory"),
+            ("Coat", "Material: Wool, vegetable ivory buttons"),
             ("SEIKO Spirit", "covered with a pale green (ivory-like) luminescent paint"),
             ("LOEWE Bracelet", "tortoiseshell-like resin, not real tortoiseshell."),
             ("HERMES Corozo Earrings", "Material: Metal and Corozo (Ivory Palm)"),

@@ -29,6 +29,9 @@ COLOR_WORD = "Cream"
 # ------------------------------------------------------------------
 # 英語の規制素材の表現（象牙・牙・歯・ゾウの毛・サイの角・タイマイ）
 # ------------------------------------------------------------------
+_COLOR_WORDS = r"(?:colou?r(?:ed|s)?|tones?d?|shades?|hues?)\b"
+# Ivory の直後が white・color 等（色と明らか）か、palm・nut（コロゾ。植物）なら素材の記載としない
+_NOT_COLOR_OR_PLANT = r"(?![ \t-]*(?:white\b|palms?\b|nuts?\b|" + _COLOR_WORDS + r"))"
 _ANIMALS = r"(?:elephant|mammoth|walrus|narwhal|hippo(?:potamus)?|sperm[ \t-]+whale|whale|warthog|boar|orca)"
 _EN_RULES = [
     # 素材・由来を示す語 + Ivory（Genuine Ivory・Carved Ivory・Mammoth Ivory・Faux Ivory 等。Vegetable Ivory は植物なので Tagua Nut に言い換える）
@@ -42,10 +45,13 @@ _EN_RULES = [
         r"tusks?|tooth|teeth|bones?|material|substitute|imitation|motif|"
         r"inlays?|inlaid|chopsticks?|hanko|inro|ojime|piano[ \t-]+keys?)\b", re.I)),
     ("象牙の記載", re.compile(
-        # 「made of ivory and beige leather」「made of ivory-colored leather」は色なので、ivory で文が終わる時だけ
+        # made of ivory・Material: Ivory は、直後に white・color/colored/tone/shade/hue が付いて色と明らかな時だけ対象外
+        # （「made of ivory and beige leather」「made of ivory leather」も、象牙と革でできた商品の可能性があるので止める）
         r"\b(?:made[ \t]+(?:of|from)|carved[ \t]+(?:from|of|in)|crafted[ \t]+from)[ \t]+"
-        r"(?:(?:genuine|real|natural)[ \t]+ivory\b|ivory(?=[ \t]*(?:[.;!)\n]|<br|$)))"
-        r"|\bmaterials?[ \t]*[:：][ \t]*(?:(?:genuine|real|natural)[ \t]+ivory\b|ivory(?=[ \t]*(?:[.;!)\n]|<br|$)))", re.I)),
+        r"(?:(?:genuine|real|natural)[ \t]+)?ivory\b" + _NOT_COLOR_OR_PLANT +
+        # 素材の行（Material: Leather × Ivory・**Material:** Ivory 等）に Ivory があれば止める（Color の後は対象外）
+        r"|\bmaterials?[ \t*]*[:：](?:(?!colou?r|<br)[^\n.;])*?(?<!vegetable[ \t-])\bivory\b" + _NOT_COLOR_OR_PLANT,
+        re.I)),
     # 動物 + 牙・歯・骨（Walrus Tusk・Whale Tooth・Elephant Bone 等）
     ("動物の牙・歯・骨", re.compile(
         _ANIMALS.replace("(?:", r"\b(?:", 1) + r"[ \t-]+(?:tusks?|tooth|teeth|bones?|hair)\b", re.I)),
@@ -56,10 +62,10 @@ _EN_RULES = [
 
 
 # 色として書かれた「Natural Ivory」（エルメスのナタ）・「antique ivory color」・「colors include solid ivory」は対象外。
-# 動物名の付いた表現（Mammoth Ivory 等）は色の文脈でも止める
-_ADJ_ONLY = re.compile(r"^(?:genuine|real|natural|authentic|solid|pure|antique)\b", re.I)
+# Genuine・Real・Authentic Ivory と、動物名の付いた表現（Mammoth Ivory 等）は色の文脈でも止める
+_ADJ_ONLY = re.compile(r"^(?:natural|solid|pure|antique)\b", re.I)
 _COLOR_BEFORE = re.compile(r"\b(?:colou?rs?|shades?|hues?|tones?)\b[^.\n<]{0,25}$", re.I)
-_COLOR_AFTER = re.compile(r"^[ \t-]*(?:colou?r(?:ed|s)?|tones?d?|shades?|hues?)\b", re.I)
+_COLOR_AFTER = re.compile(r"^[ \t-]*" + _COLOR_WORDS, re.I)
 # 「not real tortoiseshell」等の否定（タイマイだけ）
 _NEGATION_BEFORE = re.compile(r"\b(?:not|no|non|without|never)[ \t-]+(?:an?[ \t]+|made[ \t]+(?:of|from)[ \t]+|use[ \t]+)?$", re.I)
 
