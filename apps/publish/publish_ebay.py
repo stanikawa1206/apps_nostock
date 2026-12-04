@@ -2089,8 +2089,16 @@ def heavy_check_detail(
         if model_ng:
             return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(偽物疑い)", model_ng,
                                 "他社モデル名", debug_unavailable_dump, writes_since_commit)
-        brand_ng = brand_check.brand_mismatch_reason(
-            jp_title, default_brand_en, brand_check.load_brand_aliases(conn), "日本語の商品名")
+        brand_aliases = brand_check.load_brand_aliases(conn)
+        brand_ng = brand_check.brand_mismatch_reason(jp_title, default_brand_en, brand_aliases, "日本語の商品名")
+        # 2026-12-04: 商品名にも説明文にもプリセットのブランドが無い時だけ、AI で商品自体のブランドを確かめる
+        # （Item Specifics の Brand = プリセットのブランドなので、別メーカーの商品をそのまま出品しない）。
+        if not brand_ng and brand_check.needs_ai_brand_check(jp_title, desc_jp, default_brand_en, brand_aliases):
+            try:
+                brand_ng = brand_check.ai_brand_mismatch_reason(jp_title, desc_jp, default_brand_en, brand_aliases)
+            except Exception as e:
+                print(f"  └─ [BRAND] AIのブランド判定に失敗（出品は続ける）: {type(e).__name__}: {str(e)[:200]}",
+                      flush=True)
         if brand_ng:
             return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ブランド不一致)", brand_ng,
                                 "ブランド不一致", debug_unavailable_dump, writes_since_commit)
@@ -2367,7 +2375,7 @@ def build_pic_urls(
 # アカウント単位の制限を示す文言（25019 の parameters に入る）。2026-11-03 の BUZZ で実測。
 # 25019 は商品ごとの違反（"like new" の語・象牙・特殊文字など）とアカウント制限で同じ message になるため、
 # これらを含む 25019 は商品の問題ではないとして ポリシーNG（恒久的に候補から除外）にしない。
-# 7日間制限（Tutorial_Block_7D_NR）は ebay_api で AccountListingBlockedError になり、ここには来ない。
+# アカウントの新規出品制限は、制限名・日数を問わず ebay_api で AccountListingBlockedError になり、ここには来ない（2026-12-04）。
 ACCOUNT_RESTRICTION_MARKERS = ("restricted your ability to list", "Tutorial_Block")
 
 
@@ -3094,7 +3102,7 @@ def post_to_ebay(
         )
 
     except AccountListingBlockedError as e:
-        # アカウント単位の新規出品制限（25019 Tutorial_Block_7D_NR）。商品の問題ではないため、
+        # アカウント単位の新規出品制限（25019。制限名・日数を問わない）。商品の問題ではないため、
         # ListingLimit と同じくロックを外して商品を候補に戻し、呼び出し元（main）へ伝えて当日の処理を終える。
         print(f"⛔ 出品制限(アカウント): acct={acct} SKU={sku} errorId={e.code} block={e.block_name} detail={e.detail}")
 
@@ -3924,7 +3932,7 @@ def main():
             # アカウントの状態は DONE / EMPTY / LIMIT の3つ。
             #   DONE  : 当日の目標件数を達成 → 今日はもう処理しない（終了）
             #   EMPTY : 出品候補が無くなった → 今日はもう処理しない（終了）
-            #   BLOCKED: eBayのポリシー違反による新規出品制限（25019 Tutorial_Block_7D_NR）→ 今日はもう処理しない（終了）
+            #   BLOCKED: eBayのポリシー違反による新規出品制限（25019。制限名・日数を問わない）→ 今日はもう処理しない（終了）
             #   LIMIT : eBay側の出品制限 → 「一時停止」であり終了ではない。
             #           publish_manager.py が古い出品を削除して出品枠を確保し、
             #           close_reason をクリアすれば、そのアカウントは再び取得できる。
@@ -3992,7 +4000,7 @@ def main():
                 #   "DONE"  : 目標達成（今日は終了）
                 #   "EMPTY" : 出品候補が無い（今日は終了）
                 #   "LIMIT" : eBay側の出品制限（一時停止。publish_managerが解除すれば再開）
-                #   "BLOCKED": eBayのポリシー違反による新規出品制限（25019 Tutorial_Block_7D_NR。今日は終了）
+                #   "BLOCKED": eBayのポリシー違反による新規出品制限（25019。今日は終了）
                 #   （"NO_SPACE" は publish_manager が LIMIT 対応で終了できる出品が無かった時に書く。今日は終了）
                 close_detail = None
                 # 区分ごとの、ラクマの障害中で取り直しを待つ時刻（time.time()）
@@ -4151,7 +4159,7 @@ def main():
                             conn.commit()
 
                     except AccountListingBlockedError as e:
-                        # [アカウント終了④] eBayの新規出品制限（25019 Tutorial_Block_7D_NR）。
+                        # [アカウント終了④] eBayの新規出品制限（25019。制限名・日数を問わない）。
                         # 制限中はこのアカウントの出品が全件失敗するため、当日の処理を終える
                         # → close_reason="BLOCKED"。LIMITと違い publish_manager は出品枠確保をせず、
                         # 完了判定では終了扱い。翌日は publish_manager 起動時のリセットで再判定される。

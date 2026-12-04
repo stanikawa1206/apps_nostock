@@ -352,6 +352,94 @@ class IntegrationSourceTest(unittest.TestCase):
         self.assertNotIn('The brand must be "{expected_brand_en}"', src)
         self.assertNotIn("Do NOT output any other brand names", src)
         self.assertIn("NEVER replace it with", src)
+        # 2026-12-04: BRAND RULE を実際にプロンプトへ差し込む（2/27 から外れていた）。名前が無い時は書かせない
+        self.assertIn("{brand_rule}", src)
+        self.assertIn("names no brand, do NOT write", src)
+
+    def test_description_prompt_does_not_force_brand(self):
+        src = inspect.getsource(utils.generate_ebay_description)
+        self.assertNotIn('The brand is "{expected_brand_en}". Do not describe it as any other brand.', src)
+        self.assertIn("{brand_rule}", src)
+        self.assertIn("names no brand, do not state any brand", src)
+
+    def test_ai_brand_check_before_translation(self):
+        src = inspect.getsource(pe.heavy_check_detail)
+        i_ai = src.index("brand_check.ai_brand_mismatch_reason(")
+        self.assertLess(src.index("brand_check.needs_ai_brand_check("), i_ai)
+        self.assertLess(i_ai, src.index("title_en_raw = translate_to_english("))
+
+
+# 2026-12-04 取り扱い中の全ブランド（mst.presets_brand）での判定
+class AllBrandsTest(unittest.TestCase):
+    ALIASES = {
+        "MONTBLANC": {"Montblanc", "モンブラン"}, "WATERMAN": {"Waterman", "ウォーターマン"},
+        "PILOT": {"PILOT", "パイロット"}, "PARKER": {"Parker", "パーカー"}, "COACH": {"Coach", "コーチ"},
+        "TORY BURCH": {"Tory Burch", "トリーバーチ"}, "NIKON": {"Nikon", "ニコン"}, "TAMRON": {"Tamron", "タムロン"},
+        "SONY": {"SONY", "ソニー"}, "SIGMA": {"Sigma", "シグマ"}, "SEIKO": {"SEIKO"}, "WIRED": {"WIRED", "ワイアード"},
+        "GRAND SEIKO": {"Grand Seiko", "グランドセイコー"}, "ELGIN": {"ELGIN", "エルジン"},
+        "JOHNSTONS OF ELGIN": {"Johnstons of Elgin", "ジョンストンズ"}, "CROSS": {"Cross"},
+        "SWAROVSKI": {"Swarovski", "スワロフスキー"}, "ANNA SUI": {"ANNA SUI", "アナスイ"},
+        "4°C": {"4°C", "ヨンドシー"}, "AHKAH": {"AHKAH", "アーカー"}, "ETERNA": {"Eterna", "エテルナ"},
+        "ETE": {"ete", "エテ"}, "PANASONIC": {"Panasonic", "パナソニック", "LEICA DG"}, "LEICA": {"LEICA", "ライカ"},
+    }
+
+    def r(self, text, brand, label="英語タイトル"):
+        return bc.brand_mismatch_reason(text, brand, self.ALIASES, label)
+
+    def test_found_in_this_check(self):
+        # 出品中に見つかった食い違い
+        self.assertIsNotNone(self.r("WATERMAN ウォーターマン 万年筆 ブラック×ゴールド 専用ケース付", "Montblanc", "日本語の商品名"))
+        self.assertIsNotNone(self.r("COACH Leather Long Wallet Gray Studded", "Tory Burch"))
+        self.assertIsNotNone(self.r("パイロット 万年筆 カスタム74 中字 M ブラック", "Parker", "日本語の商品名"))
+        self.assertIsNotNone(self.r("美品 4゜C k10 YG ダイヤ ネックレス", "AHKAH", "日本語の商品名"))
+
+    def test_same_brand_related_and_collab_ok(self):
+        self.assertIsNone(self.r("4゜C キュービック ネックレス", "4°C", "日本語の商品名"))   # 度の記号の揺れ
+        self.assertIsNone(self.r("Grand Seiko SBGX261", "SEIKO"))
+        self.assertIsNone(self.r("WIRED ワイアード VK68 クロノグラフ", "SEIKO", "日本語の商品名"))  # SEIKO のブランド
+        self.assertIsNone(self.r("Coach x Tory Burch wallet", "Tory Burch"))
+        self.assertIsNone(self.r("LEICA DG SUMMILUX 15mm F1.7", "Panasonic"))
+
+    def test_mount_and_generic_words_are_not_brands(self):
+        self.assertIsNone(self.r("Tamron SP 90mm F2.8 for Nikon F Mount", "Tamron"))
+        self.assertIsNone(self.r("16mm F1.4 DC DN Contemporary ニコンZマウント用", "Sigma", "日本語の商品名"))
+        self.assertIsNone(self.r("16mm F1.4 DC DN ソニー用【262】", "Sigma", "日本語の商品名"))
+        self.assertIsNone(self.r("ライカＬ４５ｍｍ Ｆ２．８ＤＧ ＤＮ", "Sigma", "日本語の商品名"))
+        self.assertIsNone(self.r("アナスイ ネックレス スワロフスキー クロス", "ANNA SUI", "日本語の商品名"))
+        self.assertIsNone(self.r("Pilot Watch Chronograph", "SEIKO"))
+
+    def test_longest_name_and_katakana_boundary(self):
+        self.assertEqual(bc.all_brands_in("Johnstons of Elgin cashmere stole", self.ALIASES), {"JOHNSTONS OF ELGIN"})
+        self.assertEqual(bc.all_brands_in("エテルナ 腕時計", self.ALIASES), {"ETERNA"})
+
+
+class AiBrandTest(unittest.TestCase):
+    ALIASES = {"PILOT": {"PILOT", "パイロット", "Dr. Grip"}, "CITIZEN": {"Citizen", "シチズン", "Promaster", "プロマスター"}}
+
+    def _ai(self, answer):
+        resp = mock.Mock(output_text=answer)
+        client = mock.Mock()
+        client.responses.create.return_value = resp
+        return mock.patch.object(utils, "get_openai_client", return_value=client)
+
+    def test_needs_ai_only_without_preset_brand(self):
+        self.assertTrue(bc.needs_ai_brand_check("YIHUA 939 II 電熱ペン", "温度制御型", "PILOT", self.ALIASES))
+        self.assertFalse(bc.needs_ai_brand_check("万年筆 細字", "パイロット製です", "PILOT", self.ALIASES))
+        self.assertFalse(bc.needs_ai_brand_check("プロマスター ダイバー", "", "Citizen", self.ALIASES))
+
+    def test_other_maker_is_ng(self):
+        with self._ai('{"brand": "YIHUA", "is_expected": "NO"}'):
+            self.assertIn("YIHUA", bc.ai_brand_mismatch_reason("YIHUA 939 II 電熱ペン", "", "PILOT", self.ALIASES))
+
+    def test_product_line_none_and_dictionary_match_are_ok(self):
+        with self._ai('{"brand": "Custom Heritage", "is_expected": "YES"}'):
+            self.assertIsNone(bc.ai_brand_mismatch_reason("カスタム ヘリテイジ912", "", "PILOT", self.ALIASES))
+        with self._ai('{"brand": "NONE", "is_expected": "NONE"}'):
+            self.assertIsNone(bc.ai_brand_mismatch_reason("万年筆 細字", "", "PILOT", self.ALIASES))
+        with self._ai('{"brand": "Pilot Corporation", "is_expected": "NO"}'):
+            self.assertIsNone(bc.ai_brand_mismatch_reason("万年筆", "", "PILOT", self.ALIASES))
+        with self._ai("broken"):
+            self.assertIsNone(bc.ai_brand_mismatch_reason("万年筆", "", "PILOT", self.ALIASES))
 
 
 if __name__ == "__main__":

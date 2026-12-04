@@ -413,19 +413,21 @@ def translate_to_english(
     else:
         use_model = "gpt-4o-mini"
 
-    # 2026-12-02: 以前は「ブランドは必ず expected_brand_en、他のブランド名は書かない」としていたため、
-    # 別ブランドの商品がプリセットに混ざると実物と違うブランドのタイトルになった（ロエベの財布 → "CHANEL ..."。
-    # eBay に偽物として削除された）。商品名に書かれたブランドをそのまま英語にし、置き換えない。
+    # ブランドは元の商品情報（日本語の商品名・説明文）に書かれているものだけを正しい英語表記で書く（2026-12-04）。
+    # 経緯: 初回は「ブランドは必ず expected_brand_en」をプロンプトに入れていた。2026-02-27 の書き換えで差し込みが外れ、
+    # 12/02 に文言だけ直したが差し込まれていなかった（効果なし）。プリセットのブランドを強制すると、別ブランドの
+    # 商品や無名の商品が混ざった時に実物と違うブランドになる（偽物ポリシー）ため、強制はしない。
+    # 検索に使ったブランドは、カナ表記の正しい英語表記（ヴァンドーム青山 → Vendome Aoyama 等）を示すためだけに渡す。
     # プリセットのブランドと違う場合は、出品前のブランド不一致の判定（apps/publish/brand_check.py）で出品しない。
     brand_rule = ""
     if expected_brand_en:
         brand_rule = f"""
 ### BRAND RULE
-- This item was found by searching for the brand "{expected_brand_en}".
-- Write the brand exactly as the Japanese title names it (in its usual English spelling).
-- If the Japanese title names a different brand, write that brand. NEVER replace it with "{expected_brand_en}".
-- Use "{expected_brand_en}" only when the Japanese title itself names "{expected_brand_en}" or names no brand at all.
-- Do NOT add any other brand names.
+- Write a brand ONLY if the Japanese title or description names it. Use its official English spelling.
+- This item was found by searching for "{expected_brand_en}". If the Japanese text names this brand
+  (in any spelling, e.g. katakana), write it as "{expected_brand_en}".
+- If the Japanese text names a different brand, write that brand. NEVER replace it with "{expected_brand_en}".
+- If the Japanese text names no brand, do NOT write "{expected_brand_en}" or any other brand.
 """.strip()
 
     prompt = f"""
@@ -465,6 +467,7 @@ STRICT RULES:
 
 Keep the title simple and factual.
 Use only information explicitly written in Japanese.
+{brand_rule}
 {watch_rule}
 
 Output only the final English title (max 80 characters).
@@ -698,11 +701,18 @@ def generate_ebay_description(
         )
         return (fb + "\n\n" + _IMPORT_NOTICE + _regional_note).replace("\n", "<br>")
 
+    # 2026-12-04: 以前は「The brand is X. Do not describe it as any other brand.」でプリセットのブランドを
+    # 強制していた（Tory Burch の財布の説明文が "Brand: Tory Burch" のまま、タイトルは別ブランド 等）。
+    # タイトルと同じく、元の商品情報に書かれたブランドだけを書く。
     brand_rule = ""
     if expected_brand_en:
         brand_rule = f"""
 Brand rule:
-- The brand is "{expected_brand_en}". Do not describe it as any other brand.
+- Mention a brand ONLY if the Japanese title or description names it. Use its official English spelling.
+- This item was found by searching for "{expected_brand_en}". If the Japanese text names this brand
+  (in any spelling, e.g. katakana), write it as "{expected_brand_en}".
+- If the Japanese text names a different brand, use that brand. NEVER replace it with "{expected_brand_en}".
+- If the Japanese text names no brand, do not state any brand.
 """.strip()
 
     system_prompt = f"""

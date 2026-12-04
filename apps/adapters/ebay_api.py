@@ -14,7 +14,7 @@ NOTE:
 ■ 例外（必要最小限）
 - ApiHandledError: eBay API 側の明示エラー。
 - ListingLimitError: 出品上限などのリミット系エラー。
-- AccountListingBlockedError: ポリシー違反によるアカウントの新規出品制限（25019 Tutorial_Block_7D_NR）。
+- AccountListingBlockedError: ポリシー違反によるアカウントの新規出品制限（25019。制限名・日数を問わない）。
 
 ■ 関数一覧（補助関数は除外）
 - get_access_token_new(account:str) -> Optional[str]
@@ -154,9 +154,11 @@ class OrphanRepublishPendingError(ListingStateUnknownError):
 
 class AccountListingBlockedError(ApiHandledError):
     """
-    publishOffer が「ポリシー違反のため約7日間、新規出品を制限」で拒否された（商品ではなくアカウント単位の失敗）。
-    2026-11-03 に BUZZ で実測: errorId=25019 の parameters に 'Tutorial_Block_7D_NR' と
-    'eBay has restricted your ability to list new items for approximately seven days ...' が入る。
+    publishOffer が「ポリシー違反のため一定期間、新規出品を制限」で拒否された（商品ではなくアカウント単位の失敗）。
+    BUZZ で実測: errorId=25019 の parameters に制限名と 'eBay has restricted your ability to list new items for ...' が入る。
+      2026-11-03: Tutorial_Block_7D_NR・"for approximately seven days"
+      2026-12-04: 10_Day_Issue_736_Restriction・"for 10 days"
+    block_name は制限名（無ければ空文字）。
     ApiHandledError の派生にしているので、この例外を個別に扱わない呼び出し元は従来どおり ApiHandledError として扱う。
     """
     def __init__(self, code: int, message: str, block_name: str, detail: str):
@@ -300,7 +302,9 @@ def _is_listing_limit(code: int, msg: str) -> bool:
         return all(phrase in m for phrase in _SELLING_LIMIT_PHRASES)
     return False
 
-_EBAY_RULE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+$")  # 例: LP_KWS_LikeNew, Tutorial_Block_7D_NR
+# 例: LP_KWS_LikeNew, Tutorial_Block_7D_NR, 10_Day_Issue_736_Restriction（2026-12-04 BUZZ。数字で始まる）。
+# 英字を1文字以上含み、_ で区切られた英数字だけの値（内部ID 1288641 のような数字だけの値は除く）。
+_EBAY_RULE_NAME_RE = re.compile(r"^(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")
 _EBAY_ERROR_REF_RE = re.compile(r"\{e\d+-\d+x\}")                            # 例: {e301542-1246334x}
 
 
@@ -330,25 +334,29 @@ def _extract_error_details(err: Dict[str, Any]) -> list:
     return ([text] if text else []) + rules
 
 # アカウントの新規出品制限（AccountListingBlockedError のコメント参照）
-ACCOUNT_LISTING_BLOCK_ERROR_ID = 25019
-ACCOUNT_LISTING_BLOCK_NAME = "Tutorial_Block_7D_NR"
+# 制限名・日数に依存せず、eBay の説明文「restricted your ability to list」で判定する（2026-12-04）。
+# 以前は制限名 Tutorial_Block_7D_NR の完全一致だけだったため、12/04 の BUZZ の10日間制限
+# （10_Day_Issue_736_Restriction・"for 10 days"）を検知できず、候補が尽きるまで 833回出品を試した。
+# 25019 は商品単位の失敗（タイトル・説明文に不適切な語 等）でも使われるが、その説明文にこの文言は入らない。
+ACCOUNT_LISTING_BLOCK_PHRASE = "restricted your ability to list"
 
 def _find_account_listing_block(err: Dict[str, Any]) -> Optional[tuple[str, str]]:
     """
-    エラー応答が 25019 + Tutorial_Block_7D_NR なら (制限名, 制限の説明文) を返す。それ以外は None。
-    25019 自体は「タイトル・説明文に不適切な語」等の商品単位の失敗でも使われるため、制限名の一致で判定する。
+    エラー応答がアカウントの新規出品制限なら (制限名, 制限の説明文) を返す。それ以外は None。
+    制限名は parameters の規則名（Tutorial_Block_7D_NR・10_Day_Issue_736_Restriction 等）。無ければ空文字。
     """
     for e in (err.get("errors") or []):
-        if not isinstance(e, dict) or e.get("errorId") != ACCOUNT_LISTING_BLOCK_ERROR_ID:
+        if not isinstance(e, dict):
             continue
         values = [str(p.get("value") or "") for p in (e.get("parameters") or []) if isinstance(p, dict)]
-        if ACCOUNT_LISTING_BLOCK_NAME not in values:
+        texts = [v for v in [str(e.get("message") or ""), *values] if ACCOUNT_LISTING_BLOCK_PHRASE in v.lower()]
+        if not texts:
             continue
+        names = [v.strip() for v in values if _EBAY_RULE_NAME_RE.match(v.strip())]
         # 説明文は HTML 版とテキスト版が入っている。テキスト版（タグなし）を優先する
-        texts = [v for v in values if "restricted your ability" in v]
         plain = [v for v in texts if "<" not in v]
-        detail = (plain or texts or [e.get("message") or ""])[0].strip()
-        return ACCOUNT_LISTING_BLOCK_NAME, detail
+        detail = (plain or texts)[0].strip()
+        return (names[0] if names else ""), detail
     return None
 
 # ====== Inventory API（出品・更新・公開）======
@@ -1899,7 +1907,7 @@ def _price_error_message(where: str, error_id, msg: str, res: Dict[str, Any]) ->
     アカウント制限の内容は parameters にしか無いため、説明文と規則名を " / " で続けて残す（2026-12-01。後日の調査用）。
     """
     out = f"{where}_error_{error_id}:{msg}"
-    if error_id == ACCOUNT_LISTING_BLOCK_ERROR_ID:
+    if error_id == 25019:
         details = _extract_error_details(res or {})
         if details:
             out += " / " + " / ".join(details)

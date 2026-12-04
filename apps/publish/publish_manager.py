@@ -1064,7 +1064,7 @@ ORDER BY account
 
 def log_blocked_accounts():
     """
-    eBayの新規出品制限（25019 Tutorial_Block_7D_NR）で当日の出品を終えたアカウントと、
+    eBayの新規出品制限（25019。制限名・日数を問わない）で当日の出品を終えたアカウントと、
     そのエラー内容(close_detail)を publish_manager.log に残す（出品の終了時に1回呼ぶ）。
     """
 
@@ -1097,7 +1097,7 @@ def is_all_accounts_finished():
     """
     is_excluded=0 の全アカウントについて、両区分の終了理由（close_reason / close_reason_collectibles）が
     DONE か EMPTY か BLOCKED か NO_SPACE だけになっているかどうかを判定する。
-    BLOCKED は eBay のポリシー違反による新規出品制限（25019 Tutorial_Block_7D_NR）で当日の出品を
+    BLOCKED は eBay のポリシー違反による新規出品制限（25019。制限名・日数を問わない）で当日の出品を
     終えたアカウント。LIMIT と違って出品枠を確保しても解除されないため、終了扱いにする。
     NO_SPACE は LIMIT 対応で終了できる出品が無く、当日はこれ以上出品できないアカウント（終了扱い）。
 

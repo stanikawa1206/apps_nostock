@@ -112,7 +112,9 @@ class ClassifyTest(unittest.TestCase):
 
     def test_account_restriction_25019_is_not_policy_ng(self):
         e = _publish_error(OTHER_BLOCK_RESPONSE)
-        self.assertNotIsInstance(e, AccountListingBlockedError)  # 自動終了は7日間制限だけ（7da1209 の仕様）
+        # 2026-12-04: 制限名・日数を問わずアカウント制限として当日の出品を終える（以前は7日間制限だけ）
+        self.assertIsInstance(e, AccountListingBlockedError)
+        self.assertEqual(e.block_name, "Tutorial_Block_30D_NR")
         self.assertIsNone(pe.classify_ebay_error(e))
 
     def test_javascript_is_policy_ng(self):
@@ -150,11 +152,13 @@ class PostToEbayDetailTest(unittest.TestCase):
         self.assertEqual(rec["listing_detail"], f"25019: {REVISE_MSG} / {LIKE_NEW_TEXT} / LP_KWS_LikeNew")
         self.assertEqual(rec["processing_at"], "2026-11-03")  # 当日は再取得しない（従来どおり）
 
-    def test_account_restriction_is_failed_not_policy_ng(self):
-        rec = self._post(_publish_error(OTHER_BLOCK_RESPONSE))
-        self.assertEqual(rec["listing_head"], "出品失敗")
-        self.assertIn("Tutorial_Block_30D_NR", rec["listing_detail"])
-        self.assertIn("restricted your ability to list new items", rec["listing_detail"])
+    def test_other_account_restriction_is_blocked_not_policy_ng(self):
+        # 2026-12-04: 7日間以外の制限も、商品をポリシーNGにせず当日の出品を終える
+        heavy = _heavy()
+        with mock.patch.object(pe, "post_one_item", side_effect=_publish_error(OTHER_BLOCK_RESPONSE)):
+            with self.assertRaises(AccountListingBlockedError):
+                _call_post_to_ebay(mock.Mock(), heavy)
+        self.assertEqual(heavy["rec"]["listing_head"], "出品停止(出品制限)")
 
     def test_other_error_detail_unchanged(self):
         e = ApiHandledError(25002, "A user error has occurred. It looks like this listing is for an item you already have")

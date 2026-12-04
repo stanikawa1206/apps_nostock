@@ -488,7 +488,7 @@ def collect_publish_manager_account_status(conn) -> dict:
 
 def _status_lists(st: dict):
     rows = st["rows"]
-    # BLOCKED = eBayの新規出品制限（25019 Tutorial_Block_7D_NR）で当日の出品を終えたアカウント（両区分に書かれる）
+    # BLOCKED = eBayの新規出品制限（25019。制限名・日数を問わない）で当日の出品を終えたアカウント（両区分に書かれる）
     blocked = [(r["account"], r["close_detail"]) for r in rows if "BLOCKED" in (r["close"], r["close_c"])]
     # NO_SPACE = 出品金額の上限に達し、LIMIT 対応で終了できる出品（出品から20日以上・watchers=0）も無かった（2026-11-18）
     no_space = [r["account"] for r in rows if listing_class.NO_SPACE in (r["close"], r["close_c"])]

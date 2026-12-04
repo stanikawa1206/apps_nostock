@@ -71,8 +71,10 @@ ACCOUNT_LEVEL_SKU = "(アカウント単位)"
 
 # アカウント制限の文言（publish_ebay.ACCOUNT_RESTRICTION_MARKERS と同じ。2026-11-03 BUZZ で実測）
 ACCOUNT_RESTRICTION_MARKERS = ("restricted your ability to list", "Tutorial_Block")
-# eBay の規則名（parameters の LP_KWS_LikeNew・PI_APW_AnimalProduct_General・Tutorial_Block_7D_NR 等）
-RULE_NAME_RE = re.compile(r"\b(?:[A-Z]{2,4}_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*|Tutorial_Block_[A-Za-z0-9_]+)\b")
+# eBay の規則名（parameters の LP_KWS_LikeNew・PI_APW_AnimalProduct_General・Tutorial_Block_7D_NR 等）。
+# 数字で始まる制限名（10_Day_Issue_736_Restriction。2026-12-04 BUZZ）も取る（数字の後は _ と英字で始まる語）。
+RULE_NAME_RE = re.compile(r"\b(?:[A-Z]{2,4}_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*|Tutorial_Block_[A-Za-z0-9_]+"
+                          r"|\d+_[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b")
 
 CREATE_TABLE_SQL = """
 IF OBJECT_ID(N'trx.policy_event') IS NULL

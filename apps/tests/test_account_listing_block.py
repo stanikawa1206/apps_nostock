@@ -24,6 +24,7 @@ import pyodbc
 
 from apps.adapters import ebay_api
 from apps.adapters.ebay_api import AccountListingBlockedError, ApiHandledError, ListingLimitError
+from apps.common import policy_event
 from apps.common.utils import get_sql_server_connection
 from apps.inventory import daily_check
 from apps.publish import publish_ebay as pe
@@ -51,6 +52,31 @@ BLOCK_RESPONSE = {"errors": [{
     ],
 }]}
 
+# 2026-12-04 の BUZZ の publishOffer 応答（10日間の制限。制限名が数字で始まる。実測から抜粋）
+BLOCK10_TEXT = (
+    "eBay has restricted your ability to list new items for 10 days as a result of not following eBay policy. "
+    "You can still access other features on eBay. For more information about this, please check your messages in "
+    "My eBay. Thanks for supporting our efforts to maintain a safe marketplace."
+)
+BLOCK10_RESPONSE = {"errors": [{
+    "errorId": 25019, "domain": "API_INVENTORY", "subdomain": "Selling", "category": "Request",
+    "message": "Cannot revise listing. The item cannot be listed or modified. The title and/or description may "
+               "contain improper words, or the listing or seller may be in violation of eBay policy.",
+    "parameters": [
+        {"name": "0", "value": "eBay has restricted your ability to list new items for 10 days as a result of not "
+                               "following eBay policy.<br />\n<br />\nThanks.<font color=#757575 size=1>{e302769-1288641x}</font>"},
+        {"name": "1", "value": BLOCK10_TEXT},
+        {"name": "2", "value": "10_Day_Issue_736_Restriction"},
+        {"name": "3", "value": "1288641"},
+    ],
+}]}
+
+# 制限名が無い・未知の日数の制限（文言だけで判定する）
+BLOCK_NONAME_RESPONSE = {"errors": [{
+    "errorId": 25019, "message": "Cannot revise listing.",
+    "parameters": [{"name": "0", "value": "eBay has restricted your ability to list new items for 30 days."}],
+}]}
+
 # 同じ 25019 でも商品単位の失敗（制限名なし）
 IMPROPER_WORDS_RESPONSE = {"errors": [{
     "errorId": 25019, "message": "Cannot revise listing. The title and/or description may contain improper words.",
@@ -73,6 +99,29 @@ class FakeResponse:
 class EbayApiDetectTest(unittest.TestCase):
     def test_block_response_is_detected(self):
         self.assertEqual(ebay_api._find_account_listing_block(BLOCK_RESPONSE), ("Tutorial_Block_7D_NR", BLOCK_TEXT))
+
+    def test_10day_block_is_detected(self):
+        # 2026-12-04: 制限名・日数が違っても検知する（以前は Tutorial_Block_7D_NR だけで、833回出品を試した）
+        self.assertEqual(ebay_api._find_account_listing_block(BLOCK10_RESPONSE),
+                         ("10_Day_Issue_736_Restriction", BLOCK10_TEXT))
+
+    def test_block_without_rule_name_is_detected(self):
+        self.assertEqual(ebay_api._find_account_listing_block(BLOCK_NONAME_RESPONSE),
+                         ("", "eBay has restricted your ability to list new items for 30 days."))
+
+    def test_rule_names_starting_with_digit_are_extracted(self):
+        details = ebay_api._extract_error_details(BLOCK10_RESPONSE)
+        self.assertEqual(len(details), 2)
+        self.assertTrue(details[0].startswith("eBay has restricted your ability to list new items for 10 days"))
+        self.assertEqual(details[1], "10_Day_Issue_736_Restriction")  # 以前は数字で始まるため取れなかった
+        self.assertEqual(policy_event.rule_names("SKU=x / 25019: Cannot revise listing. / " + BLOCK10_TEXT
+                                                 + " / 10_Day_Issue_736_Restriction"),
+                         "10_Day_Issue_736_Restriction")
+        self.assertEqual(policy_event.rule_names("a / LP_KWS_LikeNew / 1288641"), "LP_KWS_LikeNew")
+
+    def test_policy_ng_classification_ignores_block_text(self):
+        e = ApiHandledError(25019, "Cannot revise listing.", ebay_api._extract_error_details(BLOCK10_RESPONSE))
+        self.assertIsNone(pe.classify_ebay_error(e))
 
     def test_item_level_25019_is_not_block(self):
         self.assertIsNone(ebay_api._find_account_listing_block(IMPROPER_WORDS_RESPONSE))
