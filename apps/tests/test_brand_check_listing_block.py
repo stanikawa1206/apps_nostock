@@ -367,6 +367,13 @@ class IntegrationSourceTest(unittest.TestCase):
         i_ai = src.index("brand_check.ai_brand_mismatch_reason(")
         self.assertLess(src.index("brand_check.needs_ai_brand_check("), i_ai)
         self.assertLess(i_ai, src.index("title_en_raw = translate_to_english("))
+        # AI の判定に失敗したら出品せず、出品不可にもしない（今回は見送り、翌日に再判定）
+        i_exc = src.index("except Exception as e:", i_ai)
+        block = src[i_exc:src.index("if brand_ng:", i_exc)]
+        self.assertIn('"保留(ブランド判定失敗)"', block)
+        self.assertIn("return None, debug_unavailable_dump, writes_since_commit, 0, 1", block)
+        self.assertNotIn("_precheck_ng", block)
+        self.assertNotIn("出品不可flg", block)
 
 
 # 2026-12-04 取り扱い中の全ブランド（mst.presets_brand）での判定
@@ -407,6 +414,15 @@ class AllBrandsTest(unittest.TestCase):
         self.assertIsNone(self.r("ライカＬ４５ｍｍ Ｆ２．８ＤＧ ＤＮ", "Sigma", "日本語の商品名"))
         self.assertIsNone(self.r("アナスイ ネックレス スワロフスキー クロス", "ANNA SUI", "日本語の商品名"))
         self.assertIsNone(self.r("Pilot Watch Chronograph", "SEIKO"))
+
+    def test_kept_listings_are_not_mismatch(self):
+        # 2026-12-04 出品中の見直しで維持した種類（レンズの対応マウント表記・ライセンスのプリセット）
+        aliases = dict(self.ALIASES, DISNEY={"Disney", "ディズニー"}, **{"MITSUBISHI PENCIL": {"三菱鉛筆", "ジェットストリーム"}})
+        self.assertIsNone(bc.brand_mismatch_reason("ニコン（Ｆ０１７）９０ｍｍ Ｆ２．８ＤＩマクロＶＣ", "Tamron", aliases, "日本語の商品名"))
+        self.assertIsNone(bc.brand_mismatch_reason("Sony E 30mm F1.4 DC DN (C)", "Sigma", aliases, "英語タイトル"))
+        self.assertIsNone(bc.brand_mismatch_reason("プーさん ジェットストリーム ボールペン", "Disney", aliases, "日本語の商品名"))
+        # レンズメーカー以外のプリセットでは、他社のレンズは引き続き止める
+        self.assertIsNotNone(bc.brand_mismatch_reason("シグマ SIGMA 70mm F2.8 DG MACRO Kマウント", "Nikon", aliases, "日本語の商品名"))
 
     def test_longest_name_and_katakana_boundary(self):
         self.assertEqual(bc.all_brands_in("Johnstons of Elgin cashmere stole", self.ALIASES), {"JOHNSTONS OF ELGIN"})

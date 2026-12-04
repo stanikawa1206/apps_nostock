@@ -211,6 +211,8 @@ EXTRA_ALIASES: Dict[str, Tuple[str, ...]] = {
     "Zebra": ("ゼブラ", "SHARBO", "シャーボ", "Sarasa", "サラサ"),
     "Pentax": ("Takumar", "タクマー", "Asahi", "アサヒ"),
     "Canon": ("キャノン",),
+    "ZEISS": ("Carl Zeiss", "ツァイス", "Distagon", "ディスタゴン", "Sonnar", "ゾナー", "Planar", "プラナー",
+              "Tessar", "テッサー", "Batis", "Loxia", "Milvus", "Otus"),
     "CASIO": ("カシオ",),
     "SEIKO": ("セイコー",),
     "Parker": ("パーカー",),
@@ -333,6 +335,16 @@ RELATED_BRANDS: Tuple[Tuple[str, ...], ...] = tuple(tuple(norm(x) for x in g) fo
     ("VICTOR", "JVC"),
 ))
 
+# 交換レンズのメーカー（プリセット）。商品名のカメラメーカー名は対応マウントの表記（"ニコン（Ｆ０１７）９０ｍｍ"・
+# "ソニーＥ３０ｍｍ ＤＣ ＤＮ"。2026-12-04 出品中の Tamron・Sigma・Tokina で確認）なので別ブランドとして数えない。
+LENS_MAKERS = frozenset(norm(x) for x in ("Tamron", "Sigma", "Tokina", "Kenko Tokina", "COSINA"))
+CAMERA_MAKERS = frozenset(norm(x) for x in (
+    "Nikon", "Canon", "SONY", "Pentax", "Fujifilm", "Olympus", "OM SYSTEM", "Panasonic", "LEICA", "KONICA MINOLTA",
+    "Ricoh", "CONTAX"))
+# キャラクター・ライセンスのブランド（プリセット）。いろいろなメーカーの商品があるので、ブランド不一致は判定しない。
+LICENSOR_BRANDS = frozenset(norm(x) for x in (
+    "Disney", "Sanrio", "SNOOPY", "Hello Kitty", "MOOMIN", "miffy", "Pokemon", "Chiikawa", "San-X", "Kenelephant"))
+
 _KANA = r"ァ-ヿ"
 _ALL_CACHE: Dict[str, object] = {"src": None, "patterns": ()}
 
@@ -417,6 +429,8 @@ def brand_mismatch_reason(text: str, preset_brand_en: str, aliases: Optional[Dic
     """
     if not preset_brand_en or not text:
         return None
+    if norm(_clean_name(preset_brand_en)) in LICENSOR_BRANDS:
+        return None
     if label.startswith("日本語") and not has_japanese_name(preset_brand_en, aliases):
         return None
     if preset_brand_written(text, preset_brand_en, aliases):
@@ -424,6 +438,9 @@ def brand_mismatch_reason(text: str, preset_brand_en: str, aliases: Optional[Dic
     fam = family_of(preset_brand_en)
     found = {f for f in brands_in(text) if f != fam}
     rel = related_brands(preset_brand_en)
+    if norm(_clean_name(preset_brand_en)) in LENS_MAKERS:
+        rel = rel | CAMERA_MAKERS
+        found = {f for f in found if f not in CAMERA_MAKERS}
     for k in all_brands_in(text, aliases) - rel:
         f = family_of(k)
         if f is None:
@@ -450,8 +467,9 @@ Rules:
 - Ignore brands mentioned only as compatible devices/mounts ("Nikon用", "for Sony"), as other items the seller sells,
   as comparisons, or as materials/parts ("Swarovski crystals", "Miyota movement").
 - If the item is a collaboration, answer the main maker.
-- "is_expected": "YES" if the brand is "{expected}" itself or one of its product lines / sub-brands
-  (e.g. a model series made by {expected}); "NO" if it is a different maker; "NONE" if brand is NONE.
+- "is_expected": "YES" if the brand is "{expected}" itself, one of its product lines / sub-brands
+  (e.g. a model series made by {expected}), or a collaboration / special edition that includes {expected};
+  "NO" if it is a different maker; "NONE" if brand is NONE.
 
 Answer only with JSON: {{"brand": "...", "is_expected": "YES|NO|NONE"}}
 
@@ -499,7 +517,7 @@ def ai_brand_matches(ai_brand: str, preset_brand_en: str, aliases: Optional[Dict
 def needs_ai_brand_check(jp_title: str, description: str, preset_brand_en: str,
                          aliases: Optional[Dict[str, Set[str]]] = None) -> bool:
     """商品名にも説明文にもプリセットのブランド（親子・同系列を含む）が書かれていない時だけ AI で確かめる。"""
-    if not preset_brand_en:
+    if not preset_brand_en or norm(_clean_name(preset_brand_en)) in LICENSOR_BRANDS:
         return False
     for text in (jp_title or "", description or ""):
         if preset_brand_written(text, preset_brand_en, aliases):

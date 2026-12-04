@@ -2097,8 +2097,16 @@ def heavy_check_detail(
             try:
                 brand_ng = brand_check.ai_brand_mismatch_reason(jp_title, desc_jp, default_brand_en, brand_aliases)
             except Exception as e:
-                print(f"  └─ [BRAND] AIのブランド判定に失敗（出品は続ける）: {type(e).__name__}: {str(e)[:200]}",
-                      flush=True)
+                # 判定できないまま出品しない。出品不可にはせず、翻訳空返しと同じく今回は見送る
+                # （processing_at が残るので当日は再取得されず、翌日 3:00 のロック解除で再判定される）。
+                print(f"  └─ [BRAND] AIのブランド判定に失敗 → 今回は出品せず次回に再判定: "
+                      f"{type(e).__name__}: {str(e)[:200]}", flush=True)
+                rec["listing_head"] = "保留(ブランド判定失敗)"
+                rec["listing_detail"] = f"{type(e).__name__}: {str(e)[:500]}"
+                upsert_vendor_item(conn, rec)
+                writes_since_commit += 1
+                writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
+                return None, debug_unavailable_dump, writes_since_commit, 0, 1
         if brand_ng:
             return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ブランド不一致)", brand_ng,
                                 "ブランド不一致", debug_unavailable_dump, writes_since_commit)

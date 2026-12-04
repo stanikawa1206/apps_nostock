@@ -525,57 +525,14 @@ Japanese description:
         return ""
 
 # =========================
-# 真贋・責任回避 表現の削除
-# =========================
-
-_AUTHENTICITY_CUT_PATTERNS = [
-    r"cannot guarantee authenticity",
-    r"authenticity cannot be guaranteed",
-    r"authenticity is not guaranteed",
-    r"authenticity not guaranteed",
-    r"not purchased from an official store",
-    r"purchase store is unknown",
-    r"no receipt",
-    r"please judge authenticity",
-    r"i believe (this|it) is authentic",
-    r"i am not sure if (this|it) is authentic",
-]
-
-def strip_authenticity_doubt(text: str) -> str:
-    t = text or ""
-    for pat in _AUTHENTICITY_CUT_PATTERNS:
-        t = re.sub(pat, "", t, flags=re.IGNORECASE)
-    # 空行整理
-    t = re.sub(r"\n{2,}", "\n\n", t).strip()
-    return t
-
-
-# =========================
-# 返品不可・防御文言の削除
-# =========================
-
-_NO_RETURN_CUT_PATTERNS = [
-    r"no returns",
-    r"returns are not accepted",
-    r"return is not accepted",
-    r"to prevent exchange",
-    r"to avoid replacement",
-]
-
-def strip_no_return_policy(text: str) -> str:
-    t = text or ""
-    for pat in _NO_RETURN_CUT_PATTERNS:
-        t = re.sub(pat, "", t, flags=re.IGNORECASE)
-    t = re.sub(r"\n{2,}", "\n\n", t).strip()
-    return t
-
-
-# =========================
 # eBay外連絡誘導の除去（Offering to Buy or Sell Outside of eBay Policy対策）
 # =========================
 # 単純な電話番号・メールアドレス・URLはここでルールベースに除去する。
-# 住所・SNSアカウント・「店舗へお問い合わせください」等の文章による
-# 外部連絡誘導は strip_external_contact_solicitation() でAI判定して除去する。
+# 住所・SNSアカウント・「店舗へお問い合わせください」等の文章による外部連絡誘導と、
+# 仕入先独自の取引条件・免責事項は strip_seller_terms_and_contact() でAI判定して除去する。
+# 2026-12-04: 以前の strip_authenticity_doubt・strip_no_return_policy は英語の文言を翻訳前の日本語にかけていたため
+# 初回から何も消していなかった（削除）。返品不可等の取引条件は strip_seller_terms_and_contact で除く。
+# 真贋の不確実性（正規店購入ではない等）は商品の事実として残す（偽物疑いの判定は元の日本語で別に行う）。
 
 _URL_CUT_PATTERNS = [
     r"https?://\S+",
@@ -593,7 +550,7 @@ _PHONE_CUT_PATTERNS = [
 def strip_contact_info(text: str) -> str:
     """
     電話番号・メールアドレス・URLをルールベースで除去する。
-    （住所・SNS・問い合わせ誘導文はAI判定側 strip_external_contact_solicitation で対応）
+    （住所・SNS・問い合わせ誘導文・取引条件はAI判定側 strip_seller_terms_and_contact で対応）
     """
     t = text or ""
     for pat in [_EMAIL_CUT_PATTERN, *_URL_CUT_PATTERNS, *_PHONE_CUT_PATTERNS]:
@@ -603,15 +560,15 @@ def strip_contact_info(text: str) -> str:
     return t
 
 
-def strip_external_contact_solicitation(description_jp: str) -> str:
+def strip_seller_terms_and_contact(description_jp: str) -> str:
     """
-    商品説明（日本語）から、eBay外での連絡につながる記載
-    （店舗名・住所・営業時間・SNSアカウント・問い合わせ誘導など）を
-    GPTで検知し除去する。商品の状態・サイズ・型番・付属品などの
-    商品情報は残す。
-
-    英訳生成の「前」に日本語側で除去することで、GPTがそれらの情報を
-    英語説明文に翻訳・出力してしまうのを防ぐ。
+    商品説明（日本語）から、英語の説明文に載せてはいけない記載を GPT で除去する（英訳の「前」に1回）。
+      1) eBay 外での連絡につながる記載（店舗名・住所・営業時間・SNS・問い合わせ誘導など）
+      2) 仕入先独自の取引条件・免責事項（2026-12-04 追加。eBay の SR_Responsibilty_disclaimers 等で出品が拒否された）
+         送料・配送方法・梱包・保険/補償・返品/返金/キャンセル・免責（配送事故・見落とし等）・支払い・評価・コメント・
+         値下げ交渉・落札/購入手続き、「神経質な方はご遠慮ください」等の購入者への要求
+    商品の状態・傷・欠陥・動作・付属品・サイズ・素材・真贋に関する事実や不確実性は残す。
+    失敗した時は元の文を返す（説明文生成の指示でも取引条件は書かせない）。
     """
     text = (description_jp or "").strip()
     if not text:
@@ -621,21 +578,35 @@ def strip_external_contact_solicitation(description_jp: str) -> str:
 
     prompt = f"""
 You are cleaning a Japanese secondhand-marketplace product description that will be rewritten into an eBay listing description.
+On eBay, shipping, payment, returns and buyer protection are set by eBay and the eBay seller, NOT by this text.
 
-Remove ONLY the parts that direct the buyer to contact the seller outside of eBay, for example:
-- store name / shop name / seller/business name
-- physical store address or location, business hours
-- phone number, contact person, or requests like "please mention this number/code when inquiring"
-- SNS or messaging accounts (LINE, Instagram, Twitter/X, Facebook, etc.) and requests to follow/add/DM/message them
-- any invitation to visit the store, call, email, or otherwise contact the seller directly outside eBay
+Remove these parts:
+A) Anything that directs the buyer to contact the seller outside of eBay:
+- store name / shop name / seller or business name, physical address or location, business hours
+- phone number, contact person, requests like "please mention this number/code when inquiring"
+- SNS or messaging accounts (LINE, Instagram, X, Facebook, etc.) and requests to follow/add/DM them
+- invitations to visit the store, call, email, or otherwise contact the seller outside eBay
+B) The original seller's own transaction terms and disclaimers:
+- shipping fee, shipping method or carrier, packaging, shipping days, anonymous shipping, combined shipping
+- insurance, compensation, tracking for an extra fee, who is responsible for loss or damage in delivery
+- returns, refunds, exchanges, cancellations, "no claims / no returns" (ノークレーム・ノーリターン)
+- disclaimers of responsibility (e.g. 責任を負いかねます, 見落としがあってもご容赦ください, 自己責任で)
+- payment methods and deadlines, bidding/auction/purchase procedures, receipt confirmation, ratings/reviews
+- price negotiation / discount requests, comments/questions policy, bundle requests, "immediate purchase OK"
+- requests or warnings to buyers such as 神経質な方はご遠慮ください, 完璧を求める方は購入をお控えください,
+  ご理解のある方のみ, 購入前にプロフィールをご確認ください
+- greetings and thanks to the buyer (ご覧いただきありがとうございます, よろしくお願いします)
 
-Keep everything else exactly as-is, especially:
-- product condition, size, measurements, model number, material, color, brand
-- included accessories, box, manual, defects, flaws
-- any other factual information about the product itself
+Keep everything about the product itself exactly as-is, including:
+- condition, scratches, stains, defects, flaws, repairs, odor, wear, missing parts
+- whether it works, was tested or not tested, battery status, junk/for-parts status
+- included accessories, box, manual, warranty card, size, measurements, model number, material, color, brand
+- authenticity facts or uncertainty (where/how it was bought, appraised or not, guarantee card, cannot confirm authenticity)
+- "photos are part of the description", color differences due to monitors, used item notes about the item's condition
 
 Rules:
-- Do not translate or paraphrase. Only delete the disallowed parts, keep the rest of the Japanese text unchanged.
+- Do not translate or paraphrase. Only delete the parts above, keep the rest of the Japanese text unchanged.
+- If a sentence mixes product facts and terms, keep the product facts and delete only the terms.
 - Do not invent or add anything.
 - If nothing needs to be removed, return the original text unchanged.
 - Return plain text only. No JSON, no markdown, no explanation, no quotes.
@@ -653,8 +624,94 @@ Japanese text:
         cleaned = (resp.output_text or "").strip()
         return cleaned or text
     except Exception as e:
-        print(f"[WARN] strip_external_contact_solicitation failed: {e}")
+        print(f"[WARN] strip_seller_terms_and_contact failed: {e}")
         return text
+
+
+# 翻訳後の安全網（2026-12-04）: 日本語の段階で消し切れなかった仕入先の取引条件・免責の文を、英語の説明文から
+# 文単位で取り除く。過去の拒否13件と通常の説明文30件で、AI の除去と説明文生成の指示だけでは「配送事故の責任は
+# 負いかねます」「返品・返金不可」「神経質な方はご遠慮ください」「送料無料・匿名配送」が残ったため。
+# 商品そのものの事実（傷・欠陥・動作・付属品・梱包箱の傷・見落としの可能性など状態の不確実性）は対象にしない。
+# 取引条件・免責（文ごと消す）
+_SELLER_TERM_RE = re.compile(
+    r"not (?:be )?(?:held )?(?:responsible|liable)|(?:cannot|can't|can not|do not|don't|will not|won't) (?:take|accept|bear|assume) "
+    r"(?:any )?(?:responsibility|liability)|no (?:responsibility|liability)|at (?:your|the buyer'?s) own risk"
+    r"|buyer'?s (?:own )?responsibility|insurance|compensat"
+    r"|no[- ]?claims?\b|no complaints?"
+    r"|refrain from|if you are (?:sensitive|nervous|particular|concerned|not familiar)|not sensitive to|(?:sensitive|nervous) (?:people|buyers)"
+    r"|(?:seek|seeking|looking for|want) (?:a |an )?(?:perfect|perfection|flawless)|perfectionists?"
+    r"|\bbid(?:s|ding|der|ders)?\b|after (?:winning|the auction ends)"
+    r"|payment|leav(?:e|ing) (?:a |positive )?(?:rating|feedback)|(?:price|discount) (?:negotiation|reduction|request)s?",
+    re.IGNORECASE,
+)
+# 返品・返金・交換・キャンセルの条件（"Return to Tiffany" 等の商品名は対象にしない）
+_SELLER_RETURN_RE = re.compile(
+    r"\b(?:returns?|refunds?|exchanges?|cancell?ations?|cancel)\b(?![ \-]to tiffany)",
+    re.IGNORECASE,
+)
+_RETURN_CONDITION_RE = re.compile(
+    r"\bnot\b|\bno\b|cannot|can't|accept|allow|possible|within|policy|provided|issued|guarantee|full refund|after (?:purchase|delivery|receipt)",
+    re.IGNORECASE,
+)
+# 仕入先の配送方法・送料（付属品・箱・ケース・傷など商品の事実に触れる文は残す）
+_SELLER_SHIPPING_RE = re.compile(
+    r"free shipping|anonymous(?:ly)? (?:shipping|delivery)|combined shipping|shipping (?:fee|cost|charge|method)s?"
+    r"|ship(?:ped|s)? (?:via|by|within|using|with)\b|deliver(?:y|ed) (?:is expected|within|will)|additional fee"
+    r"|yamato|japan post|nekopos|neko ?posu|yu-?packet|yu-?pack|click ?post|letter ?pack|sagawa"
+    r"|packaged (?:with|in) [^.]*for shipping|tracking",
+    re.IGNORECASE,
+)
+_PRODUCT_FACT_RE = re.compile(
+    r"\b(?:included|includes|including|comes with|accessor(?:y|ies)|box(?:es)?|dust ?bag|case|wear|scratch(?:es)?|stain|damage[sd]?|condition)\b",
+    re.IGNORECASE,
+)
+_HEADING_RE = re.compile(r"^\s*(?:[-*•]\s*)?(?:\*\*|#+\s*)?[^:*.]{1,60}:\s*(?:\*\*)?\s*$|^\s*\*\*[^*]{1,60}\*\*\s*:?\s*$")
+
+
+def _is_seller_term(sentence: str) -> bool:
+    if _SELLER_TERM_RE.search(sentence):
+        return True
+    if _SELLER_RETURN_RE.search(sentence) and _RETURN_CONDITION_RE.search(sentence):
+        return True
+    return bool(_SELLER_SHIPPING_RE.search(sentence) and not _PRODUCT_FACT_RE.search(sentence))
+
+
+def strip_seller_terms_en(text: str) -> str:
+    """
+    英語の説明文から、仕入先の取引条件・免責の文だけを文単位で取り除く。
+    タイトルの行（**Title:**）は対象にしない。見出しは、その下の文を全部取り除いた時だけ消す。
+    """
+    rows = []   # (行, この関数で文を取り除いた行か)
+    for line in (text or "").split("\n"):
+        if re.match(r"^\s*\**\s*title\s*:", line, re.IGNORECASE):
+            rows.append((line, False))
+            continue
+        parts = re.split(r"(?<=[.!?])\s+", line)
+        kept = [p for p in parts if not _is_seller_term(p)]
+        if len(kept) == len(parts):
+            rows.append((line, False))
+            continue
+        new = " ".join(kept).strip()
+        if new and re.sub(r"[-*•\s]", "", new):
+            bullet = re.match(r"^\s*(?:[-*•]\s+)?", line).group(0)
+            rows.append((new if new.startswith(bullet.strip() or "\0") else bullet + new.lstrip("-*• "), True))
+        else:
+            rows.append((None, True))
+    out = []
+    for i, (line, _) in enumerate(rows):
+        if line is None:
+            continue
+        if _HEADING_RE.match(line):
+            body = []
+            for nxt, removed in rows[i + 1:]:
+                if nxt is not None and (_HEADING_RE.match(nxt) or (not nxt.strip() and body)):
+                    break   # 次の見出し・空行（段落の終わり）まで
+                if nxt is None or nxt.strip():
+                    body.append((nxt, removed))
+            if body and all(n is None for n, _ in body):
+                continue   # 見出しの下の文を全部取り除いた
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
 _IMPORT_NOTICE = (
@@ -681,10 +738,8 @@ def generate_ebay_description(
     title_en = (title_en or "").strip()
     description_jp = (description_jp or "").strip()
 
-    description_jp = strip_authenticity_doubt(description_jp)
-    description_jp = strip_no_return_policy(description_jp)
     description_jp = strip_contact_info(description_jp)
-    description_jp = strip_external_contact_solicitation(description_jp)
+    description_jp = strip_seller_terms_and_contact(description_jp)
 
     _regional_note = ""
     if model_jp and model_us and model_jp != model_us:
@@ -723,6 +778,12 @@ Rewrite the Japanese product description into clear English.
 - Do not invent facts.
 - If details are missing, say so briefly.
 - Never include the seller's store name, address, phone number, email, URL, SNS/messaging account, business hours, or any other way to contact the seller outside of eBay. Only describe the product itself.
+- Never include the original Japanese seller's own transaction terms or disclaimers: shipping fees, shipping methods or carriers,
+  packaging, insurance, compensation, who is responsible for shipping loss or damage, returns, refunds, cancellations,
+  "no claims", payment methods or deadlines, bidding or purchase procedures, ratings, price negotiation, or requests to
+  buyers such as "please refrain from buying if you are sensitive". eBay's own policies apply to this listing.
+- Keep every fact about the item: condition, scratches, defects, whether it works or was tested, accessories, size,
+  material, and any authenticity facts or uncertainty.
 
 {brand_rule}
 {WATCH_PROMPT_RULE if category_group == WATCH_CATEGORY_GROUP else ""}
@@ -750,6 +811,7 @@ Japanese description:
         desc = (response.output_text or "").replace("\r\n", "\n").strip()
         desc = re.sub(r"\n{3,}", "\n\n", desc).strip()
         desc = strip_contact_info(desc)
+        desc = strip_seller_terms_en(desc)
 
         return (desc + "\n\n" + _IMPORT_NOTICE + _regional_note).replace("\n", "<br>")
 
