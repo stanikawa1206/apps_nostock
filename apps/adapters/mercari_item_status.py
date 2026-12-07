@@ -887,6 +887,10 @@ RETRY_AFTER_MAX_SEC = 60
 PRICE_DOWN_NOTIFY_AFTER_SEC = 6 * 3600
 PRICE_DOWN_CATEGORY = "値下げ"
 PRICE_DOWN_POLICY_CATEGORY = "値下げ・ポリシーの疑い"
+# offer は新価格と同額だが、実際の出品価格を確かめられなかった（GetItem 失敗・出品中でない・実価格を読めない。
+# PUT/publish は送っていない。2026-12-07）。実価格が違うと確かめられた時はここに来ず、通常の価格更新に進む。
+# 通知しない。前回までの失敗の記録（エラー・初回失敗時刻・通知状態）は上書きせず残す。
+PRICE_SAME_CATEGORY = "同額・実価格未確認"
 # 値上げの失敗のうち eBay 側のシステム障害と明確に判断できるものは、単発なら次の在庫管理の再試行で直るため初回は通知せず、
 # 最初の失敗からこの時間を過ぎても失敗した時（次のサイクルの再試行でも失敗した時）に1回だけ通知する
 # （2026-11-23 BUZZ② getOffers HTTP 500/25001 は4台・24秒だけの障害で、値上げの要確認メールが1通送られていた）。
@@ -957,7 +961,13 @@ def _record_price_update_pending(
     first_at = row[1] if prev_tag is not None and row[1] else datetime.now()
     notified = prev_tag is not None and prev_tag.startswith("通知済")
 
-    if category == PRICE_DOWN_CATEGORY:
+    if category == PRICE_SAME_CATEGORY and prev_tag is not None:
+        # 前回までの失敗（25019 等）が解消していない。記録を同額の確認失敗で上書きしない
+        print(f"[PRICE_PENDING] account={account} sku={sku} listing_id={listing_id} tag={prev_tag} notify=False "
+              f"（同額・実価格未確認のため前回の記録を維持）", flush=True)
+        return
+
+    if category in (PRICE_DOWN_CATEGORY, PRICE_SAME_CATEGORY):
         notify = False
     elif category == PRICE_DOWN_POLICY_CATEGORY:
         notify = (
@@ -1162,7 +1172,7 @@ def handle_listing_price_update(
 
     mail_info = (
         f"旧価格(USD): {old_usd if old_usd is not None else '不明'}\n"
-        f"新価格(USD): {usd}（{'値上げ' if is_up else '値下げ'}）\n"
+        f"新価格(USD): {usd}（{'値上げ' if is_up else '同額' if old_usd == Decimal(str(usd)) else '値下げ'}）\n"
         f"error: {error}\n"
     )
     if space is not None:
@@ -1201,6 +1211,9 @@ def handle_listing_price_update(
     if end_reason:
         category = "出品終了未確認"
         mail_info += f"出品終了: 失敗（{end_reason}のため終了を試みたが、eBayの終了を確認できずDB削除なし）\n"
+    elif resp.get("same_price"):
+        category = PRICE_SAME_CATEGORY
+        mail_info += "出品終了: 未実施（offer は同額のため価格更新を送らず。実際の出品価格を確認できるまで再試行待ち）\n"
     elif not is_up and "_error_25019:" in str(error):
         category = PRICE_DOWN_POLICY_CATEGORY
         mail_info += ("出品終了: 未実施（出品維持・再試行待ち。25019 はポリシー違反の疑いだが一時的な場合もあるため"

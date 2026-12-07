@@ -190,6 +190,160 @@ class PricePutFailureTest(unittest.TestCase):
         self.assertIn("該当の行がありません", out["ng_flag_error"])
 
 
+PENDING_25019 = "価格更新失敗(再試行待ち)[通知済:値下げ・ポリシーの疑い]:inventory_put_error_25019:x / PI_EC_FCCID_Miscat"
+ACTIVE_14999 = {"ok": True, "ended": False, "listing_status": "Active", "current_price": "149.99"}
+
+
+class PriceUnchangedTest(unittest.TestCase):
+    """offer が新価格と同額なら PUT/publish を送らない。成功にするのは実際の価格が同額と確かめられた時だけ（2026-12-07）。"""
+
+    def run_price(self, usd, offer_price="149.99", db_row=("149.99", None), getitem=ACTIVE_14999,
+                  offer_listing_id="L1", db_error=None, put_ret=(False, POLICY_25019), pub_ret=None):
+        offer = {"status": "PUBLISHED", "listing": {"listingStatus": "ACTIVE", "listingId": offer_listing_id},
+                 "pricingSummary": {"price": {"value": offer_price}}}
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value
+        cur.fetchone.return_value = db_row
+        if db_error:
+            cur.execute.side_effect = db_error
+        with mock.patch.object(ebay_api, "get_access_token_new", return_value="T"), \
+                mock.patch.object(ebay_api, "_inventory_find_offer_by_sku",
+                                  return_value={"kind": "found", "offer_id": "O1"}), \
+                mock.patch.object(ebay_api, "_inventory_get_offer", return_value=offer), \
+                mock.patch.object(ebay_api, "_inventory_put_offer", return_value=put_ret) as put, \
+                mock.patch.object(ebay_api, "_inventory_publish_offer", return_value=pub_ret) as pub, \
+                mock.patch.object(ebay_api, "get_listing_status",
+                                  **({"side_effect": getitem} if isinstance(getitem, list)
+                                     else {"return_value": getitem})) as gi, \
+                mock.patch.object(ebay_api, "get_sql_server_connection", return_value=conn), \
+                mock.patch.object(ebay_api.time, "sleep"), \
+                mock.patch("builtins.print"):
+            out = ebay_api.update_ebay_price_rest("谷川④", "z738711774", usd, expected_listing_id="L1")
+        return out, put, pub, gi, cur
+
+    def test_same_price_with_consistent_db_skips_all_writes_and_getitem(self):
+        for usd in (149.99, "149.990", 149.994):      # セント単位で同額（149.994 は 149.99 に丸まる）
+            out, put, pub, gi, cur = self.run_price(usd)
+            self.assertEqual(out, {"success": True, "sku": "z738711774", "unchanged": True, "price_verified": False}, usd)
+            put.assert_not_called()
+            pub.assert_not_called()
+            gi.assert_not_called()
+            self.assertFalse(any("UPDATE" in c[0][0] for c in cur.execute.call_args_list))
+
+    def test_one_cent_difference_still_sends_put(self):
+        # 値下げ・値上げ（1セント差、149.995 は 150.00 に丸まる）は従来どおり PUT する
+        for usd in (149.98, 150.00, 149.995):
+            out, put, _, gi, _ = self.run_price(usd)
+            self.assertTrue(put.called, usd)
+            gi.assert_not_called()
+            self.assertTrue(out["error"].startswith("inventory_put_error_25019:"), usd)
+
+    def test_empty_offer_price_keeps_existing_put(self):
+        out, put, _, gi, _ = self.run_price(149.99, offer_price="")
+        self.assertTrue(put.called)
+        gi.assert_not_called()
+
+    def test_offer_same_but_actual_differs_goes_to_normal_put(self):
+        # 12/04 谷川④ の状況: 拒否された更新で offer だけ 149.99、実際の出品は 219.99、DB に 25019 の失敗が残る。
+        # GetItem で実価格が違うと確かめられたので本当は同額でない → 通常の PUT へ進み、25019 なら従来の失敗になる
+        out, put, pub, gi, cur = self.run_price(
+            149.99, db_row=("219.99", PENDING_25019),
+            getitem={"ok": True, "ended": False, "listing_status": "Active", "current_price": "219.99"})
+        self.assertFalse(out["success"])
+        self.assertNotIn("same_price", out)
+        self.assertNotIn("transient", out)
+        self.assertTrue(out["error"].startswith("inventory_put_error_25019:"))
+        self.assertEqual(out["old_price"], "219.99")          # 値下げとして判定・表示される
+        self.assertEqual(put.call_count, 3)                    # 既存の PUT の再試行（その場で3回）のまま
+        self.assertEqual(put.call_args[0][2]["pricingSummary"]["price"], {"value": "149.99", "currency": "USD"})
+        pub.assert_not_called()
+        gi.assert_called_once_with("谷川④", "L1")
+        self.assertFalse(any("UPDATE" in c[0][0] for c in cur.execute.call_args_list))
+
+    def test_offer_same_actual_higher_put_publish_success_updates_db(self):
+        # 値下げ（実価格 219.99 → 149.99）: PUT/publish が通れば DB を更新。値下げなので事後の GetItem 確認はしない
+        out, put, pub, gi, cur = self.run_price(
+            149.99, db_row=("219.99", PENDING_25019),
+            getitem={"ok": True, "ended": False, "listing_status": "Active", "current_price": "219.99"},
+            put_ret=(True, {}), pub_ret=(True, {"listingId": "L1"}))
+        self.assertTrue(out["success"])
+        put.assert_called_once()
+        pub.assert_called_once()
+        self.assertEqual(gi.call_count, 1)
+        upd = [c for c in cur.execute.call_args_list if "UPDATE" in c[0][0]]
+        self.assertEqual(len(upd), 1)
+
+    def test_offer_same_actual_lower_is_price_up_and_verified(self):
+        # 値上げ（実価格 139.99 → 149.99）: 通常の経路どおり publish 後に GetItem で実価格を確認する
+        out, put, pub, gi, _ = self.run_price(
+            149.99, db_row=("139.99", None),
+            getitem=[{"ok": True, "ended": False, "listing_status": "Active", "current_price": "139.99"},
+                     {"ok": True, "ended": False, "listing_status": "Active", "current_price": "149.99"}],
+            put_ret=(True, {}), pub_ret=(True, {"listingId": "L1"}))
+        self.assertTrue(out["success"])
+        self.assertEqual(gi.call_count, 2)
+        # 事後確認で反映されていなければ、従来どおり一時的な失敗（実価格を旧価格に）
+        out, *_ = self.run_price(
+            149.99, db_row=("139.99", None),
+            getitem=[{"ok": True, "ended": False, "listing_status": "Active", "current_price": "139.99"},
+                     {"ok": True, "ended": False, "listing_status": "Active", "current_price": "139.99"}],
+            put_ret=(True, {}), pub_ret=(True, {"listingId": "L1"}))
+        self.assertFalse(out["success"])
+        self.assertTrue(out["transient"])
+        self.assertEqual(out["old_price"], "139.99")
+        self.assertTrue(out["error"].startswith("price_verify_failed:"))
+
+    def test_pending_failure_but_actual_same_is_verified_success(self):
+        out, put, pub, gi, cur = self.run_price(149.99, db_row=("219.99", PENDING_25019))
+        self.assertEqual(out, {"success": True, "sku": "z738711774", "unchanged": True, "price_verified": True})
+        put.assert_not_called()
+        pub.assert_not_called()
+        upd = [c for c in cur.execute.call_args_list if "UPDATE" in c[0][0]]
+        self.assertEqual(len(upd), 1)
+        self.assertEqual(upd[0][0][1], ("149.99", "z738711774", "谷川④"))
+
+    def test_db_price_equal_but_pending_error_is_verified_by_getitem(self):
+        out, put, _, gi, _ = self.run_price(149.99, db_row=("149.99", PENDING_25019))
+        gi.assert_called_once()
+        self.assertTrue(out["success"])
+        put.assert_not_called()
+
+    def test_untrusted_cases_use_getitem(self):
+        # DB の価格が違う・行が無い・listing_id が違う・DB を読めない → GetItem（offer の listing_id）で確かめる。
+        # 実価格が違うので通常の PUT へ進む
+        for kw in ({"db_row": ("219.99", None)}, {"db_row": None}, {"offer_listing_id": "L2"},
+                   {"db_error": RuntimeError("timeout")}):
+            out, put, _, gi, _ = self.run_price(
+                149.99, getitem={"ok": True, "ended": False, "listing_status": "Active", "current_price": "219.99"}, **kw)
+            gi.assert_called_once_with("谷川④", kw.get("offer_listing_id", "L1"))
+            self.assertTrue(put.called, kw)
+            self.assertFalse(out["success"], kw)
+            self.assertNotIn("same_price", out, kw)
+
+    def test_getitem_failure_or_not_active_is_not_success(self):
+        for st, prefix in (({"ok": False, "ended": False, "rate_limited": True, "error": "getitem_rate_limited(skip)"},
+                            "price_unchanged_unverified:"),
+                           ({"ok": True, "ended": True, "listing_status": "Completed", "current_price": "149.99"},
+                            "price_unchanged_not_active:"),
+                           ({"ok": True, "ended": True, "listing_status": "RemovedByEbay", "current_price": ""},
+                            "price_unchanged_not_active:"),
+                           ({"ok": True, "ended": True, "listing_status": "Completed", "current_price": "219.99"},
+                            "price_unchanged_not_active:"),
+                           # 出品中だが実価格を読めない（実価格不明）→ 書き込まない
+                           ({"ok": True, "ended": False, "listing_status": "Active", "current_price": ""},
+                            "price_unchanged_unverified:"),
+                           ({"ok": True, "ended": False, "listing_status": "Active", "current_price": "abc"},
+                            "price_unchanged_unverified:")):
+            out, put, pub, _, cur = self.run_price(149.99, db_row=("219.99", PENDING_25019), getitem=st)
+            self.assertFalse(out["success"])
+            self.assertTrue(out["same_price"])
+            self.assertNotIn("transient", out)
+            self.assertTrue(out["error"].startswith(prefix), out["error"])
+            put.assert_not_called()
+            pub.assert_not_called()
+            self.assertFalse(any("UPDATE" in c[0][0] for c in cur.execute.call_args_list))
+
+
 class TokenFailureTest(unittest.TestCase):
     """トークン取得の失敗: 5xx・429・通信エラーは一時的、invalid_grant 等は従来どおり（2026-12-01）。"""
 

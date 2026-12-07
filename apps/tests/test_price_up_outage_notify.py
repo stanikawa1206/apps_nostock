@@ -210,6 +210,94 @@ class HandleCategoryTest(unittest.TestCase):
         self.assertEqual(self.run_handle(resp)[0], "値上げ・要確認")
 
 
+class SamePriceTest(unittest.TestCase):
+    """offer が同額の時は PUT/publish を送らず、通知しない。実価格を確かめられない時は失敗の記録を残す（2026-12-07）。"""
+    SAME = mis.PRICE_SAME_CATEGORY
+    PREV = (f"{mis.PRICE_PENDING_PREFIX}[通知済:値下げ・ポリシーの疑い]:inventory_put_error_25019:x / PI_EC_FCCID_Miscat",
+            datetime(2026, 12, 4, 22, 14, 16))
+
+    def run_handle(self, resp, usd=149.99, start_price="219.99"):
+        conn = mock.MagicMock()
+        with mock.patch.object(mis, "get_active_listing_for_action", return_value=("137984047141", "谷川④")), \
+                mock.patch.object(mis, "update_ebay_price_rest", return_value=dict(resp)) as upd, \
+                mock.patch.object(mis, "_record_price_update_pending") as rec, \
+                mock.patch.object(mis, "_clear_price_update_pending") as clear, \
+                mock.patch.object(mis, "_delete_listing_after_price_failure") as delete, \
+                mock.patch.object(mis, "_get_listing_start_price", return_value=mis.Decimal(start_price)), \
+                mock.patch.object(mis.policy_event, "record") as pol, \
+                mock.patch.object(mis.ops_stats, "count"), \
+                mock.patch.object(mis, "send_mail") as mail, \
+                mock.patch.object(mis.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            raised = False
+            try:
+                mis.handle_listing_price_update(conn, "z738711774", "ＰａｙＰａｙフリマ", usd)
+            except RuntimeError:
+                raised = True
+        delete.assert_not_called()
+        mail.assert_not_called()
+        return dict(upd=upd, rec=rec, clear=clear, pol=pol, raised=raised)
+
+    def test_unchanged_success_clears_and_does_not_raise(self):
+        for verified in (False, True):
+            r = self.run_handle({"success": True, "sku": "z738711774", "unchanged": True, "price_verified": verified})
+            self.assertFalse(r["raised"])          # 呼び出し元は vendor_item の価格・状態を更新する
+            r["clear"].assert_called_once()
+            r["rec"].assert_not_called()
+            self.assertEqual(r["upd"].call_count, 1)
+
+    def test_unverified_same_price_is_pending_without_mail(self):
+        resp = {"success": False, "same_price": True, "old_price": "149.99",
+                "error": "price_unchanged_unverified:listing_id=137984047141 offer=149.99 getitem_error=getitem_rate_limited(skip)"}
+        r = self.run_handle(resp)
+        self.assertTrue(r["raised"])               # 成功にしない（vendor_item.price を更新せず次回に再試行）
+        self.assertEqual(r["upd"].call_count, 1)   # 一時的扱いでないのでその場で繰り返さない
+        r["clear"].assert_not_called()
+        r["pol"].assert_not_called()
+        self.assertEqual(r["rec"].call_args.kwargs["category"], self.SAME)
+        self.assertIn("（同額）", r["rec"].call_args.kwargs["mail_info"])
+
+    def test_offer_same_actual_differs_put_25019_is_policy_down(self):
+        # offer だけ同額で実価格 219.99 と確かめられ通常の PUT へ進み 25019 → 従来の値下げ・ポリシーの疑い（同額扱いにしない）
+        resp = {"success": False, "old_price": "219.99",
+                "error": "inventory_put_error_25019:Cannot revise listing. / PI_EC_FCCID_Miscat"}
+        r = self.run_handle(resp)
+        self.assertTrue(r["raised"])
+        self.assertEqual(r["rec"].call_args.kwargs["category"], mis.PRICE_DOWN_POLICY_CATEGORY)
+        self.assertIn("（値下げ）", r["rec"].call_args.kwargs["mail_info"])
+        self.assertIn("旧価格(USD): 219.99", r["rec"].call_args.kwargs["mail_info"])
+        r["pol"].assert_called_once()
+
+    def test_record_keeps_previous_failure(self):
+        conn = FakeConn(self.PREV)
+        with mock.patch.object(mis, "send_mail") as mail, contextlib.redirect_stdout(io.StringIO()):
+            mis._record_price_update_pending(conn, "谷川④", "137984047141", "z738711774",
+                                             "price_unchanged_unverified:x", category=self.SAME, mail_info="")
+        mail.assert_not_called()
+        self.assertEqual(conn.db["updates"], [])   # 25019 の記録・初回時刻・通知状態をそのまま残す
+        self.assertEqual(conn.db["row"], self.PREV)
+
+    def test_record_new_without_mail(self):
+        conn = FakeConn((None, None))
+        with mock.patch.object(mis, "send_mail") as mail, contextlib.redirect_stdout(io.StringIO()):
+            mis._record_price_update_pending(conn, "谷川④", "L1", "S1", "price_unchanged_unverified:x",
+                                             category=self.SAME, mail_info="")
+        mail.assert_not_called()
+        self.assertTrue(conn.db["updates"][0][0].startswith(f"{mis.PRICE_PENDING_PREFIX}[未通知:{self.SAME}]"))
+
+    def test_price_up_down_labels_kept(self):
+        err = "inventory_put_error_25019:Cannot revise listing."
+        r = self.run_handle({"success": False, "old_price": "219.99", "error": err})
+        self.assertEqual(r["rec"].call_args.kwargs["category"], mis.PRICE_DOWN_POLICY_CATEGORY)
+        self.assertIn("（値下げ）", r["rec"].call_args.kwargs["mail_info"])
+        r = self.run_handle({"success": False, "old_price": "139.99", "error": err})
+        self.assertEqual(r["rec"].call_args.kwargs["category"], "値上げ・要確認")
+        self.assertIn("（値上げ）", r["rec"].call_args.kwargs["mail_info"])
+        # offer 価格が取れず DB の価格と同額の場合は「同額」と表示する（分類は従来どおり）
+        r = self.run_handle({"success": False, "error": err}, start_price="149.99")
+        self.assertIn("（同額）", r["rec"].call_args.kwargs["mail_info"])
+
+
 class DuplicateEndedNoMailTest(unittest.TestCase):
     """重複出品(25002 identical item)で終了・GetItem確認・DB反映まで成功したら通知しない（2026-11-24）。"""
     DUP = {"success": False, "duplicate_listing": True, "old_price": "129.99",

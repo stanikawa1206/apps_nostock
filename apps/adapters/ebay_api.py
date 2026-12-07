@@ -1954,6 +1954,91 @@ def _end_after_policy_removal(account: str, sku: str, error_message: str, old_pr
     return out
 
 
+def _price_cents(v) -> Optional[int]:
+    """USD の価格をセント（通貨の最小単位）の整数にする。読めなければ None。"""
+    try:
+        return int(Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) * 100)
+    except Exception:
+        return None
+
+
+def _price_unchanged_result(account: str, sku: str, price_str: str, offer_listing_id: str,
+                            expected_listing_id: Optional[str]) -> tuple:
+    """
+    offer の価格が新価格と同額の時の扱いを決める。戻り値は (結果, 実際の価格)。
+    - DB の出品行（同じ listing_id・出品中）の start_price が同額で、価格更新失敗が残っていなければ、前回の更新が
+      通った価格なので eBay API を呼ばずに成功（unchanged）にする。
+    - そうでなければ（失敗が残っている・DB の価格が違う・listing_id が違う・DB を読めない）、offer だけ書き換わって
+      実際の出品価格が違う恐れがあるため GetItem で実際の価格を確かめ、同額の時だけ成功にする。
+    - GetItem で出品中（Active）・実際の価格が読めて新価格と違うと確かめられた時は、本当は同額でないので
+      結果を None にし、実際の価格を返す（呼び出し元はそれを旧価格として通常の PUT/publish に進む。
+      25019 等で拒否されれば従来どおりの失敗の記録・再試行・通知になる）。
+    - 確かめられない時（GetItem 失敗・出品中でない・実価格が読めない）は書き込まず、same_price を付けた失敗を返す
+      （呼び出し元は通知せず、前回の失敗の記録を残して次回に再試行する）。
+    """
+    listing_id = str(expected_listing_id or offer_listing_id or "")
+    want = _price_cents(price_str)
+    trusted = False
+    if listing_id and str(offer_listing_id) == listing_id:
+        try:
+            conn = get_sql_server_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT start_price, error_message FROM trx.listings
+                     WHERE account = ? AND listing_id = ? AND is_deleted = 0
+                """, (account, listing_id))
+                row = cur.fetchone()
+            finally:
+                conn.close()
+            trusted = bool(row) and row[0] is not None and _price_cents(row[0]) == want \
+                and not str(row[1] or "").startswith("価格更新失敗")
+        except Exception as e:
+            print(f"[PRICE_UNCHANGED_DB_READ_FAILED] account={account} sku={sku} {type(e).__name__}: {e}", flush=True)
+    if trusted:
+        print(f"[PRICE_UNCHANGED] account={account} sku={sku} listing_id={listing_id} price={price_str} "
+              f"→ offer・DBとも同額のため PUT/publish なし", flush=True)
+        return {"success": True, "sku": sku, "unchanged": True, "price_verified": False}, None
+
+    # PUT/publish が書き換えるのは offer の出品なので、offer の listing_id を確かめる
+    verify_id = str(offer_listing_id or listing_id or "")
+    status = get_listing_status(account, verify_id) if verify_id else {"ok": False, "error": "no_listing_id"}
+    actual = status.get("current_price") if status.get("ok") else None
+    actual_cents = _price_cents(actual) if actual else None
+    is_active = bool(status.get("ok")) and status.get("listing_status") == "Active"
+    if is_active and actual_cents is not None and actual_cents == want:
+        conn = get_sql_server_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE trx.listings SET start_price = ?
+                 WHERE vendor_item_id = ? AND account = ? AND is_deleted = 0
+            """, (price_str, sku, account))
+            conn.commit()
+        finally:
+            conn.close()
+        print(f"[PRICE_UNCHANGED] account={account} sku={sku} listing_id={verify_id} price={price_str} "
+              f"→ GetItemの実価格も同額のため PUT/publish なし（verified）", flush=True)
+        return {"success": True, "sku": sku, "unchanged": True, "price_verified": True}, None
+
+    if is_active and actual_cents is not None:
+        # offer だけ同額で、実際の出品価格は違う（拒否された更新で offer だけ書き換わった等）。通常の価格更新へ進む
+        print(f"[PRICE_OFFER_SAME_ACTUAL_DIFF] account={account} sku={sku} listing_id={verify_id} "
+              f"offer={price_str} actual={actual} → 実価格を旧価格として通常の PUT/publish へ", flush=True)
+        return None, str(actual)
+
+    if status.get("ok") and not is_active:
+        error = (f"price_unchanged_not_active:listing_id={verify_id} offer={price_str} "
+                 f"actual={actual} status={status.get('listing_status')}")
+    elif status.get("ok"):
+        error = (f"price_unchanged_unverified:listing_id={verify_id} offer={price_str} "
+                 f"actual={actual!r} status={status.get('listing_status')}（実価格を読めない）")
+    else:
+        error = f"price_unchanged_unverified:listing_id={verify_id} offer={price_str} getitem_error={status.get('error')}"
+    print(f"[PRICE_UNCHANGED_NG] account={account} sku={sku} {error} → PUT/publish なし・成功にしない", flush=True)
+    return {"success": False, "sku": sku, "error": error, "same_price": True, "old_price": price_str}, None
+
+
 def update_ebay_price_rest(
     account: str,
     sku: str,
@@ -2075,6 +2160,20 @@ def update_ebay_price_rest(
 
     # 4) 価格変更
     old_price_str = str(((offer_obj.get("pricingSummary") or {}).get("price") or {}).get("value") or "")
+
+    # offer の価格が新価格と同額（セント単位）なら PUT/publish を送らない（2026-12-07）。
+    # 同額の PUT でも eBay は出品を審査し直し、25019 で拒否されることがある（12/04 谷川④ 137984047141 は
+    # 同額 149.99 の更新を値下げの失敗として繰り返し通知した）。ただし offer の価格は、拒否された更新でも
+    # 書き換わっていて実際の出品価格と違うことがあるため、成功にするのは実際の価格が同額と確かめられた時だけ。
+    # GetItem で実際の価格が違うと確かめられた時は、その価格を旧価格（値上げ・値下げの判定・通知の表示）にして
+    # 通常の PUT/publish へ進む（offer は同額のまま送る。publish で出品の価格が offer の価格になる）。
+    if old_price_str and _price_cents(old_price_str) == _price_cents(price_str):
+        unchanged, actual_price = _price_unchanged_result(
+            account, sku, price_str, offer_listing_id, expected_listing_id)
+        if unchanged is not None:
+            return unchanged
+        old_price_str = actual_price
+
     offer_obj.setdefault("pricingSummary", {})
     offer_obj["pricingSummary"]["price"] = {
         "value": price_str,
