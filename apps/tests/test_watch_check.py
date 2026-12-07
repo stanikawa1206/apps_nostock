@@ -292,5 +292,282 @@ class PublishIntegrationTest(unittest.TestCase):
                       inspect.getsource(utils.generate_ebay_description))
 
 
+# ============================================================
+# スマートウォッチ（2026-12-07。谷川④ の米国向け新規出品: 確認済みの FCC ID がある時だけ 178893）
+# 登録の値はテスト用の架空の値（実在の機種・FCC ID ではない）。本番の登録表は空のまま。
+# ============================================================
+YF = "ＰａｙＰａｙフリマ"
+T_MODELS = {
+    ("TestBrand", "TB-100", "US"): {
+        "fcc_id": "zzz-tb100us", "model": "TestBrand Watch 1", "case_size": "41 mm",
+        "compatible_os": ["iOS - Apple", "Android"], "source": "https://apps.fcc.gov/oetcf/eas/reports/GenericSearch.cfm",
+        "verified_by": "test", "verified_at": "2026-12-07"},
+}
+T_SKUS = {
+    (YF, "zOK"): {"model_key": ("TestBrand", "TB-100", "US"), "band_material": "Fluoroelastomer",
+                  "evidence": "test", "verified_by": "test", "verified_at": "2026-12-07"},
+    # 同じ型番の別地域版（JP）: 機種の登録が無い（US の FCC ID を流用しない）
+    (YF, "zJP"): {"model_key": ("TestBrand", "TB-100", "JP"), "band_material": "Fluoroelastomer",
+                  "evidence": "test", "verified_by": "test", "verified_at": "2026-12-07"},
+    # 類似の別機種（TB-200）: 機種の登録が無い
+    (YF, "zOTHER"): {"model_key": ("TestBrand", "TB-200", "US"), "band_material": "Fluoroelastomer",
+                     "evidence": "test", "verified_by": "test", "verified_at": "2026-12-07"},
+}
+
+
+class SmartwatchRegistryTest(unittest.TestCase):
+    def test_shipped_registry_has_no_unverified_values(self):
+        # 本番の登録は空（推測の FCC ID を登録していない）。登録したら書式の誤りが無いこと
+        self.assertEqual(w.verified_smartwatch_errors(), [])
+        self.assertEqual(w.VERIFIED_SMARTWATCH_MODELS, {})
+        self.assertEqual(w.VERIFIED_SMARTWATCH_SKUS, {})
+
+    def test_verified(self):
+        sp, why = w.resolve_smartwatch(YF, "zOK", "TestBrand", T_MODELS, T_SKUS)
+        self.assertIsNone(why)
+        self.assertEqual(sp["fcc_id"], "ZZZ-TB100US")
+        self.assertEqual((sp["model"], sp["model_number"], sp["region"]), ("TestBrand Watch 1", "TB-100", "US"))
+        self.assertEqual((sp["case_size"], sp["band_material"]), ("41 mm", "Fluoroelastomer"))
+        self.assertEqual(sp["compatible_os"], ["iOS - Apple", "Android"])
+
+    def test_unregistered_sku(self):
+        sp, why = w.resolve_smartwatch(YF, "zNEW", "TestBrand", T_MODELS, T_SKUS)
+        self.assertIsNone(sp)
+        self.assertIn("登録されていない", why)
+
+    def test_other_region_or_model_not_reused(self):
+        for sku in ("zJP", "zOTHER"):
+            sp, why = w.resolve_smartwatch(YF, sku, "TestBrand", T_MODELS, T_SKUS)
+            self.assertIsNone(sp, sku)
+            self.assertIn("VERIFIED_SMARTWATCH_MODELS に無い", why)
+
+    def test_same_item_id_other_vendor(self):
+        self.assertIsNone(w.resolve_smartwatch("ラクマ", "zOK", "TestBrand", T_MODELS, T_SKUS)[0])
+
+    def test_brand_mismatch(self):
+        sp, why = w.resolve_smartwatch(YF, "zOK", "Apple", T_MODELS, T_SKUS)
+        self.assertIsNone(sp)
+        self.assertIn("ブランド", why)
+
+    def test_incomplete_entries_rejected(self):
+        base = T_MODELS[("TestBrand", "TB-100", "US")]
+        for bad in ({"fcc_id": "不明"}, {"fcc_id": ""}, {"source": "https://fccid.io/xxx"},
+                    {"source": "仕入先の説明文"}, {"verified_at": ""}, {"case_size": ""}, {"compatible_os": []}):
+            models = {("TestBrand", "TB-100", "US"): {**base, **bad}}
+            self.assertIsNone(w.resolve_smartwatch(YF, "zOK", "TestBrand", models, T_SKUS)[0], bad)
+            self.assertTrue(w.verified_smartwatch_errors(models, {}), bad)
+        skus = {(YF, "zOK"): {**T_SKUS[(YF, "zOK")], "evidence": ""}}
+        self.assertIsNone(w.resolve_smartwatch(YF, "zOK", "TestBrand", T_MODELS, skus)[0])
+
+    def test_identification(self):
+        self.assertIn("プリセット", w.smartwatch_reason(YF, 40976, None, "TestBrand 時計"))
+        self.assertIn("カテゴリー", w.smartwatch_reason(YF, 1647, "40976", "TestBrand 時計"))
+        self.assertIn("商品名", w.smartwatch_reason("ラクマ", 642, None, "Apple Watch Series 7 GPS 41mm"))
+        self.assertIn("商品名", w.smartwatch_reason(YF, 1647, 1647, "GARMIN スマートウォッチ ForeAthlete"))
+        # 通常の腕時計（スマートフォンリンクの G-SHOCK 等）はスマートウォッチにしない
+        for t in ("CASIO G-SHOCK GW-B5600 Bluetooth スマートフォンリンク 電波ソーラー", "SEIKO 5 自動巻き 腕時計",
+                  "CITIZEN エコドライブ 電波時計"):
+            self.assertIsNone(w.smartwatch_reason(YF, 1647, 1647, t), t)
+        # 他の仕入先のカテゴリーIDが偶然 40976 でもカテゴリーでは判定しない
+        self.assertIsNone(w.smartwatch_reason("ラクマ", 40976, 40976, "SEIKO 腕時計"))
+
+    def test_account_scope(self):
+        self.assertTrue(w.smartwatch_applies("谷川④"))
+        for a in ("谷川③", "谷川②", "BUZZ", "川島", None, ""):
+            self.assertFalse(w.smartwatch_applies(a), a)
+        self.assertEqual(w.SMARTWATCH_MARKETPLACE, "EBAY_US")
+
+
+class _Reached(Exception):
+    """heavy_check_detail がカテゴリーの決定の後の判定（セラー判定）まで進んだ印"""
+
+
+def _heavy_locals(exc):
+    tb = exc.__traceback__
+    out = None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "heavy_check_detail":
+            out = dict(tb.tb_frame.f_locals)
+        tb = tb.tb_next
+    return out
+
+
+class SmartwatchHeavyCheckTest(unittest.TestCase):
+    """正規の出品の入口（publish_ebay.heavy_check_detail）をモックで通す。DB・仕入先・OpenAI・eBay には接続しない。"""
+
+    def run_heavy(self, account, title, preset_cat, vendor_cat=None, sku="zOK", vendor=YF,
+                  preset_cat_ebay="31387", brand="TestBrand", desc="FCC ID: ZZZ-FAKE999 と同じ機種です"):
+        from apps.publish import publish_ebay as pe
+        rec = {"title_jp": title, "description": desc, "yahoo_category_id": vendor_cat, "price": 10000,
+               "seller_id": "s1", "images": ["https://example/1.jpg"], "is_variant": False, "item_condition_id": 3}
+        with mock.patch.object(pe.yahoo, "parse_detail_yahoo", return_value=dict(rec)), \
+                mock.patch.object(pe, "parse_detail_rakuma", return_value=dict(rec)), \
+                mock.patch.object(pe.listing_block, "check", return_value=None), \
+                mock.patch.object(pe, "preset_category_id", return_value=preset_cat), \
+                mock.patch.object(pe, "upsert_vendor_item") as up, \
+                mock.patch.object(pe, "upsert_mst_seller_from_rec"), \
+                mock.patch.object(pe, "release_vendor_item") as rel, \
+                mock.patch.object(pe, "_precheck_ng") as ng, \
+                mock.patch.object(pe, "_maybe_commit", side_effect=lambda c, n, b: n), \
+                mock.patch.object(pe, "get_vendor_rating_thresholds", side_effect=_Reached), \
+                mock.patch.object(w, "VERIFIED_SMARTWATCH_MODELS", T_MODELS), \
+                mock.patch.object(w, "VERIFIED_SMARTWATCH_SKUS", T_SKUS), \
+                mock.patch("builtins.print"):
+            ng.return_value = (None, None, 0, 1, 0)
+            conn = mock.MagicMock()
+            try:
+                out = pe.heavy_check_detail(
+                    conn, None, "url", sku, "preset", vendor, "DDP", brand, preset_cat_ebay, "Men", "Wristwatch",
+                    "腕時計", {}, 0, 5690, 23670, None, 3, account=account)
+                return {"returned": out, "upsert": up, "release": rel, "ng": ng, "locals": None}
+            except _Reached as e:
+                return {"returned": None, "upsert": up, "release": rel, "ng": ng, "locals": _heavy_locals(e)}
+
+    def assert_held(self, r):
+        self.assertIsNotNone(r["returned"])
+        self.assertIsNone(r["returned"][0])
+        self.assertIsNone(r["locals"])               # 価格・翻訳・出品へ進まない
+        rec = r["upsert"].call_args[0][1]
+        self.assertEqual(rec["listing_head"], "保留(FCC ID未確認)")
+        r["release"].assert_called_once()            # 確保を外す（他のアカウントの候補を当日止めない）
+        r["ng"].assert_not_called()                  # 出品不可flg は立てない
+        return rec
+
+    def test_verified_routes_to_178893(self):
+        r = self.run_heavy("谷川④", "TestBrand スマートウォッチ TB-100", 40976, 40976)
+        loc = r["locals"]
+        self.assertIsNotNone(loc, r)
+        self.assertEqual((loc["category_id_ebay"], loc["type_ebay"], loc["department"]), ("178893", "", ""))
+        self.assertEqual(loc["smartwatch_specifics"]["fcc_id"], "ZZZ-TB100US")
+        r["release"].assert_not_called()
+
+    def test_unverified_held(self):
+        rec = self.assert_held(self.run_heavy("谷川④", "TestBrand スマートウォッチ", 40976, 40976, sku="zNEW"))
+        self.assertIn("登録されていない", rec["listing_detail"])
+
+    def test_page_fcc_text_not_trusted(self):
+        # 説明文の「FCC ID: …」「同じ機種」は使わない（登録が無ければ保留）
+        rec = self.assert_held(self.run_heavy("谷川④", "TestBrand スマートウォッチ FCC ID ZZZ-FAKE999", 40976,
+                                              sku="zNEW2"))
+        self.assertNotIn("ZZZ-FAKE999", rec.get("listing_detail") or "")
+
+    def test_other_model_or_region_held(self):
+        for sku in ("zJP", "zOTHER"):
+            self.assert_held(self.run_heavy("谷川④", "TestBrand スマートウォッチ TB-100", 40976, 40976, sku=sku))
+
+    def test_smartwatch_title_in_normal_preset_held(self):
+        # 通常の腕時計のプリセットでも商品名がスマートウォッチなら 31387 に流さない
+        self.assert_held(self.run_heavy("谷川④", "Apple Watch Series 8 GPS 45mm", 1647, 1647, sku="zA",
+                                        brand="Apple"))
+
+    def test_normal_watch_unchanged(self):
+        r = self.run_heavy("谷川④", "TestBrand 自動巻き 腕時計 メンズ 稼働品", 1647, 1647, sku="zW")
+        loc = r["locals"]
+        self.assertEqual((loc["category_id_ebay"], loc["type_ebay"], loc["department"]), ("31387", "Wristwatch", "Men"))
+        self.assertIsNone(loc["smartwatch_specifics"])
+        r["release"].assert_not_called()
+        r["upsert"].assert_not_called()
+
+    def test_other_account_unchanged(self):
+        # 谷川③ は従来どおり（スマートウォッチの判定をしない。31387 のまま・保留にしない）
+        r = self.run_heavy("谷川③", "TestBrand スマートウォッチ", 40976, 40976, sku="zNEW")
+        loc = r["locals"]
+        self.assertEqual(loc["category_id_ebay"], "31387")
+        self.assertIsNone(loc["smartwatch_specifics"])
+        r["release"].assert_not_called()
+
+
+class SmartwatchPostTest(unittest.TestCase):
+    """post_to_ebay → ebay_api.post_one_item の送信内容（eBay への通信はすべてモック。実出品しない）。"""
+
+    SP = {"fcc_id": "ZZZ-TB100US", "model": "TestBrand Watch 1", "model_number": "TB-100", "region": "US",
+          "case_size": "41 mm", "band_material": "Fluoroelastomer", "compatible_os": ["iOS - Apple", "Android"]}
+
+    def post(self, acct, category, sp, category_group="腕時計", type_ebay="Wristwatch", department="Men"):
+        from apps.publish import publish_ebay as pe
+        from apps.adapters import ebay_api
+        calls = []
+
+        def fake(method):
+            def _f(url, **kw):
+                calls.append((method, url, kw.get("json")))
+                resp = mock.MagicMock()
+                resp.status_code = 201 if url.endswith("/offer") else 200
+                resp.json.return_value = ({"offerId": "O1"} if url.endswith("/offer") else
+                                          {"listingId": "L1"} if "publish" in url else {})
+                return resp
+            return _f
+
+        def no_network(*a, **k):
+            raise AssertionError("ネットワークに接続しようとした")
+
+        heavy = {"vendor_name": YF, "sku": "zOK",
+                 "rec": {"title_en": "TestBrand Watch", "description_en": "d", "images": ["https://example/1.jpg"]},
+                 "start_price_usd": "99.99", "category_id_ebay": category, "default_brand_en": "TestBrand",
+                 "department": department, "type_ebay": type_ebay, "category_group": category_group,
+                 "smartwatch_specifics": sp}
+        with mock.patch.object(ebay_api, "get_access_token_new", return_value="T"), \
+                mock.patch.object(ebay_api.requests, "get", side_effect=fake("GET")), \
+                mock.patch.object(ebay_api.requests, "put", side_effect=fake("PUT")), \
+                mock.patch.object(ebay_api.requests, "post", side_effect=fake("POST")), \
+                mock.patch("requests.sessions.Session.request", side_effect=no_network), \
+                mock.patch.object(pe, "build_pic_urls", return_value=["https://example/1.jpg"]), \
+                mock.patch.object(pe, "record_ebay_listing") as recd, \
+                mock.patch.object(pe, "upsert_vendor_item"), \
+                mock.patch.object(pe, "_maybe_commit", side_effect=lambda c, n, b: n), \
+                mock.patch("builtins.print"):
+            pe.post_to_ebay(
+                conn=mock.MagicMock(), p=None, acct=acct, heavy=heavy, acct_targets={acct: 1}, acct_success={acct: 0},
+                acct_policies_map={acct: {"fulfillment_policy_id": "f", "payment_policy_id": "p",
+                                          "return_policy_id": "r"}},
+                total_listings=0, MAX_LISTINGS=10, stop_all=False, writes_since_commit=0, BATCH_COMMIT=10,
+                image_mode="NORMAL", image_error_count=0, cdn_mode_until=None, r2=None, r2_bucket="",
+                r2_public_base="", cdn_cache={}, now_dt=None, preset="p")
+        return calls, recd, heavy
+
+    def test_178893_payload(self):
+        calls, recd, _ = self.post("谷川④", "178893", self.SP)
+        item = next(j for m, u, j in calls if m == "PUT" and "inventory_item" in u)
+        a = item["product"]["aspects"]
+        self.assertEqual(a["FCC ID"], ["ZZZ-TB100US"])
+        self.assertEqual(a["Brand"], ["TestBrand"])
+        self.assertEqual(a["Model"], ["TestBrand Watch 1"])
+        self.assertEqual(a["Case Size"], ["41 mm"])
+        self.assertEqual(a["Band Material"], ["Fluoroelastomer"])
+        self.assertEqual(a["Compatible Operating System"], ["iOS - Apple", "Android"])
+        for k in ("Type", "Department", "Color"):
+            self.assertNotIn(k, a)
+        offer = next(j for m, u, j in calls if m == "POST" and u.endswith("/offer"))
+        self.assertEqual((offer["categoryId"], offer["marketplaceId"]), ("178893", "EBAY_US"))
+        recd.assert_called_once()   # モックの eBay が返した出品番号を記録する経路まで通る
+
+    def test_178893_without_fcc_never_calls_ebay(self):
+        for acct, sp in (("谷川④", None), ("谷川④", {**self.SP, "fcc_id": ""}), ("谷川③", self.SP)):
+            calls, recd, heavy = self.post(acct, "178893", sp)
+            self.assertEqual(calls, [], acct)
+            recd.assert_not_called()
+            self.assertEqual(heavy["rec"]["listing_head"], "出品失敗(未分類)")
+
+    def test_normal_watch_payload_unchanged(self):
+        calls, _, _ = self.post("谷川④", "31387", None)
+        a = next(j for m, u, j in calls if m == "PUT" and "inventory_item" in u)["product"]["aspects"]
+        self.assertEqual(a, {"Brand": ["TestBrand"], "Department": ["Men"], "Type": ["Wristwatch"],
+                             "Color": ["Multicolor"]})
+        offer = next(j for m, u, j in calls if m == "POST" and u.endswith("/offer"))
+        self.assertEqual(offer["categoryId"], "31387")
+
+
+class SmartwatchTakeParamsTest(unittest.TestCase):
+    def test_params(self):
+        from apps.publish import publish_ebay as pe
+        self.assertEqual(pe.smartwatch_take_params("谷川③"), (0, "[]", "[]", "保留(FCC ID未確認)"))
+        hold, cats, ok, head = pe.smartwatch_take_params("谷川④")
+        self.assertEqual((hold, cats, ok), (1, '[["ＰａｙＰａｙフリマ", 40976]]', "[]"))
+        bad = {**T_SKUS, (YF, "zBAD"): {"model_key": ("TestBrand", "TB-100", "US")}}   # 未入力のある行は使わない
+        with mock.patch.object(w, "VERIFIED_SMARTWATCH_MODELS", T_MODELS), \
+                mock.patch.object(w, "VERIFIED_SMARTWATCH_SKUS", bad):
+            self.assertEqual(pe.smartwatch_take_params("谷川④")[2], '[["ＰａｙＰａｙフリマ", "zOK"]]')
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1464,6 +1464,20 @@ def release_vendor_item(conn, vendor_name, sku):
     conn.commit()
 
 
+_PRESET_CATEGORY_CACHE: Dict[str, Optional[int]] = {}
+
+
+def preset_category_id(conn, preset) -> Optional[int]:
+    """プリセットの仕入先のカテゴリーID（mst.presets_lookup.category_id）。スマートウォッチの識別に使う（2026-12-07）。"""
+    key = preset or ""
+    if key not in _PRESET_CATEGORY_CACHE:
+        with conn.cursor() as cur:
+            cur.execute("SELECT TOP 1 category_id FROM mst.presets_lookup WHERE preset = ?", key)
+            r = cur.fetchone()
+        _PRESET_CATEGORY_CACHE[key] = r[0] if r else None
+    return _PRESET_CATEGORY_CACHE[key]
+
+
 def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, code,
                  debug_unavailable_dump, writes_since_commit):
     """
@@ -1673,6 +1687,30 @@ def heavy_check_detail(
             print(f"  └─ [POCKET] 懐中時計: {category_id_ebay}/{type_ebay}/{department} → {'/'.join(pocket)}", flush=True)
             category_id_ebay, type_ebay, department = pocket
 
+    # === 腕時計グループ: スマートウォッチ（2026-12-07 apps/common/watch_check.py。谷川④ の米国向け新規出品だけ） ===
+    # スマートウォッチは通常の腕時計（31387）で出品しない。SKU の機種（型番・地域版）と FCC ID が確認済みとして
+    # 登録されている時だけ eBay Smart Watches（178893）で出品し、Item Specifics に FCC ID と必須項目を入れる。
+    # 登録が無ければ「保留(FCC ID未確認)」にして出品しない（出品不可flg は立てない。確保を外し、谷川④ の候補の取得
+    # （TAKE_ONE_SQL）で外す。他のアカウントは従来どおり）。仕入先ページの型番・FCC ID の記載は使わない。
+    smartwatch_specifics = None
+    if category_group == watch_check.WATCH_CATEGORY_GROUP and watch_check.smartwatch_applies(account):
+        sw_why = watch_check.smartwatch_reason(vendor_name, preset_category_id(conn, preset),
+                                               rec.get("yahoo_category_id"), rec.get("title_jp"))
+        if sw_why:
+            smartwatch_specifics, sw_hold = watch_check.resolve_smartwatch(vendor_name, sku, default_brand_en)
+            if not smartwatch_specifics:
+                print(f"  └─ [SMARTWATCH] {watch_check.SMARTWATCH_HOLD_HEAD}: {sw_why} / {sw_hold}", flush=True)
+                rec["listing_head"] = watch_check.SMARTWATCH_HOLD_HEAD
+                rec["listing_detail"] = _truncate_for_db2(f"{sw_why} / {sw_hold}", 200)
+                upsert_vendor_item(conn, rec)
+                conn.commit()
+                release_vendor_item(conn, vendor_name, sku)
+                return None, debug_unavailable_dump, 0, 1, 0
+            print(f"  └─ [SMARTWATCH] {sw_why} → eBay {watch_check.SMARTWATCH_EBAY_CATEGORY_ID} "
+                  f"FCC ID={smartwatch_specifics['fcc_id']} Model={smartwatch_specifics['model']} "
+                  f"({smartwatch_specifics['model_number']}/{smartwatch_specifics['region']})", flush=True)
+            category_id_ebay, type_ebay, department = watch_check.SMARTWATCH_EBAY_CATEGORY_ID, "", ""
+
     # === トレカ: 単品以外（BOX・パック・まとめ等）と、グレードを正しく渡せない鑑定品の NG（2026-11-24） ===
     # 183454（単品カード）への誤出品と、鑑定品を未鑑定の Condition で出すのを防ぐ。
     # 偽物疑いと同じく 出品不可flg=1 にして候補から外す（毎回の再判定をしない）。
@@ -1720,7 +1758,8 @@ def heavy_check_detail(
             return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
         # Department: メンズ・レディースのカテゴリーでも、タイトルに性別が明記されていればそちらにする
-        corrected = yahoo.department_from_title(rec.get("title_jp"), department)
+        # スマートウォッチ（178893）は Department を入れない（2026-12-07）
+        corrected = department if smartwatch_specifics else yahoo.department_from_title(rec.get("title_jp"), department)
         if corrected != department:
             print(f"  └─ [DEPT] {department} → {corrected}（タイトル）", flush=True)
             department = corrected
@@ -2310,6 +2349,7 @@ def heavy_check_detail(
         "category_group": category_group,
         "camera_models": camera_models,
         "lens_specifics": lens_specifics,
+        "smartwatch_specifics": smartwatch_specifics,   # 2026-12-07 スマートウォッチ（178893）の確認済みの値
     }
 
     return heavy, debug_unavailable_dump, writes_since_commit, 0, 0
@@ -2968,8 +3008,13 @@ def post_to_ebay(
 
     _camera_models = heavy.get("camera_models")
     _lens_specifics = heavy.get("lens_specifics")
+    _smartwatch = heavy.get("smartwatch_specifics")
 
     def _attempt_post(use_mode: str, model_name: str = None) -> str:
+        if str(category_id_ebay) == watch_check.SMARTWATCH_EBAY_CATEGORY_ID and not (
+                _smartwatch and _smartwatch.get("fcc_id") and watch_check.smartwatch_applies(acct)):
+            # 確認済みの FCC ID 無しで 178893 に出品しない（eBay を呼ばずに「出品失敗(未分類)」として記録される）
+            raise ValueError(f"178893 に確認済みの FCC ID が無い（出品しない）: acct={acct} SKU={sku}")
         pic_urls = build_pic_urls(
             rec=rec,
             sku=sku,
@@ -3005,6 +3050,18 @@ def post_to_ebay(
 
         if category_group in ("デジカメ", "ビデオカメラ","レンズ") and model_name:
             payload["C:Model"] = model_name
+
+        # スマートウォッチ（178893。2026-12-07 谷川④）: 確認済みの FCC ID・機種と 178893 の必須項目。
+        # Type・Department・Color（腕時計の値）は入れない
+        if _smartwatch and str(category_id_ebay) == watch_check.SMARTWATCH_EBAY_CATEGORY_ID:
+            payload["C:Type"] = ""
+            payload["department"] = ""
+            payload["C:Color"] = ""
+            payload["C:Model"] = _smartwatch["model"]
+            payload["C:FCC ID"] = _smartwatch["fcc_id"]
+            payload["C:Case Size"] = _smartwatch["case_size"]
+            payload["C:Band Material"] = _smartwatch["band_material"]
+            payload["C:Compatible Operating System"] = list(_smartwatch["compatible_os"])
 
         if category_id_ebay == "3323" and _lens_specifics:
             payload["C:Maximum Aperture"] = _lens_specifics["Maximum Aperture"]
@@ -3605,6 +3662,36 @@ BEGIN
     SET @rakuma_paused = @@ROWCOUNT;
 END
 
+-- ①'' スマートウォッチ（2026-12-07 apps/common/watch_check.py。@sw_hold = 1 は谷川④ だけ。他のアカウントは何もしない）。
+-- 仕入先のスマートウォッチのプリセット（@sw_cats: [[仕入先, カテゴリーID], ...]）の商品と「保留(FCC ID未確認)」の商品は、
+-- 確認済みとして登録された SKU（@sw_ok: [[仕入先, 商品ID], ...]）でなければ候補にしない（保留の商品で候補が詰まらない）。
+-- 外した結果候補が0件なら、その区分は在庫枯渇（EMPTY）と同じ扱い。
+DECLARE @sw_hold BIT = ?;
+DECLARE @sw_cats NVARCHAR(MAX) = ?;
+DECLARE @sw_ok NVARCHAR(MAX) = ?;
+DECLARE @sw_head NVARCHAR(100) = ?;
+IF @sw_hold = 1
+BEGIN
+    DELETE a FROM @all a
+    WHERE (
+            EXISTS (
+                SELECT 1 FROM mst.presets_lookup pl
+                INNER JOIN OPENJSON(@sw_cats) WITH (vn NVARCHAR(100) '$[0]', cat INT '$[1]') c
+                    ON c.vn = pl.vendor_name AND c.cat = pl.category_id
+                WHERE pl.preset = a.preset
+            )
+            OR EXISTS (
+                SELECT 1 FROM trx.vendor_item v
+                WHERE v.vendor_name = a.vendor_name AND v.vendor_item_id = a.vendor_item_id
+                  AND v.[出品状況] = @sw_head
+            )
+          )
+      AND NOT EXISTS (
+            SELECT 1 FROM OPENJSON(@sw_ok) WITH (vn NVARCHAR(100) '$[0]', id NVARCHAR(200) '$[1]') k
+            WHERE k.vn = a.vendor_name AND k.id = a.vendor_item_id
+      );
+END
+
 -- 最小優先度の候補を、仕入先での出品日時が新しい順に先頭N件。base関数は同一商品を複数行返し得るため1商品1行に絞る。
 -- 出品日時は vendor_created_at。ラクマ・Yahoo!フリマは検索結果に出品日時が無く NULL なので、
 -- この仕組みで最初に取り込んだ日時（created_at）で代える。同じ日時は仕入先・商品IDの順。
@@ -3693,6 +3780,17 @@ LEFT JOIN (
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
 
 
+def smartwatch_take_params(account_name):
+    """TAKE_ONE_SQL の ①'' の引数 (@sw_hold, @sw_cats, @sw_ok, @sw_head)。谷川④ 以外は @sw_hold = 0（何もしない）。
+    @sw_ok は書式の誤りが無い確認済みの SKU だけ（watch_check.verified_smartwatch_errors の行は除く）。"""
+    if not watch_check.smartwatch_applies(account_name):
+        return 0, "[]", "[]", watch_check.SMARTWATCH_HOLD_HEAD
+    cats = [[vn, int(c)] for vn, cs in watch_check.SMARTWATCH_SOURCE_CATEGORIES.items() for c in cs]
+    bad = {k for t, k, _ in watch_check.verified_smartwatch_errors() if t == "skus"}
+    ok = [list(k) for k in watch_check.VERIFIED_SMARTWATCH_SKUS if k not in bad]
+    return 1, json.dumps(cats, ensure_ascii=False), json.dumps(ok, ensure_ascii=False), watch_check.SMARTWATCH_HOLD_HEAD
+
+
 # 候補が区分の中でラクマだけで、ラクマの障害中のため外した（枯渇ではない）ことを表す take_one_vendor_item の戻り値
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
 
@@ -3720,6 +3818,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         try:
             with conn.cursor() as cur:
                 cur.execute(TAKE_ONE_SQL, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
+                                           *smartwatch_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))
                 row = cur.fetchone()
                 columns = [col[0] for col in cur.description]

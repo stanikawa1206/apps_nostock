@@ -407,6 +407,165 @@ def fix_watch_title(title_en: Optional[str], title_jp: Optional[str], category_i
     return re.sub(r" ([,.;:!?])", r"\1", s)
 
 
+# ------------------------------------------------------------------
+# 5) スマートウォッチ（2026-12-07。谷川④ の米国向け新規自動出品だけ）
+# ------------------------------------------------------------------
+# 谷川④ の腕時計グループでスマートウォッチと分かる商品は、通常の腕時計（31387）では出品しない。
+# eBay Smart Watches（178893）で出品できるのは、その SKU の正確な機種（型番）・地域版が確認済みで、
+# その機種・地域版の FCC ID が確認済みの時だけ（Item Specifics に FCC ID と 178893 の必須項目を入れる）。
+# 確認済みでなければ「保留(FCC ID未確認)」にして出品しない（出品不可flg は立てない。他のアカウントには影響しない）。
+#
+# スマートウォッチの識別（出品しない方向にだけ使う）:
+#   - 仕入先のスマートウォッチのカテゴリー（Yahoo!フリマ 40976。プリセットの mst.presets_lookup.category_id か
+#     商品詳細の categoryList の最下層）。候補の取得（publish_ebay.TAKE_ONE_SQL）でも同じプリセットを外す
+#   - 日本語の商品名のスマートウォッチ・Apple Watch 等の語（SMARTWATCH_TITLE_RE）
+# 仕入先の商品名・説明文の型番・FCC ID・「〜と同じ機種」は未確認の値なので、FCC ID・機種の決定には使わない。
+#
+# 登録（コードの変更として登録する。DB には入れない）:
+#   VERIFIED_SMARTWATCH_MODELS: (ブランド, 正確な型番, 地域版) → FCC ID と 178893 の必須項目。
+#     FCC の公式の記録（https://apps.fcc.gov/ 等 fcc.gov の Grant）で、その型番・地域版の FCC ID と人が確認したものだけ。
+#   VERIFIED_SMARTWATCH_SKUS: (仕入先, 商品ID) → 確認済みの機種のキー・バンドの素材。
+#     商品の実物（裏蓋・本体の刻印・設定画面の型番等）で、その SKU の型番・地域版を人が確認したものだけ。
+#   推測・類似機種・仕入先ページの記載だけの値は登録しない。書式・出典・確認日の欠けた行は使わない（verified_smartwatch_errors）。
+SMARTWATCH_EBAY_CATEGORY_ID = "178893"    # eBay Smart Watches（米国。leaf）
+SMARTWATCH_ACCOUNTS = frozenset({"谷川④"})  # この判定をするアカウント（他のアカウントは従来どおり）
+SMARTWATCH_MARKETPLACE = "EBAY_US"        # apps/adapters/ebay_api.create_offer の marketplaceId
+SMARTWATCH_SOURCE_CATEGORIES = {"ＰａｙＰａｙフリマ": (SMARTWATCH_CATEGORY_ID,)}   # 仕入先 → スマートウォッチのカテゴリーID
+SMARTWATCH_HOLD_HEAD = "保留(FCC ID未確認)"
+
+SMARTWATCH_TITLE_RE = re.compile(
+    r"スマートウォッチ|スマートウオッチ|smart ?watch|apple ?watch|アップル ?ウォッチ|galaxy ?watch|ギャラクシー ?ウォッチ"
+    r"|pixel ?watch|ピクセル ?ウォッチ|fitbit|フィットビット|wear ?os|amazfit|アマズフィット|huawei ?watch|ファーウェイ ?ウォッチ"
+    r"|xiaomi ?(?:smart ?band|watch)|mi ?band|redmi ?watch|ticwatch"
+)
+
+# (ブランド, 正確な型番, 地域版) → 確認済みの値。例（値は架空。この形で登録する）:
+#   ("Brand", "MODEL-123", "US"): {
+#       "fcc_id": "XXX-MODEL123", "model": "Brand Watch 1", "case_size": "41 mm",
+#       "compatible_os": ["iOS - Apple"], "source": "https://apps.fcc.gov/oetcf/eas/reports/GenericSearch.cfm",
+#       "verified_by": "確認者", "verified_at": "2026-12-07"},
+VERIFIED_SMARTWATCH_MODELS: dict = {}
+# (仕入先, 商品ID) → 確認済みの機種。例:
+#   ("ＰａｙＰａｙフリマ", "z000000000"): {
+#       "model_key": ("Brand", "MODEL-123", "US"), "band_material": "Fluoroelastomer",
+#       "evidence": "裏蓋の刻印の写真で型番を確認", "verified_by": "確認者", "verified_at": "2026-12-07"},
+VERIFIED_SMARTWATCH_SKUS: dict = {}
+
+_FCC_ID_RE = re.compile(r"^(?:[A-Z0-9]{3}|2[A-Z0-9]{4})-?[A-Z0-9][A-Z0-9\-]{0,13}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_FCC_SOURCE_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)*fcc\.gov/", re.I)
+_MODEL_REQUIRED = ("fcc_id", "model", "case_size", "compatible_os", "source", "verified_by", "verified_at")
+_SKU_REQUIRED = ("model_key", "band_material", "evidence", "verified_by", "verified_at")
+
+
+def _blank(v) -> bool:
+    if isinstance(v, (list, tuple)):
+        return not v or any(_blank(x) for x in v)
+    return not str(v or "").strip()
+
+
+def _model_entry_error(key, e) -> Optional[str]:
+    if not (isinstance(key, tuple) and len(key) == 3 and not _blank(key)):
+        return "キーは (ブランド, 正確な型番, 地域版)"
+    if not isinstance(e, dict):
+        return "値が dict でない"
+    missing = [k for k in _MODEL_REQUIRED if _blank(e.get(k))]
+    if missing:
+        return f"未入力 {missing}"
+    if not _FCC_ID_RE.match(str(e["fcc_id"]).strip().upper()):
+        return f"FCC ID の書式でない {e['fcc_id']!r}"
+    if not _FCC_SOURCE_RE.match(str(e["source"])):
+        return f"出典が fcc.gov でない {e['source']!r}"
+    if not _DATE_RE.match(str(e["verified_at"])):
+        return f"確認日が YYYY-MM-DD でない {e['verified_at']!r}"
+    return None
+
+
+def _sku_entry_error(key, e, models) -> Optional[str]:
+    if not (isinstance(key, tuple) and len(key) == 2 and not _blank(key)):
+        return "キーは (仕入先, 商品ID)"
+    if not isinstance(e, dict):
+        return "値が dict でない"
+    missing = [k for k in _SKU_REQUIRED if _blank(e.get(k))]
+    if missing:
+        return f"未入力 {missing}"
+    if not _DATE_RE.match(str(e["verified_at"])):
+        return f"確認日が YYYY-MM-DD でない {e['verified_at']!r}"
+    mk = e["model_key"]
+    if not isinstance(mk, tuple) or mk not in models:
+        return f"機種 {mk!r} が VERIFIED_SMARTWATCH_MODELS に無い"
+    m_err = _model_entry_error(mk, models[mk])
+    if m_err:
+        return f"機種 {mk!r} の登録が不完全: {m_err}"
+    return None
+
+
+def verified_smartwatch_errors(models=None, skus=None):
+    """登録の書式の誤り [(表, キー, 理由)]。誤りのある行は resolve_smartwatch で使わない。"""
+    models = VERIFIED_SMARTWATCH_MODELS if models is None else models
+    skus = VERIFIED_SMARTWATCH_SKUS if skus is None else skus
+    out = [("models", k, r) for k, v in models.items() for r in [_model_entry_error(k, v)] if r]
+    out += [("skus", k, r) for k, v in skus.items() for r in [_sku_entry_error(k, v, models)] if r]
+    return out
+
+
+def smartwatch_applies(account: Optional[str]) -> bool:
+    """スマートウォッチの判定をするアカウント（谷川④）か。"""
+    return (account or "") in SMARTWATCH_ACCOUNTS
+
+
+def smartwatch_reason(vendor_name: Optional[str], preset_category_id=None, vendor_category_id=None,
+                      title_jp: Optional[str] = None) -> Optional[str]:
+    """
+    スマートウォッチと分かればその理由（出品を止める・178893 にする方向にだけ使う）。
+    仕入先のスマートウォッチのカテゴリー（プリセット・商品詳細）か、日本語の商品名のスマートウォッチの語。
+    """
+    cats = {str(c) for c in SMARTWATCH_SOURCE_CATEGORIES.get(vendor_name or "", ())}
+    if cats and str(preset_category_id or "") in cats:
+        return f"仕入先のスマートウォッチのプリセット（カテゴリー {preset_category_id}）"
+    if cats and str(vendor_category_id or "") in cats:
+        return f"仕入先のスマートウォッチのカテゴリー（{vendor_category_id}）"
+    m = SMARTWATCH_TITLE_RE.search(_norm(title_jp))
+    if m:
+        return f"商品名に「{m.group(0)}」"
+    return None
+
+
+def _brand_key(s: Optional[str]) -> str:
+    return re.sub(r"[\s\-_.]+", "", unicodedata.normalize("NFKC", s or "")).lower()
+
+
+def resolve_smartwatch(vendor_name: Optional[str], vendor_item_id: Optional[str], brand_en: Optional[str],
+                       models=None, skus=None):
+    """
+    確認済みの SKU → 機種 → FCC ID を引く。(specifics, None) か (None, 保留の理由)。
+    specifics は 178893 の Item Specifics（Brand はプリセットのブランドのまま。登録のブランドと一致する時だけ）。
+    """
+    models = VERIFIED_SMARTWATCH_MODELS if models is None else models
+    skus = VERIFIED_SMARTWATCH_SKUS if skus is None else skus
+    key = (vendor_name or "", vendor_item_id or "")
+    e = skus.get(key)
+    if e is None:
+        return None, "この SKU の機種（型番・地域版）と FCC ID が確認済みとして登録されていない"
+    err = _sku_entry_error(key, e, models)
+    if err:
+        return None, f"確認済みの登録が不完全: {err}"
+    mk = e["model_key"]
+    m = models[mk]
+    if _brand_key(mk[0]) != _brand_key(brand_en):
+        return None, f"登録のブランド {mk[0]!r} がプリセットのブランド {brand_en!r} と違う"
+    os_list = m["compatible_os"]
+    return {
+        "fcc_id": str(m["fcc_id"]).strip().upper(),
+        "model": str(m["model"]).strip(),
+        "model_number": mk[1],
+        "region": mk[2],
+        "case_size": str(m["case_size"]).strip(),
+        "band_material": str(e["band_material"]).strip(),
+        "compatible_os": [str(x).strip() for x in (os_list if isinstance(os_list, (list, tuple)) else [os_list])],
+    }, None
+
+
 # mst.title_replace_rules に登録する規則（2026-12-03。apps/publish/sql/clock_in_watches_title_rules_20261203.sql）
 TITLE_RULES = [
     ("Radio-Controlled Clock", "Radio-Controlled Watch", None),

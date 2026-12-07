@@ -48,6 +48,9 @@ OBJECTS = [
         FROM trx.vendor_item v
         INNER JOIN trx.test_cand c ON c.vendor_name = v.vendor_name AND c.vendor_item_id = v.vendor_item_id
         WHERE c.preset_group = @preset_group AND v.processing_at IS NULL)')""",
+    # 2026-12-07 TAKE_ONE_SQL の ①''（スマートウォッチ）が読む本番の列（SQL Server は既存の表の列名をコンパイル時に確かめる）
+    "IF COL_LENGTH('trx.vendor_item', N'出品状況') IS NULL ALTER TABLE trx.vendor_item ADD [出品状況] NVARCHAR(100) NULL",
+    "IF COL_LENGTH('mst.presets_lookup', 'vendor_name') IS NULL ALTER TABLE mst.presets_lookup ADD vendor_name NVARCHAR(100) NULL",
 ]
 
 
@@ -227,6 +230,101 @@ class TakeOneOrderTest(DbTestBase):
 
     def test_empty(self):
         self.assertEqual(self.take_all(group="none"), [])
+
+
+class SmartwatchTakeOneTest(DbTestBase):
+    """
+    2026-12-07 スマートウォッチ（TAKE_ONE_SQL の ①''）。谷川④ はスマートウォッチのプリセット（Yahoo!フリマ 40976）と
+    「保留(FCC ID未確認)」の商品を、確認済みとして登録された SKU でなければ候補にしない（保留の商品で詰まらない）。
+    他のアカウントは従来どおり。テスト専用DB（最後に削除）で本物の TAKE_ONE_SQL を実行する。本番DBには触れない。
+    """
+    YF = "ＰａｙＰａｙフリマ"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with contextlib.closing(pe.get_sql_server_connection()) as c:
+            c.autocommit = True
+            c.cursor().execute("ALTER DATABASE nostock_test_blocked SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE")
+        with contextlib.closing(pe.get_sql_server_connection()) as c:
+            cur = c.cursor()
+            cur.execute("SELECT DB_NAME()")
+            assert cur.fetchone()[0] == "nostock_test_blocked"
+            for sql in OBJECTS:
+                cur.execute(sql)
+            cur.execute("IF OBJECT_ID('mst.control') IS NULL CREATE TABLE mst.control ("
+                        "param_key NVARCHAR(200) NOT NULL CONSTRAINT PK_control_parameter PRIMARY KEY, param_value INT NULL)")
+            # 候補ごとの preset をこのテスト専用DBの候補表にだけ足す
+            cur.execute("IF COL_LENGTH('trx.test_cand', 'preset') IS NULL ALTER TABLE trx.test_cand ADD preset NVARCHAR(200) NULL")
+            cur.execute("""ALTER FUNCTION dbo.fn_take_one_candidates_base(@preset_group NVARCHAR(100)) RETURNS TABLE AS RETURN (
+                SELECT v.vendor_item_id, v.vendor_name, v.price, v.shipping_region, v.shipping_days,
+                       ISNULL(c.preset, N'p') AS preset, CAST(NULL AS NVARCHAR(50)) AS mode, N'b' AS default_brand_en,
+                       N'31387' AS category_id_ebay, N'd' AS department, N't' AS type_ebay, N'腕時計' AS category_group,
+                       c.is_collectibles, 1 AS low_jpy_target, 2 AS high_jpy_target, v.item_condition_id,
+                       CAST(1 AS BIT) AS is_ok_logic, c.publish_priority
+                FROM trx.vendor_item v
+                INNER JOIN trx.test_cand c ON c.vendor_name = v.vendor_name AND c.vendor_item_id = v.vendor_item_id
+                WHERE c.preset_group = @preset_group AND v.processing_at IS NULL)""")
+            c.commit()
+
+    def setUp(self):
+        super().setUp()
+        self.sql("DELETE FROM trx.vendor_item; DELETE FROM trx.test_cand; DELETE FROM trx.listings;")
+        for preset, vendor, cat in (("SW_Y", self.YF, 40976), ("MEN_Y", self.YF, 1647), ("R_W", "ラクマ", 40976)):
+            self.sql("INSERT INTO mst.presets_lookup (preset, category_id, vendor_name) VALUES (?, ?, ?)", preset, cat, vendor)
+        self.conn.commit()
+        p = mock.patch("builtins.print")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def add_sw(self, iid, preset, created, head=None, vendor=None):
+        vendor = vendor or self.YF
+        self.sql("INSERT INTO trx.vendor_item (vendor_name, vendor_item_id, price, vendor_created_at, created_at, num_likes, "
+                 "[出品状況]) VALUES (?, ?, 1000, ?, ?, 0, ?)", vendor, iid, created, created, head)
+        self.sql("INSERT INTO trx.test_cand (preset_group, vendor_name, vendor_item_id, publish_priority, is_collectibles, "
+                 "preset) VALUES (N'g', ?, ?, 2, NULL, ?)", vendor, iid, preset)
+        self.conn.commit()
+
+    def take_all_acct(self, account):
+        conn = pe.get_sql_server_connection()
+        try:
+            got = []
+            while True:
+                row = pe.take_one_vendor_item(conn, "g", "w1", account)
+                if row is None:
+                    return got
+                got.append(row["vendor_item_id"])
+        finally:
+            conn.close()
+
+    def seed(self):
+        # 新しい順: スマートウォッチのプリセット3件（1件は確認済み）が先頭、保留済みの通常プリセットの1件、通常の腕時計2件
+        self.add_sw("sw_new1", "SW_Y", T0)
+        self.add_sw("sw_ok", "SW_Y", T0 - timedelta(hours=1))
+        self.add_sw("sw_new2", "SW_Y", T0 - timedelta(hours=2))
+        self.add_sw("held_title", "MEN_Y", T0 - timedelta(hours=3), head="保留(FCC ID未確認)")
+        self.add_sw("watch1", "MEN_Y", T0 - timedelta(hours=4), head="NG(ブランド不一致)")
+        self.add_sw("watch2", "MEN_Y", T0 - timedelta(hours=5))
+        self.add_sw("r_same_cat_id", "R_W", T0 - timedelta(hours=6), vendor="ラクマ")   # 他の仕入先の同じ番号のカテゴリー
+
+    def test_tanikawa4_skips_unverified_smartwatches(self):
+        self.seed()
+        verified = {(self.YF, "sw_ok"): {}}
+        with mock.patch.object(pe.watch_check, "VERIFIED_SMARTWATCH_SKUS", verified), \
+                mock.patch.object(pe.watch_check, "verified_smartwatch_errors", return_value=[]):
+            got = self.take_all_acct("谷川④")
+        # 保留の商品を取らずに通常の腕時計へ進み、候補が尽きれば枯渇（None）で終わる（無限に取り直さない）
+        self.assertEqual(got, ["sw_ok", "watch1", "watch2", "r_same_cat_id"])
+
+    def test_tanikawa4_only_smartwatches_is_empty(self):
+        self.add_sw("sw_a", "SW_Y", T0)
+        self.add_sw("held_b", "MEN_Y", T0, head="保留(FCC ID未確認)")
+        self.assertEqual(self.take_all_acct("谷川④"), [])
+
+    def test_other_account_unchanged(self):
+        self.seed()
+        self.assertEqual(self.take_all_acct("谷川③"),
+                         ["sw_new1", "sw_ok", "sw_new2", "held_title", "watch1", "watch2", "r_same_cat_id"])
 
 
 if __name__ == "__main__":
