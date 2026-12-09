@@ -657,7 +657,7 @@ def upsert_vendor_item(conn, rec: Dict[str, Any]):
     # 新品かどうかを判断できない。parse_detail_rakuma の値は 1〜6 か None（状態欄なし・未知の表記）で、
     # None では既存の値を残す（SQL 側は COALESCE）。他の仕入先は従来どおり None（検索で保存した値を変えない）。
     # 出品直前の判定は保存値ではなく、その時の詳細解析の値を使う（4.6）。
-    item_condition_id = rec.get("item_condition_id") if rec["vendor_name"] == "ラクマ" else None
+    item_condition_id = rec.get("item_condition_id") if rec["vendor_name"] in ("ラクマ", YS_VENDOR_NAME) else None
 
     params = (
         rec["vendor_name"],
@@ -1503,6 +1503,209 @@ def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, cod
     return None, debug_unavailable_dump, 0, 1, 0
 
 
+# =====================================================================
+# Yahoo!ショッピング（YS）: 商品ページの詳細（2026-12-07。川島×スカーフメンズ×turuya783 の試験）
+# 公開の商品ページ（__NEXT_DATA__）を requests で1回読む（Yahoo! の API は使わない。アクセスは3秒以上あける）。
+# 在庫取得（scrape_worker.run_fetch_active_yahoo_shopping）が保存した商品を、出品の直前に確かめる。
+# 通常の候補（fn_take_one_candidates_base）には YS を出さないので、今は publish_one_sku（--one-sku）からだけ通る。
+# =====================================================================
+YS_VENDOR_NAME = "Yahoo!ショッピング"
+YS_STORE_BASE = "https://store.shopping.yahoo.co.jp"
+YS_WEB_INTERVAL_SEC = 3.5     # 公開 Web へのアクセスは3秒以上あける
+YS_LEAD_DAYS_MAX = 5          # 在庫取得と同じ（最短のお届け日まで5日以内。2026-12-07 ユーザー確認待ちの規則）
+YS_CONDITION_OK_MAX = 4       # 在庫取得と同じ 1〜4
+# 商品ページの usedCondition → item_condition_id（scrape_worker.YS_PAGE_CONDITIONS と同じ）
+YS_PAGE_CONDITIONS = {"BrandNew": 1, "NearMint": 2, "Excellent": 3, "VeryGood": 4, "Good": 5, "Normal": 6}
+YS_CONDITION_TEXT = {
+    "新品": 1, "未使用に近い": 2, "目立った傷や汚れなし": 3,
+    "やや傷や汚れあり": 4, "傷や汚れあり": 5, "全体的に状態が悪い": 6,
+}
+# 商品固有のランクで対応を確認した表記だけを扱う。
+YS_KINDAL_ITEM_RANKS = {"新古品・タグ付きや未使用に近いUSED品": 2}
+YS_IMAGE_MIN_PX = 500
+YS_MENS_GENRE_ID = 2495       # Yahoo!ショッピングのジャンル「メンズファッション」
+_ys_last_access = 0.0
+
+
+class YsItemUnavailableError(Exception):
+    """YS の商品が買えない（売り切れ・販売終了・ストア休止等）。state は trx.vendor_item.status に書く値。"""
+
+    def __init__(self, message: str, state: str):
+        super().__init__(message)
+        self.state = state
+
+
+def ys_item_url(sku: str) -> str:
+    """vendor_item_id（{ストアID}_{商品コード}）→ 商品ページの URL"""
+    seller_id, code = sku.split("_", 1)
+    return f"{YS_STORE_BASE}/{seller_id}/{code}.html"
+
+
+def _ys_get(url: str) -> requests.Response:
+    global _ys_last_access
+    wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        return requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    finally:
+        _ys_last_access = time.time()
+
+
+def _ys_html_to_text(s: str) -> str:
+    import html as _html
+    s = re.sub(r"(?i)<br\s*/?>", "\n", s or "")
+    s = re.sub(r"<[^>]+>", " ", s)
+    lines = [re.sub(r"[ \t　]+", " ", ln).strip() for ln in _html.unescape(s).splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict[str, Any]:
+    """
+    parse_detail_personal / parse_detail_rakuma と同じ形の rec dict を返す（YS 固有の値は ys_* に入れる）。
+    買えない商品は YsItemUnavailableError。送料・納期・状態・ブランドの判定は ys_listing_ng_reason / ys_resolve_brand。
+    """
+    url = ys_item_url(sku)
+    resp = _ys_get(url)
+    if resp.status_code == 404:
+        raise YsItemUnavailableError(f"商品ページなし(404): {url}", state="削除")
+    if resp.status_code >= 400:
+        raise Exception(f"YS 商品ページ HTTP {resp.status_code}: {url}")
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.S)
+    if not m:
+        raise Exception(f"YS 商品ページに __NEXT_DATA__ がない: {url}")
+    pp = (json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}
+    it = pp.get("item") or {}
+    seller = pp.get("seller") or {}
+    if not it or pp.get("error"):
+        raise Exception(f"YS 商品ページを読めない error={pp.get('error')!r}: {url}")
+
+    if not seller.get("isOpen") or seller.get("isSuspend") or seller.get("isClose"):
+        raise YsItemUnavailableError(f"ストアが営業していない: {url}", state="判定不可")
+    stock = it.get("stock") or {}
+    qty = stock.get("quantity")
+    if (not it.get("isOnSale") or it.get("isNormalPurchaseDisable") or not stock.get("isAvailable")
+            or (qty is not None and int(qty) < 1)):
+        raise YsItemUnavailableError(
+            f"購入できない isOnSale={it.get('isOnSale')} isAvailable={stock.get('isAvailable')} quantity={qty}: {url}",
+            state="売り切れ")
+
+    images = []
+    for im in ((it.get("images") or {}).get("displayItemImageList") or []):
+        src = (im or {}).get("src") or ""
+        try:
+            w, h = int(im.get("width") or 0), int(im.get("height") or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        if src.startswith("http") and w >= YS_IMAGE_MIN_PX and h >= YS_IMAGE_MIN_PX:
+            images.append(src)
+        if len(images) >= PIC_LIMIT:
+            break
+    if not images:
+        raise Exception("no valid images (all <500px or error)")
+
+    delivery = it.get("delivery") or {}
+    methods = delivery.get("methodList") or []
+    shortest = min((str(x.get("shortestDate") or "") for x in methods if x.get("shortestDate")), default="")
+    lead_days, shipping_days = None, None
+    if re.fullmatch(r"\d{8}", shortest):
+        d = datetime.strptime(shortest, "%Y%m%d").date()
+        lead_days = (d - (today or datetime.now().date())).days
+        shipping_days = f"最短{d.month}/{d.day}お届け"   # 在庫取得（一覧）と同じ表記
+    postage = pp.get("postage") or {}
+    genre_ids = [int(x.get("id")) for x in ((it.get("genreCategory") or {}).get("categoryPathsIgnoreShopping") or [])
+                 if str(x.get("id") or "").isdigit()]
+    info = _ys_html_to_text(it.get("information") or "")
+    brand_field = re.search(r"\[ブランド名\]\s*([^\n\[]+)", info)
+    condition = YS_PAGE_CONDITIONS.get(it.get("usedCondition"))
+    if condition is None:
+        condition = YS_CONDITION_TEXT.get((it.get("usedConditionText") or "").strip())
+    if condition is None and it.get("isUsed") is False:
+        condition = 1
+    if condition is None and seller.get("id") == "kindal":
+        rank = re.search(r"^【ランク】「([^」]+)」$", info, re.MULTILINE)
+        if rank:
+            condition = YS_KINDAL_ITEM_RANKS.get(rank.group(1))
+    return {
+        "vendor_name": vendor_name,
+        "title_jp": (it.get("name") or "").strip(),
+        "title_en": "",
+        "price": int(it["applicablePrice"]) if it.get("applicablePrice") is not None else None,
+        # 出品日・更新日はページに無い（古い更新・低需要の判定対象外。ラクマ・ヤフオク由来と同じ）
+        "vendor_created_at": None,
+        "vendor_updated_at": None,
+        "shipping_region": (seller.get("contactPref") or "").strip() or None,
+        "shipping_days": shipping_days,
+        "seller_id": (seller.get("id") or "").strip(),
+        "seller_name": (seller.get("name") or "").strip() or None,
+        "rating_count": int(seller.get("ratingCount") or 0),
+        "num_likes": 0,
+        "images": images,
+        "preset": preset,
+        "description": info,
+        "description_en": "",
+        "item_attributes": [],
+        "item_condition_id": condition,
+        "is_variant": bool(it.get("individualItemList") or it.get("multipleVariations")),
+        "variants": it.get("individualItemList") or [],
+        # vendor_page は int 列（一覧のページ番号）なので URL を入れない（2026-12-07 の出品記録で 22018 になった）
+        "vendor_page": None,
+        # YS の判定用（DB には保存しない）
+        "ys_used_condition": it.get("usedCondition"),
+        "ys_stock_quantity": qty,
+        "ys_shipping_type": delivery.get("shippingType"),
+        "ys_back_order": bool(delivery.get("isBackOrder")),
+        "ys_inventory_message": delivery.get("inventoryMessage") or "",
+        "ys_lead_days": lead_days,
+        "ys_postage_free": bool(postage.get("isPostageFree")) and int(postage.get("fee") or 0) == 0,
+        "ys_postage": f"{postage.get('prefecture') or ''} {postage.get('fee')}円",
+        "ys_genre_ids": genre_ids,
+        "ys_brand_names": [b for b in ((it.get("brandName") or "").strip(),
+                                       (brand_field.group(1).strip() if brand_field else "")) if b],
+        "ys_cancel_ratio": seller.get("cancelRatio"),
+    }
+
+
+def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Optional[Tuple[str, str]]:
+    """YS の出品前の確認（在庫取得と同じ基準）。出品しないなら (出品状況, 詳細)。"""
+    cond = rec.get("item_condition_id")
+    if cond is not None and cond > YS_CONDITION_OK_MAX:
+        return "NG(商品状態)", f"usedCondition={rec.get('ys_used_condition')} → {cond}"
+    if rec.get("ys_back_order") or rec.get("ys_shipping_type") != "InStock":
+        return "配送条件NG", f"在庫品でない shippingType={rec.get('ys_shipping_type')} isBackOrder={rec.get('ys_back_order')}"
+    if not rec.get("ys_postage_free"):
+        return "配送条件NG", f"送料無料でない: {rec.get('ys_postage')}"
+    days = rec.get("ys_lead_days")
+    if days is None or days > YS_LEAD_DAYS_MAX:
+        return "配送条件NG", f"最短のお届けまで{days}日（{YS_LEAD_DAYS_MAX}日以内だけ）: {rec.get('shipping_days')}"
+    if (department or "") == "Men" and YS_MENS_GENRE_ID not in (rec.get("ys_genre_ids") or []):
+        return "NG(カテゴリー不一致)", f"メンズのプリセットだがジャンルがメンズファッションでない: {rec.get('ys_genre_ids')}"
+    return None
+
+
+def ys_resolve_brand(conn, rec: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """
+    ショップ単位のプリセット（default_brand_en なし）で、商品ページのブランド（brandName・[ブランド名]）を
+    mst.presets_brand の default_brand_en・brand_name_ja と照合する。1ブランドに決まらなければ None（出品しない）。
+    """
+    names = rec.get("ys_brand_names") or []
+    if not names:
+        return None, "商品ページにブランドの記載がない"
+    with conn.cursor() as cur:
+        cur.execute("SELECT default_brand_en, brand_name_ja FROM mst.presets_brand "
+                    "WHERE default_brand_en IS NOT NULL AND default_brand_en <> N''")
+        rows = cur.fetchall()
+    wanted = {brand_check.norm(n).strip() for n in names}
+    found: Dict[str, str] = {}
+    for en, ja in rows:
+        keys = {brand_check.norm(str(en)).strip()} | ({brand_check.norm(str(ja)).strip()} if ja else set())
+        if keys & wanted:
+            found.setdefault(brand_check.norm(str(en)).strip(), str(en).strip())
+    if len(found) != 1:
+        return None, f"ブランドを1つに決められない {names} → {sorted(found.values())}"
+    return next(iter(found.values())), f"{names} → mst.presets_brand"
+
+
 def heavy_check_detail(
     conn,
     page,
@@ -1543,6 +1746,9 @@ def heavy_check_detail(
         elif vendor_name == yahoo.VENDOR_NAME:
             # Yahoo!フリマ: 商品詳細APIをHTTP GETのみ（Playwright/Selenium不使用）
             rec = yahoo.parse_detail_yahoo(sku, preset, vendor_name)
+        elif vendor_name == YS_VENDOR_NAME:
+            # Yahoo!ショッピング: 公開の商品ページを HTTP GET 1回（Playwright/Selenium・Yahoo! API 不使用）
+            rec = parse_detail_ys(sku, preset, vendor_name)
         elif vendor_name == "メルカリ":
             # 通常メルカリ
             rec = parse_detail_personal(page, item_url, preset, vendor_name, found)
@@ -1553,14 +1759,14 @@ def heavy_check_detail(
         if not isinstance(rec, dict):
             raise Exception(f"解析失敗（データが空です）: SKU={sku}")
         rec["vendor_item_id"] = sku
-        if vendor_name not in ("ラクマ", yahoo.VENDOR_NAME):
+        if vendor_name not in ("ラクマ", yahoo.VENDOR_NAME, YS_VENDOR_NAME):
             # メルカリ系は検索一覧由来のitem_condition_idで上書き（既存仕様）。
             # ラクマは検索一覧からitem_condition_idを取得できないため、
             # 商品詳細ページ解析側(parse_detail_rakuma)が設定した値をそのまま使う。
             # Yahoo!フリマも商品詳細の値（検索時より新しい）を使う。
             rec["item_condition_id"] = item_condition_id
 
-    except yahoo.YahooItemUnavailableError as e:
+    except (yahoo.YahooItemUnavailableError, YsItemUnavailableError) as e:
         mark_vendor_item_unavailable(conn, vendor_name, sku, e.state)
         writes_since_commit += 1
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
@@ -1656,6 +1862,30 @@ def heavy_check_detail(
         writes_since_commit += 1
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
+
+    # === Yahoo!ショッピング: 在庫品・送料無料・納期・状態・メンズ区分・ブランド（2026-12-07） ===
+    # プリセットはショップ単位でブランドが無い（default_brand_en = ''）ので、商品ページのブランドを
+    # mst.presets_brand に照合して Item Specifics の Brand とブランド判定（5.9・6.2）に使う。決まらなければ出品しない。
+    if vendor_name == YS_VENDOR_NAME:
+        if rec.get("item_condition_id") is None:
+            rec["item_condition_id"] = item_condition_id
+        print(f"[YS_CONDITION] sku={sku} candidate={item_condition_id} "
+              f"detail={rec.get('ys_used_condition')!r} final={rec.get('item_condition_id')}", flush=True)
+        ys_ng = ys_listing_ng_reason(rec, department)
+        if not ys_ng and not default_brand_en:
+            ys_brand, ys_why = ys_resolve_brand(conn, rec)
+            if ys_brand:
+                print(f"  └─ [YS] Brand={ys_brand}（{ys_why}）", flush=True)
+                default_brand_en = ys_brand
+            else:
+                ys_ng = ("NG(ブランド不明)", ys_why)
+        if ys_ng:
+            print(f"  └─ [YS] {ys_ng[0]} {ys_ng[1]}", flush=True)
+            rec["listing_head"], rec["listing_detail"] = ys_ng
+            upsert_vendor_item(conn, rec)
+            writes_since_commit += 1
+            writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
+            return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
     # === 出品できない商品として控えてある商品・その同じ商品（2026-12-02 apps/common/listing_block.py） ===
     # vendor_item の整理で出品不可flg が消えた SKU と、eBay が偽物関連で削除した商品を別の仕入先から出すのを止める。
@@ -3603,6 +3833,8 @@ SET NOCOUNT ON;
 
 -- 出品するアカウント（trx.listings.account）。初回出品・再出品の判定に使う（2026-11-19）
 DECLARE @account NVARCHAR(100) = ?;
+DECLARE @ys_enabled INT = CASE WHEN @account = N'川島' THEN 1 ELSE NULL END;
+EXEC sys.sp_set_session_context @key=N'ys_kawashima_publish', @value=@ys_enabled;
 
 DECLARE @cand TABLE (
     -- 処理する順番（1 = 最初）。② はこの主キーの順に読むので、並べ替えを挟まずに先頭から確保できる。
@@ -3651,7 +3883,12 @@ SELECT
 FROM dbo.fn_take_one_candidates_base(?) t
 -- 区分（Collectibles=1／非Collectibles=0）。区分ごとに目標・終了理由を持つので、指定の区分の候補だけを読む（2026-11-17）
 WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
+  AND NOT EXISTS (
+      SELECT 1 FROM #ys_publish_attempted y
+       WHERE t.vendor_name = N'Yahoo!ショッピング' AND y.vendor_item_id = t.vendor_item_id
+  )
 OPTION (MAXDOP 1);
+EXEC sys.sp_set_session_context @key=N'ys_kawashima_publish', @value=NULL;
 
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
@@ -3755,6 +3992,9 @@ SET processing_by = ?,
     processing_at = SYSDATETIME()
 OUTPUT inserted.vendor_name, inserted.vendor_item_id INTO @pick
 OPTION (FORCE ORDER, LOOP JOIN, MAXDOP 1);
+
+INSERT INTO #ys_publish_attempted (vendor_item_id)
+SELECT vendor_item_id FROM @pick WHERE vendor_name = N'Yahoo!ショッピング';
 
 SELECT
     @cand_count AS cand_count,
@@ -4012,6 +4252,9 @@ def main():
     # 待ち時間なので、数秒〜数十秒程度で十分（短すぎるとDBへの問い合わせが無駄に増える）。
     LIMIT_WAIT_SECONDS = 10
     conn = get_sql_server_connection()
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE #ys_publish_attempted (vendor_item_id NVARCHAR(200) COLLATE DATABASE_DEFAULT PRIMARY KEY)")
+    conn.commit()
     summary_success = {}
     driver = None
 
@@ -4157,6 +4400,8 @@ def main():
                         if vendor_name == "ラクマ"
                         else yahoo.item_url(sku)
                         if vendor_name == yahoo.VENDOR_NAME
+                        else ys_item_url(sku)
+                        if vendor_name == YS_VENDOR_NAME
                         else f"https://jp.mercari.com/item/{sku}"
                     )
 
@@ -4379,6 +4624,214 @@ def main():
             driver.quit()
         conn.close()
 
+# =====================================================================
+# 1商品の手動出品（2026-12-07。YS の試験: 川島 × turuya783_316792 の1件だけをユーザーが承認）
+#   python -m apps.publish.publish_ebay --one-sku <SKU> --account <アカウント>
+#       [--image-rights-ref "<画像の利用権を確認した根拠>"] [--execute]
+# 通常の出品（引数なし）とは別の入口。候補関数（YS は出さない）・アカウントの確保（execute_pcs）・区分の処理枠を
+# 使わず、指定の1商品だけを heavy_check_detail → post_to_ebay の通常の判定・出品で処理する。
+#   --execute なし            : 確認だけ（翻訳・判定まで。eBay の SKU の offer の照会はするが出品しない）
+#   --image-rights-ref なし   : eBay に出品しない（画像の利用権を確認できる入力が無い）
+# 出品の直前に、そのアカウントの eBay の SKU の offer を照会し、出品済み（PUBLISHED）なら出品しない（重複防止）。
+# =====================================================================
+ONE_SKU_VENDORS = (YS_VENDOR_NAME,)
+
+
+def _one_sku_row(conn, sql, *params):
+    with conn.cursor() as cur:
+        cur.execute(sql, *params)
+        r = cur.fetchone()
+        return dict(zip([c[0] for c in cur.description], r)) if r else None
+
+
+def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = None, execute: bool = False,
+                    expect_price_jpy: Optional[int] = None, expect_usd: Optional[str] = None) -> int:
+    """戻り値: 0=完了（確認だけ・出品成功）、2=出品しない判定・前提の不一致、3=画像の利用権の入力なし、4=eBay側と不整合"""
+    from apps.adapters import ebay_api
+
+    processing_by = f"{get_processing_by()}-one-sku"
+    conn = get_sql_server_connection()
+    locked = False
+    try:
+        global TITLE_RULES
+        TITLE_RULES = load_title_rules(conn)
+
+        acct = _one_sku_row(conn, """
+            SELECT account, preset_group, close_reason, close_reason_collectibles,
+                   fulfillment_policy_id, payment_policy_id, return_policy_id
+              FROM mst.ebay_accounts WHERE account = ?""", account)
+        if not acct:
+            print(f"[ONE_SKU][STOP] mst.ebay_accounts に {account} がない")
+            return 2
+        if "BLOCKED" in (acct["close_reason"], acct["close_reason_collectibles"]):
+            print(f"[ONE_SKU][STOP] {account} は新規出品制限（BLOCKED）中")
+            return 2
+
+        v = _one_sku_row(conn, """
+            SELECT vendor_name, vendor_item_id, preset, price, item_condition_id, status, processing_at,
+                   ISNULL(出品不可flg, 0) AS ng_flg, 出品状況 AS listing_head
+              FROM trx.vendor_item WHERE vendor_item_id = ? AND vendor_name IN ({})""".format(
+            ",".join("?" for _ in ONE_SKU_VENDORS)), sku, *ONE_SKU_VENDORS)
+        if not v:
+            print(f"[ONE_SKU][STOP] trx.vendor_item に {sku}（{'/'.join(ONE_SKU_VENDORS)}）がない")
+            return 2
+        vendor_name = v["vendor_name"]
+        if (v["item_condition_id"] or 0) > YS_CONDITION_OK_MAX:
+            print(f"[ONE_SKU][STOP] 商品状態が対象外 item_condition_id={v['item_condition_id']}")
+            return 2
+        if v["status"] not in (None, "販売中") or v["ng_flg"] or v["processing_at"] is not None:
+            print(f"[ONE_SKU][STOP] 出品できる状態でない status={v['status']} 出品不可flg={v['ng_flg']} "
+                  f"processing_at={v['processing_at']} 出品状況={v['listing_head']}")
+            return 2
+        listed = _one_sku_row(conn, """
+            SELECT TOP 1 account, listing_id FROM trx.listings
+             WHERE vendor_name = ? AND vendor_item_id = ? AND is_deleted = 0""", vendor_name, sku)
+        if listed:
+            print(f"[ONE_SKU][STOP] 出品済み account={listed['account']} listing_id={listed['listing_id']}")
+            return 2
+
+        lk = _one_sku_row(conn, """
+            SELECT pl.preset, pl.mode, pl.default_brand_en, pl.category_id_ebay, pl.department, pl.type_ebay,
+                   pl.category_group, vd.vendor_code, r.low_jpy_target, r.high_jpy_target,
+                   (SELECT CAST(MAX(CAST(pc.is_collectibles AS int)) AS bit) FROM mst.presets_categories pc
+                     WHERE pc.category_id = pl.category_id AND pc.vendor_group = vd.vendor_group) AS is_collectibles
+              FROM mst.presets_lookup pl
+              JOIN mst.vendors vd ON vd.vendor_name = pl.vendor_name
+              JOIN mst.presets_price_ranges r
+                ON r.preset_group = ? AND r.category_group = pl.category_group
+               AND r.vendor_code = vd.vendor_code AND r.delete_flag = 0
+             WHERE pl.preset = ? AND pl.vendor_name = ?""", acct["preset_group"], v["preset"], vendor_name)
+        if not lk:
+            print(f"[ONE_SKU][STOP] {account} の担当（presets_lookup・presets_price_ranges）に preset={v['preset']} がない")
+            return 2
+
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE trx.vendor_item SET processing_at = SYSDATETIME(), processing_by = ?
+                 WHERE vendor_name = ? AND vendor_item_id = ? AND processing_at IS NULL""",
+                        processing_by, vendor_name, sku)
+            locked = cur.rowcount == 1
+        conn.commit()
+        if not locked:
+            print("[ONE_SKU][STOP] 他の処理が確保中")
+            return 2
+
+        item_url = ys_item_url(sku)
+        print(f"[ONE_SKU] account={account} SKU={sku} vendor={vendor_name} preset={lk['preset']} url={item_url}")
+        heavy, _, writes, _, _ = heavy_check_detail(
+            conn, None, item_url, sku, lk["preset"], vendor_name, lk["mode"],
+            lk["default_brand_en"], lk["category_id_ebay"], lk["department"], lk["type_ebay"], lk["category_group"],
+            {}, 0, lk["low_jpy_target"], lk["high_jpy_target"], None, v["item_condition_id"], account=account,
+        )
+        conn.commit()
+        if not heavy:
+            st = _one_sku_row(conn, "SELECT status, 出品状況 AS h, 出品状況詳細 AS d FROM trx.vendor_item "
+                                    "WHERE vendor_name = ? AND vendor_item_id = ?", vendor_name, sku)
+            print(f"[ONE_SKU][STOP] 出品しない判定 status={st['status']} 出品状況={st['h']} 詳細={st['d']}")
+            return 2
+
+        rec = heavy["rec"]
+        print("[ONE_SKU] ===== 出品前の確認 =====")
+        print(f"  在庫        : quantity={rec.get('ys_stock_quantity')} shippingType={rec.get('ys_shipping_type')} "
+              f"isBackOrder={rec.get('ys_back_order')} inventoryMessage={rec.get('ys_inventory_message')!r}")
+        print(f"  状態        : {rec.get('ys_used_condition')} → item_condition_id={rec.get('item_condition_id')}")
+        print(f"  送料        : {rec.get('ys_postage')} 無料={rec.get('ys_postage_free')}")
+        print(f"  納期        : {rec.get('shipping_days')}（{rec.get('ys_lead_days')}日）")
+        print(f"  カテゴリー  : eBay {heavy['category_id_ebay']} Department={heavy['department']} "
+              f"Type={heavy['type_ebay']} YSジャンル={rec.get('ys_genre_ids')}")
+        print(f"  ブランド    : {heavy['default_brand_en']}（ページ: {rec.get('ys_brand_names')}）")
+        print(f"  価格        : 仕入 {rec.get('price')}円（担当 {lk['low_jpy_target']}〜{lk['high_jpy_target']}） "
+              f"→ StartPrice ${heavy['start_price_usd']}（{lk['mode']}）")
+        print(f"  画像        : {len(rec.get('images') or [])}枚 利用権の根拠={image_rights_ref!r}")
+        print(f"  タイトル    : {rec.get('title_en')}")
+        print(f"  説明文      : {(rec.get('description_en') or '')[:600]!r}")
+
+        token = ebay_api.get_access_token_new(account)
+        offers = ebay_api._inventory_list_offers_by_sku(token, sku) if token else None
+        if offers is None:
+            print("[ONE_SKU][STOP] eBay の SKU の offer を照会できない（出品しない）")
+            return 4
+        print(f"  eBay offer  : {[(o.get('offerId'), o.get('status'), (o.get('listing') or {}).get('listingId')) for o in offers]}")
+        if any(o.get("status") == "PUBLISHED" or (o.get("listing") or {}).get("listingId") for o in offers):
+            print("[ONE_SKU][STOP] eBay に出品済みの offer がある（DB に未登録。重複になるので出品しない）")
+            return 4
+
+        if expect_price_jpy is not None and rec.get("price") != expect_price_jpy:
+            print(f"[ONE_SKU][STOP] 仕入価格が承認時と違う {rec.get('price')} != {expect_price_jpy}（出品しない）")
+            return 2
+        if expect_usd is not None and Decimal(str(heavy["start_price_usd"])) != Decimal(expect_usd):
+            print(f"[ONE_SKU][STOP] StartPrice が承認時と違う {heavy['start_price_usd']} != {expect_usd}（出品しない）")
+            return 2
+        if not (rec.get("ys_shipping_type") == "InStock" and not rec.get("ys_back_order")
+                and (rec.get("ys_stock_quantity") or 0) >= 1):
+            print("[ONE_SKU][STOP] 構造化された在庫の値が在庫ありでない（出品しない）")
+            return 2
+        if not (image_rights_ref or "").strip():
+            print("[ONE_SKU][STOP] 画像の利用権を確認できる入力（--image-rights-ref）が無いため eBay に出品しない")
+            return 3
+        if not execute:
+            print("[ONE_SKU][DRY-RUN] --execute なし。ここで終了（出品しない）")
+            return 0
+
+        print(f"[ONE_SKU] eBay 登録開始 account={account} SKU={sku} 画像の利用権の根拠={image_rights_ref!r}")
+        policies = {
+            account: {
+                "fulfillment_policy_id": str(acct["fulfillment_policy_id"]),
+                "payment_policy_id": str(acct["payment_policy_id"]),
+                "return_policy_id": str(acct["return_policy_id"]),
+                "merchant_location_key": "Default",
+            }
+        }
+        res = post_to_ebay(
+            conn=conn, p=None, acct=account, heavy=heavy,
+            acct_targets={account: 1}, acct_success={account: 0}, acct_policies_map=policies,
+            total_listings=0, MAX_LISTINGS=1, stop_all=False, writes_since_commit=writes,
+            BATCH_COMMIT=BATCH_COMMIT, image_mode="NORMAL", image_error_count=0, cdn_mode_until=None,
+            r2=None, r2_bucket="", r2_public_base="", cdn_cache={}, now_dt=datetime.now(),
+            preset=lk["preset"], is_collectibles=lk["is_collectibles"],
+        )
+        conn.commit()
+        if res[1].get(account):
+            done = _one_sku_row(conn, "SELECT listing_id, start_price FROM trx.listings WHERE vendor_name = ? "
+                                      "AND vendor_item_id = ? AND account = ? AND is_deleted = 0",
+                                vendor_name, sku, account)
+            print(f"[ONE_SKU][LISTED] account={account} SKU={sku} listing_id={done and done['listing_id']} "
+                  f"price=${done and done['start_price']} url=https://www.ebay.com/itm/{done and done['listing_id']}")
+            return 0
+        st = _one_sku_row(conn, "SELECT 出品状況 AS h, 出品状況詳細 AS d FROM trx.vendor_item "
+                                "WHERE vendor_name = ? AND vendor_item_id = ?", vendor_name, sku)
+        print(f"[ONE_SKU][FAILED] 出品状況={st['h']} 詳細={st['d']}（再試行の前に eBay の offer を照会すること）")
+        return 4
+    except AccountListingBlockedError as e:
+        print(f"[ONE_SKU][STOP] {account} の新規出品制限を検知 errorId={e.code} {e.block_name}: {e.detail}")
+        return 4
+    finally:
+        if locked:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        UPDATE trx.vendor_item SET processing_at = NULL, processing_by = NULL
+                         WHERE vendor_item_id = ? AND processing_by = ?""", sku, processing_by)
+                conn.commit()
+            except Exception as e:
+                print(f"[ONE_SKU][WARN] 確保の解除に失敗（翌日 3:00 のロック解除で外れる）: {e!r}")
+        conn.close()
+
+
+def one_sku_main(argv) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="指定の1商品だけを指定のアカウントで出品する（YS の試験用）")
+    ap.add_argument("--one-sku", required=True, help="trx.vendor_item.vendor_item_id")
+    ap.add_argument("--account", required=True, help="mst.ebay_accounts.account")
+    ap.add_argument("--image-rights-ref", help="画像の利用権を確認した根拠（無ければ eBay に出品しない）")
+    ap.add_argument("--execute", action="store_true", help="eBay に出品する（無ければ確認だけ）")
+    ap.add_argument("--expect-price-jpy", type=int, help="承認時の仕入価格（円）。違えば出品しない")
+    ap.add_argument("--expect-usd", help="承認時の StartPrice（USD）。違えば出品しない")
+    a = ap.parse_args(argv)
+    return publish_one_sku(a.account, a.one_sku.strip(), a.image_rights_ref, a.execute,
+                           a.expect_price_jpy, a.expect_usd)
+
+
 class _TeeStream:
     """
     画面への出力はそのまま流し、同じ内容をファイルにも書く（os._exit 直前の行も残るよう行単位で書き出す）。
@@ -4422,6 +4875,9 @@ def tee_console_to_file(path) -> None:
 
 
 if __name__ == "__main__":
+    if "--one-sku" in sys.argv[1:]:
+        # 1商品の手動出品（publish_one_sku）。通常の起動（引数なし）はこの下の従来どおり
+        sys.exit(one_sku_main(sys.argv[1:]))
     if os.environ.get(CONSOLE_LOG_PATH_ENV):
         tee_console_to_file(os.environ[CONSOLE_LOG_PATH_ENV])
     print("--- Python Program Started ver ready対応  ---")
