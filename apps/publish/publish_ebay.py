@@ -3855,8 +3855,6 @@ SET NOCOUNT ON;
 
 -- 出品するアカウント（trx.listings.account）。初回出品・再出品の判定に使う（2026-11-19）
 DECLARE @account NVARCHAR(100) = ?;
-DECLARE @ys_enabled INT = CASE WHEN @account = N'川島' THEN 1 ELSE NULL END;
-EXEC sys.sp_set_session_context @key=N'ys_kawashima_publish', @value=@ys_enabled;
 
 DECLARE @cand TABLE (
     -- 処理する順番（1 = 最初）。② はこの主キーの順に読むので、並べ替えを挟まずに先頭から確保できる。
@@ -3910,7 +3908,6 @@ WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
        WHERE t.vendor_name = N'Yahoo!ショッピング' AND y.vendor_item_id = t.vendor_item_id
   )
 OPTION (MAXDOP 1);
-EXEC sys.sp_set_session_context @key=N'ys_kawashima_publish', @value=NULL;
 
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。

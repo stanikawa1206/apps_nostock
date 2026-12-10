@@ -28,6 +28,11 @@
 --
 -- 追記 2026-11-19: ⑧の商品状態 NULL を中古扱いにした（ラクマの候補が意図せず約6割減っていた）。
 -- 変更前の定義: E:\backup\sqlserver\rakuma_condition_null_20261119\fn_take_one_candidates_base_before.sql
+--
+-- 追記 2026-12-07: ①に Yahoo!ショッピング（vendor_code YS）を候補にしない条件を追加。YS は在庫取得の試験
+-- （川島×スカーフメンズ×turuya783）だけで出品処理が未実装。publish_priority が最小（0）のため、候補に出ると
+-- 川島の他の仕入先の候補より先に選ばれてしまう。出品を始めるときにこの条件を外す。
+-- 変更前の定義: E:\backup\sqlserver\ys_fetch_trial_20261207\fn_take_one_candidates_base_before.sql
 -- ============================================================================
 
 CREATE OR ALTER FUNCTION dbo.fn_take_one_candidates_base
@@ -113,6 +118,25 @@ RETURN
             v.processing_at IS NULL
             AND (v.status = N'販売中' OR v.status IS NULL)
             AND ISNULL(v.出品不可flg, 0) = 0
+            -- YSの担当と価格帯は上のpresets_price_rangesで決定。店舗条件と同一presetの収集完了を確認。
+            AND (
+                vd.vendor_code <> 'YS'
+                OR (
+                    v.vendor_name = vd.vendor_name
+                    AND ISNULL(v.item_condition_id, 0) BETWEEN 0 AND 4
+                    AND s.vendor_name = v.vendor_name
+                    AND s.invoice_registration_no LIKE N'T%'
+                    AND s.cancel_ratio >= 0 AND s.cancel_ratio < 5
+                    AND EXISTS (
+                        SELECT 1 FROM trx.scrape_job j
+                         WHERE j.job_id > 8365949
+                           AND j.job_kind = 'fetch_active_ebay' AND j.status = 'done'
+                           AND JSON_VALUE(j.job_payload, '$.ys_search') = 'category'
+                           AND JSON_VALUE(j.job_payload, '$.preset') = v.preset
+                           AND v.last_checked_at >= j.locked_at
+                    )
+                )
+            )
 
             -- ============================================================
             -- ② 既に出品済みの商品は除外
