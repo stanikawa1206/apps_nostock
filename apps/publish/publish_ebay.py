@@ -1616,7 +1616,7 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
     genre_ids = [int(x.get("id")) for x in ((it.get("genreCategory") or {}).get("categoryPathsIgnoreShopping") or [])
                  if str(x.get("id") or "").isdigit()]
     info = _ys_html_to_text(it.get("information") or "")
-    brand_field = re.search(r"\[ブランド名\]\s*([^\n\[]+)", info)
+    brand_field = re.search(r"(?:\[ブランド名\]|【ブランド(?:名)?】|(?:^|\n)ブランド(?:名)?[：:])[ \t]*([^\n\[【]+)", info)
     condition = YS_PAGE_CONDITIONS.get(it.get("usedCondition"))
     if condition is None:
         condition = YS_CONDITION_TEXT.get((it.get("usedConditionText") or "").strip())
@@ -1684,26 +1684,48 @@ def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Opti
 
 
 def ys_resolve_brand(conn, rec: Dict[str, Any]) -> Tuple[Optional[str], str]:
-    """
-    ショップ単位のプリセット（default_brand_en なし）で、商品ページのブランド（brandName・[ブランド名]）を
-    mst.presets_brand の default_brand_en・brand_name_ja と照合する。1ブランドに決まらなければ None（出品しない）。
-    """
-    names = rec.get("ys_brand_names") or []
-    if not names:
-        return None, "商品ページにブランドの記載がない"
-    with conn.cursor() as cur:
-        cur.execute("SELECT default_brand_en, brand_name_ja FROM mst.presets_brand "
-                    "WHERE default_brand_en IS NOT NULL AND default_brand_en <> N''")
-        rows = cur.fetchall()
-    wanted = {brand_check.norm(n).strip() for n in names}
-    found: Dict[str, str] = {}
-    for en, ja in rows:
-        keys = {brand_check.norm(str(en)).strip()} | ({brand_check.norm(str(ja)).strip()} if ja else set())
-        if keys & wanted:
-            found.setdefault(brand_check.norm(str(en)).strip(), str(en).strip())
-    if len(found) != 1:
-        return None, f"ブランドを1つに決められない {names} → {sorted(found.values())}"
-    return next(iter(found.values())), f"{names} → mst.presets_brand"
+    """YSの商品自身のブランドを解決し、特定できない商品は Unbranded とする。"""
+    aliases = brand_check.load_brand_aliases(conn)
+    title = rec.get("title_jp") or ""
+    description = rec.get("description") or ""
+
+    def canonical(name):
+        key = brand_check.norm(name).strip()
+        # ページで確認した別表記。リスク判定にもマスターの英語名を渡す。
+        key = {"CHRISTIAN DIOR": "DIOR", "FERRAGAMO": "SALVATORE FERRAGAMO"}.get(key, key)
+        matches = [en for en, names in aliases.items()
+                   if key == en or any(brand_check.norm(n).strip() == key for n in names)]
+        if len(matches) == 1:
+            return next(n for n in sorted(aliases[matches[0]]) if brand_check.norm(n).strip() == matches[0])
+        return name
+
+    empty_labels = {"", "-", "なし", "不明", "その他", "UNKNOWN", "N/A"}
+    for name in rec.get("ys_brand_names") or []:
+        key = brand_check.norm(name).strip()
+        if key in {"ノーブランド", "NO BRAND", "UNBRANDED"}:
+            return "Unbranded", "商品ページにノーブランドと明記"
+        if key not in empty_labels:
+            return canonical(name.strip()), "商品ページのブランド欄"
+
+    # kindal の中古品説明は、先頭行が和名＋英名、その次が商品名。
+    first = description.partition("\n")[0].strip()
+    if rec.get("seller_id") == "kindal" and "【ランク】" in description:
+        m = re.fullmatch(r"(?:[ァ-ヿー・　 ]+\s+)?([A-Za-z0-9][A-Za-z0-9 .&＆×()'-]{0,79})", first)
+        if m and m[1] in title:
+            return canonical(m[1]), "kindalの商品説明先頭と商品名が一致"
+
+    hits = brand_check.all_brands_in(title, aliases)
+    if len(hits) == 1:
+        return canonical(next(iter(hits))), "商品名とブランドマスターが一致"
+    try:
+        inferred, _ = brand_check.ai_brand_of(title, description, "Unbranded")
+    except Exception as exc:
+        return None, f"商品説明のブランド判定失敗 {type(exc).__name__}"
+    if inferred and brand_check.norm(inferred) not in {"UNBRANDED", "NO BRAND", "ノーブランド"}:
+        # AI が補ったブランドを採用するのは元の記載に根拠がある場合だけ。
+        if brand_check.norm(inferred) in brand_check.norm(title + "\n" + description):
+            return canonical(inferred), "商品名・説明でブランド表記を確認"
+    return "Unbranded", "商品ページ・商品名・説明からブランドを特定できず"
 
 
 def heavy_check_detail(
