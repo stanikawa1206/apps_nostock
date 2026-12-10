@@ -247,6 +247,17 @@ class YsDistributedTest(unittest.TestCase):
         self.assertEqual(exc.exception.args, (100, 104, 1501, 1))
         fetch.assert_called_once()
 
+    def test_last_page_uses_current_total(self):
+        first = ys_html([ys_item("s", i) for i in range(30)], 41)
+        last = [ys_item("s", i) for i in range(30, 40)]
+        fetch = mock.Mock(side_effect=[first, ys_html(last, 40)])
+        pages, _, seen, _, _ = sw.ys_collect_category(1, 1, 10000, fetch=fetch, distributed=True)
+        self.assertEqual((pages, len(seen)), (2, 40))
+        # 実際に最終ページが不足した場合はエラーを維持。
+        fetch = mock.Mock(side_effect=[first, ys_html(last, 41)])
+        with self.assertRaisesRegex(ValueError, "一覧が途中で終了"):
+            sw.ys_collect_category(1, 1, 10000, fetch=fetch, distributed=True)
+
     def test_exact_limit_and_single_price_overflow(self):
         for total in (1500, 1501):
             def fetch(url):

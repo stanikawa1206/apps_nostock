@@ -1972,7 +1972,7 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
             items, page_total = ys_parse_search_page(fetch(url))
             pages += 1
             print(f"[YS PAGE {pages}] 価格 {lo}〜{hi} start={start} items={len(items)} total={page_total} {url}", flush=True)
-            if distributed and page_total is None and items:
+            if distributed and page_total is None and (items or start > 1):
                 raise ValueError("YS: 一覧の総件数を取得できません")
             if distributed and lo < hi and (page_total or 0) > YS_RESULT_LIMIT:
                 raise YsSplitRequired(lo, hi, page_total, pages)
@@ -1991,7 +1991,10 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
                     incomplete.append((lo, hi, total))
                     print(f"[YS INCOMPLETE] 価格 {lo}〜{hi} 総件数 {total} は1円の範囲で上限 {YS_RESULT_LIMIT} を超える"
                           f"（上限まで読む。全件ではない）", flush=True)
-            if distributed and (page_total or 0) > YS_RESULT_LIMIT and not incomplete:
+            # 取得中も販売・追加で件数が動く。最終ページの期待件数と次ページの有無は同じ応答で判定。
+            if distributed:
+                total = int(page_total or 0)
+            if distributed and total > YS_RESULT_LIMIT and not incomplete:
                 incomplete.append((lo, hi, page_total))
             if distributed and len(items) < min(YS_PAGE_SIZE, min(total, YS_RESULT_LIMIT) - start + 1):
                 raise ValueError(f"YS: 一覧が途中で終了 price={lo}〜{hi} start={start} total={total}")
