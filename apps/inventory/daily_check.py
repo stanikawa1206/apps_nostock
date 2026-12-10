@@ -703,15 +703,22 @@ def send_script_mail(
 
     send_mail(subject, body)
 
+# 分割中の親・保存中の子も待つ。旧版の打ち切り済み manual ジョブは除外する。
+YS_RUNNING_SQL = """
+(status = 'running' AND job_kind = 'fetch_active_ebay'
+ AND JSON_VALUE(CASE WHEN ISJSON(job_payload) = 1 THEN job_payload END, '$.ys_distributed') = '1')
+"""
+
+
 def wait_until_no_pending(conn, phase_name="active"):
     print(f"⏳ {phase_name}: pending が 0 になるのを待機中…")
     cur = conn.cursor()
 
     while True:
-        cur.execute("""
+        cur.execute(f"""
             SELECT COUNT(*)
             FROM trx.scrape_job
-            WHERE status = 'pending'
+            WHERE status = 'pending' OR {YS_RUNNING_SQL}
         """)
         pending = cur.fetchone()[0]
 
@@ -1115,9 +1122,20 @@ def load_lookup_sources(cur):
     }
 
 
+# Yahoo!ショッピング（YS）の preset はブランドなし・カテゴリー単位（カテゴリー名＋(men)＋YS。例: スカーフmenYS）。
+# 2026-12-08 から店を指定しないカテゴリー横断の Web 検索（scrape_worker.run_fetch_active_yahoo_shopping の
+# カテゴリー検索）。保存する店は商品ごとに mst.seller のインボイス・キャンセル率で決める（店の一覧は持たない）。
+# YS の preset を作るカテゴリーグループはここだけに書く（2026-12-08 ユーザー承認の範囲: スカーフメンズ）。
+# YS のカテゴリーは mst.presets_categories / mst.category_group_categories（vendor_group = YS の vendor_group）から引く。
+# 価格帯は他の仕入先と同じく mst.presets_price_ranges の (category_group, 'YS') の行。
+YS_VENDOR_CODE = "YS"
+YS_CATEGORY_GROUPS = ("スカーフメンズ", "スカーフ", "財布メンズ")
+
+
 def generate_preset_rows(src):
     """
     ブランド・カテゴリー・仕入先の組み合わせから preset を作る（価格帯はまだ入れない）。
+    Yahoo!ショッピング（YS）は 4) のショップ単位の preset だけ（1)〜3) では作らない）。
     戻り値: dict の list（preset, vendor_code, category_group と INSERT 用の各列）
     """
     vendors = src["vendors"]
@@ -1196,7 +1214,7 @@ def generate_preset_rows(src):
             for v in vendors:
                 # category_group_categories側のvendor_groupと一致するvendorだけを対象にする
                 # （異なる仕入先のcategory_idが混ざるのを防ぐ）
-                if v.vendor_group != cgc.vendor_group:
+                if v.vendor_group != cgc.vendor_group or v.vendor_code == YS_VENDOR_CODE:
                     continue
 
                 # このvendor向けのbrand_idが vendor_brand_map に無ければ preset は作らない
@@ -1224,7 +1242,7 @@ def generate_preset_rows(src):
             continue
 
         for v in vendors:
-            if v.vendor_group != cgc.vendor_group:
+            if v.vendor_group != cgc.vendor_group or v.vendor_code == YS_VENDOR_CODE:
                 continue
 
             preset = (
@@ -1254,7 +1272,7 @@ def generate_preset_rows(src):
                 continue
 
             for v in vendors:
-                if v.vendor_group != pc.vendor_group:
+                if v.vendor_group != pc.vendor_group or v.vendor_code == YS_VENDOR_CODE:
                     continue
 
                 for out_brand_id, preset_suffix in resolve_vendor_brands(brand, v.vendor_group):
@@ -1266,6 +1284,28 @@ def generate_preset_rows(src):
                         + preset_suffix
                     )
                     add(preset, v, out_brand_id, pc, cg, brand.default_brand_en, brand.is_active)
+
+    # 4) Yahoo!ショッピング: YS_CATEGORY_GROUPS のカテゴリーグループごと（店は名前に入れない）。
+    #    ブランドなし（default_brand_en は空。出品時に商品ページから決める。出品候補の関数は YS を除いている）
+    for v in vendors:
+        if v.vendor_code != YS_VENDOR_CODE:
+            continue
+        for group_name in YS_CATEGORY_GROUPS:
+            cg = group_by_name.get(group_name)
+            if not cg:
+                continue
+            for cgc in cgc_by_group.get(group_name, []):
+                if cgc.vendor_group != v.vendor_group or cgc.is_brand_dependent != 0:
+                    continue
+                pc = category_by_id.get((cgc.category_id, cgc.vendor_group))
+                if not pc:
+                    continue
+                preset = (
+                    (pc.category_name_ja or "")
+                    + ("men" if pc.department == "Men" else "")
+                    + YS_VENDOR_CODE
+                )
+                add(preset, v, pc.brand_id, pc, cg, "", 1)
 
     return rows
 

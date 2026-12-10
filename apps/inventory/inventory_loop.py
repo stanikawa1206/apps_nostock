@@ -8,7 +8,7 @@ inventory_loop.py
   - fetch_active は出品中SKUの vendor_item.status を NULL に戻してから検索するため、
     完全側の fetch_sold は必ず fetch_active の後に行う（旧 daily_check の在庫管理1回分と同じ順序）。
   - fetch_sold / fetch_active は旧 daily_check（wait_until_no_pending）と同じく、未着手のジョブ
-    （pending / pending2 / retry_wait＝ラクマの503などで再試行待ち）が0件になったら次へ進む。running のジョブは待たない
+    （pending / pending2 / retry_wait＝ラクマの503などで再試行待ち）が0件になったら次へ進む。分散YSだけは子ジョブ登録・保存中の running も待つ
     （処理中のジョブはワーカーがそのまま続ける。固まった1件で全体を止めないため。取りこぼしは check_remaining で補う）。
     固定時間で打ち切らない。check_remaining は remaining 対象が0件になるまで待つ。
   - 完全 fetch_sold の後、check_remaining の前に WAIT_SECONDS 待つ（旧 daily_check と同じ）。
@@ -49,6 +49,7 @@ from apps.common.utils import send_mail
 from apps.inventory import inventory_restart
 from apps.inventory.daily_check import (
     FETCH_ACTIVE,
+    YS_RUNNING_SQL,
     FETCH_SOLD,
     WAIT_SECONDS,
     ReconnectingConnection,
@@ -82,11 +83,11 @@ INVENTORY_CONFLICT_SCRIPTS = ("inventory_loop.py", "daily_check.py")
 
 # 旧 daily_check の wait_until_no_pending は status = 'pending' だけを数えていた。
 # pending2・retry_wait もワーカーがまだ取り出していない（取り出す予定の）ジョブなので同じく数える。
-# running は数えない（固まった running が1件残るだけで次の工程へ進めなくなるため）。
-SQL_COUNT_PENDING_JOBS = """
+# 分散YSのみ running も待つ。親が子ジョブを登録する前に次工程へ進まないようにする。
+SQL_COUNT_PENDING_JOBS = f"""
 SELECT COUNT(*)
 FROM trx.scrape_job
-WHERE status IN ('pending', 'pending2', 'retry_wait')
+WHERE status IN ('pending', 'pending2', 'retry_wait') OR {YS_RUNNING_SQL}
 """
 
 SQL_SELECT_ERROR_JOBS = """
@@ -383,6 +384,15 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
         rows = cur.fetchall()
     if not rows:
         return
+
+    incomplete = [r for r in rows if (r[4] or "").startswith("[YS INCOMPLETE]")]
+    if incomplete:
+        details = "\n".join(f"job_id={jid} {preset} {msg}" for jid, _, _, preset, msg in incomplete)
+        log(f"[サイクル {cycle_no}] YS 取得上限: {details}")
+        send_mail("【要確認】Yahoo!ショッピングで同一価格の検索上限を超えました", details)
+        rows = [r for r in rows if r not in incomplete]
+        if not rows:
+            return
 
     breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg in rows)
     summary_all = " / ".join(f"{kind} {vendor} {reason} {n}件" for (kind, vendor, reason), n in breakdown.most_common(10))

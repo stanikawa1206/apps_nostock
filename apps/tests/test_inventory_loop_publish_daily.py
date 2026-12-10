@@ -443,6 +443,9 @@ class WaitUntilZeroTest(TempStatusMixin, unittest.TestCase):
         patches = {
             "_now": lambda: self.clock[0],
             "send_mail": lambda s, b: self.mails.append((s, b)) or True,
+            # 進捗停止メールに付ける検索APIの停止状況は本番の mst.control を読むため、テストでは読まない（2026-12-08）。
+            # 停止状況の文面は test_search_api_block（テスト専用DB）で確かめる
+            "search_api_block_note": lambda: "",
         }
         for name, value in patches.items():
             p = mock.patch.object(il, name, value)
@@ -908,11 +911,17 @@ class ErrorJobNotifyTest(TempStatusMixin, unittest.TestCase):
         self.assertEqual(il.error_reason(RETRY_OUT_503), "[再試行を使い切った retry=6/6] HTTP 503")
         self.assertEqual(il.error_reason(None), "(エラー内容なし)")
 
-    def test_wait_counts_pending_but_not_running(self):
-        # 旧 daily_check と同じく未着手のジョブ（再試行待ちを含む）だけを待ち、running は待たない
+    def test_ys_incomplete_notifies_on_first_cycle(self):
+        self.notify([(20, "fetch_active_ebay", "Yahoo!ショッピング", "長財布menYS",
+                      "[YS INCOMPLETE] 10000円 1600件")], prev=None)
+        self.assertEqual(len(self.mails), 1)
+        self.assertIn("10000円", self.mails[0][1])
+
+    def test_wait_counts_pending_and_distributed_ys_running(self):
         for st in ("'pending'", "'pending2'", "'retry_wait'"):
             self.assertIn(st, il.SQL_COUNT_PENDING_JOBS)
-        self.assertNotIn("running", il.SQL_COUNT_PENDING_JOBS)
+        self.assertIn("status = 'running'", il.SQL_COUNT_PENDING_JOBS)
+        self.assertIn("$.ys_distributed", il.SQL_COUNT_PENDING_JOBS)
 
 
 if __name__ == "__main__":

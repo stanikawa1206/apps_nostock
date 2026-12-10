@@ -192,5 +192,251 @@ class SearchRangeAndKeepRangeTest(unittest.TestCase):
         self.assertEqual((urls[0]["low_usd_target"], urls[0]["high_usd_target"]), (300.0, 700.0))
 
 
+# ---- Yahoo!ショッピング（YS）のカテゴリー横断の検索（2026-12-08）----
+
+def ys_html(items, total):
+    """カテゴリー一覧のページ（__NEXT_DATA__ の searchResults だけ）"""
+    import json
+    data = {"props": {"initialState": {"bff": {"searchResults": {"items": {"1": [
+        {"type": "PAGER", "content": {"total": total}},
+        {"type": "RESULT", "content": {"items": items}}]}}}}}}
+    return f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+
+
+def ys_item(store, code, price=10000, labels=None, cat_ids="13457,2495,1695,22701", catid=13457):
+    return {"itemId": f"{store}_{code}", "storeId": store, "price": price, "name": "スカーフ",
+            "categoryIds": cat_ids, "dataBeacon": f"_cl_module:rsltlst;catid:{catid};x:1",
+            "labels": labels if labels is not None else {"hasUsed": True, "hasUsed20": True},
+            "freeCondition": "FREE", "shippingCode": 2,
+            "delivery": {"texts": [{"content": "2日以内に発送（休業日を除く）"}]}}
+
+
+class YsDistributedTest(unittest.TestCase):
+    def setUp(self):
+        self.payload = dict(PAYLOAD, vendor_name=sw.YS_VENDOR_NAME, preset="長財布menYS",
+                            ys_search="category", ys_distributed=1)
+        self.conn = mock.MagicMock()
+        self.cur = self.conn.cursor.return_value.__enter__.return_value
+        self.cur.fetchone.return_value = ("created",)
+        for target in ("write_status", "ys_get", "get_sql_server_connection", "handle_price_change_side_effects"):
+            patch = mock.patch.object(sw, target, side_effect=AssertionError(target))
+            patch.start()
+            self.addCleanup(patch.stop)
+        sw.write_status.side_effect = None
+
+    def test_root_is_pending_and_wallet_is_enabled(self):
+        from apps.inventory import fetch_active_ebay as fa
+        self.cur.fetchall.return_value = [(sw.YS_VENDOR_NAME,)]
+        preset = dict(self.payload)
+        del preset["ys_distributed"], preset["ys_search"]
+        with mock.patch.object(fa, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(fa, "fetch_scrape_presets", return_value=[preset]), \
+             mock.patch.object(fa, "reset_vendor_item_status_for_active_skus"), \
+             mock.patch.object(fa, "YS_DISTRIBUTED", True), \
+             mock.patch.object(fa, "run_inline_manual_jobs") as inline:
+            fa.main([])
+        inline.assert_not_called()
+        sql, params = self.cur.execute.call_args.args
+        self.assertIn("'pending'", sql)
+        self.assertEqual(sw.json.loads(params[1]), self.payload)
+
+    def test_split_first_page_only(self):
+        fetch = mock.Mock(return_value=ys_html([ys_item("s", 1)], 1501))
+        with self.assertRaises(sw.YsSplitRequired) as exc:
+            sw.ys_collect_category(1, 100, 104, fetch=fetch, distributed=True)
+        self.assertEqual(exc.exception.args, (100, 104, 1501, 1))
+        fetch.assert_called_once()
+
+    def test_exact_limit_and_single_price_overflow(self):
+        for total in (1500, 1501):
+            def fetch(url):
+                return ys_html([ys_item("s", str(i) + url) for i in range(30)], total)
+            with mock.patch("builtins.print"):
+                pages, _, seen, _, incomplete = sw.ys_collect_category(
+                    1, 100, 100, fetch=fetch, distributed=True)
+            self.assertEqual((pages, len(seen)), (50, 1500))
+            self.assertEqual(incomplete, [] if total == 1500 else [(100, 100, total)])
+
+    def finish(self):
+        sw.ys_finish_job(self.conn, 17, "lock", self.payload, 1, 0, (100, 104), None)
+
+    def test_children_keep_preset_and_exact_bounds(self):
+        self.finish()
+        parent, left, right = self.cur.execute.call_args_list
+        self.assertIn("locked_at=?", parent.args[0])
+        for call, bounds in ((left, (100, 102)), (right, (103, 104))):
+            self.assertIn("'pending'", call.args[0])
+            self.assertEqual(sw.json.loads(call.args[1]), dict(
+                self.payload, parent_job_id=17, ys_min_price=bounds[0], ys_max_price=bounds[1]))
+        self.conn.commit.assert_called_once()
+
+    def test_lost_owner_and_second_insert_failure(self):
+        self.cur.fetchone.return_value = None
+        self.finish()
+        self.cur.execute.assert_called_once()
+        self.cur.fetchone.return_value = ("created",)
+        self.cur.execute.side_effect = [None, None, ValueError("insert failed")]
+        with self.assertRaises(ValueError):
+            self.finish()
+        self.conn.commit.assert_not_called()
+        self.assertEqual(self.conn.rollback.call_count, 2)
+
+    def test_worker_routes_distributed_job(self):
+        self.conn.cursor.return_value.fetchall.return_value = [
+            (17, "fetch_active_ebay", sw.json.dumps(self.payload), None)]
+        with mock.patch.object(sw, "sync_playwright"), mock.patch.object(sw, "CHECK_SWAP", False), \
+             mock.patch.object(sw, "open_browser_if_needed", return_value=(None, None)), \
+             mock.patch.object(sw, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(sw, "remove_status_file"), \
+             mock.patch.object(sw, "ys_run_with_timeout", return_value=(1, 0, (100, 104), None)) as run, \
+             mock.patch.dict(os.environ, {"ONESHOT": "1"}):
+            sw.main()
+        run.assert_called_once_with(self.payload, 17)
+        self.assertEqual(self.cur.execute.call_count, 3)
+
+    def test_child_reuses_jpy_bounds_and_saves_before_incomplete(self):
+        payload = dict(self.payload, ys_min_price=10000, ys_max_price=10000, category_id=22701)
+        item = ys_item("s", "1")
+        row, _, _ = sw.ys_check_list_item(item, "s", 22701, 10000, 10000)
+        row.update(vendor_page=1, seller_id="s")
+        collected = (50, 1501, 1500, [row], {}, {}, [(10000, 10000, 1501)])
+        with mock.patch.object(sw, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(sw, "ys_collect_category_items", return_value=collected) as collect, \
+             mock.patch.object(sw, "get_vendor_item_dates_batch", return_value={}), \
+             mock.patch.object(sw, "get_vendor_item_prices_batch", return_value={}), \
+             mock.patch.object(sw, "upsert_vendor_items") as save, \
+             self.assertRaises(sw.YsIncomplete):
+            sw.run_fetch_active_yahoo_shopping(payload, 17)
+        collect.assert_called_once_with(self.conn, 22701, 10000, 10000, 17, distributed=True)
+        save.assert_called_once()
+        self.conn.commit.assert_called_once()
+
+    def test_timeout_kills_only_child_and_marks_error(self):
+        with mock.patch.object(sw.multiprocessing, "get_context") as context, \
+             mock.patch.object(sw, "YS_JOB_TIMEOUT_SEC", 0):
+            ctx = context.return_value
+            ctx.Pipe.return_value = (mock.MagicMock(), mock.MagicMock())
+            result = sw.ys_run_with_timeout(self.payload, 17)
+            ctx.Process.return_value.kill.assert_called_once()
+        sw.ys_finish_job(self.conn, 17, "lock", self.payload, *result)
+        self.assertEqual(self.cur.execute.call_args.args[1], "error")
+        self.assertIn("[YS TIMEOUT]", result[-1])
+
+
+class YsCategoryCollectTest(unittest.TestCase):
+
+    def collect(self, totals):
+        """totals: {(lo, hi): 総件数}。各範囲は1ページ（商品1件）だけ返す"""
+        urls = []
+
+        def fetch(url):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(url).query)
+            lo, hi = int(q["pf"][0]), int(q["pt"][0])
+            urls.append((lo, hi, int(q.get("b", ["1"])[0])))
+            return ys_html([ys_item("s", f"{lo}-{hi}")], totals[(lo, hi)])
+        with mock.patch.object(sw, "write_status"), mock.patch("builtins.print"):
+            got = sw.ys_collect_category(22701, 100, 103, fetch=fetch)
+        return got, urls
+
+    def test_split_price_until_under_limit(self):
+        (pages, total, seen, leaves, incomplete), urls = self.collect(
+            {(100, 103): 2000, (100, 101): 900, (102, 103): 1100})
+        self.assertEqual(total, 2000)
+        self.assertEqual([(lo, hi) for lo, hi, _ in leaves], [(100, 101), (102, 103)])
+        self.assertEqual(incomplete, [])
+        self.assertEqual(urls[0], (100, 103, 1))
+        self.assertIn("s_100-101", seen)
+
+    def test_one_yen_range_over_limit_is_incomplete(self):
+        totals = {(100, 103): 4000, (100, 101): 3000, (102, 103): 1000, (100, 100): 1600, (101, 101): 1400}
+        (_p, _t, _s, leaves, incomplete), _u = self.collect(totals)
+        self.assertEqual(incomplete, [(100, 100, 1600)])
+        self.assertIn((100, 100, 1600), leaves)
+
+    def test_genre_by_category_path(self):
+        row, reason, _ = sw.ys_check_list_item(ys_item("s", "1"), "s", 22701, 5000, 20000)
+        self.assertIsNone(reason)
+        row, reason, _ = sw.ys_check_list_item(ys_item("s", "1", cat_ids="13457,2495"), "s", 22701, 5000, 20000)
+        self.assertEqual(reason, "ジャンル不一致")
+
+
+class YsShopCheckTest(unittest.TestCase):
+
+    def test_judge(self):
+        self.assertEqual(sw.ys_shop_judge("T7012702009518", 0.017)[0], sw.YS_SHOP_OK)
+        self.assertEqual(sw.ys_shop_judge("T7012702009518", 0)[0], sw.YS_SHOP_OK)
+        self.assertEqual(sw.ys_shop_judge(None, 0.0)[0], sw.YS_SHOP_NG)
+        self.assertEqual(sw.ys_shop_judge("T7012702009518", 5)[0], sw.YS_SHOP_NG)
+        self.assertEqual(sw.ys_shop_judge("T7012702009518", None)[0], sw.YS_SHOP_HOLD)
+
+    class Conn:
+        def __init__(self, rows):
+            self.rows, self.sql, self.commits = rows, [], 0
+
+        def cursor(self):
+            conn = self
+
+            class Cur:
+                rowcount = 1
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def execute(self, sql, *params):
+                    conn.sql.append((sql.strip().split()[0], params))
+
+                def fetchall(self):
+                    return conn.rows
+            return Cur()
+
+        def commit(self):
+            self.commits += 1
+
+    def check(self, rows, invoice=None, failure=None):
+        conn = self.Conn(rows)
+        item = {"vendor_item_id": "shop1_code1", "item_condition_id": None}
+        with mock.patch.object(sw, "ys_fetch_invoice", return_value=({"name": "N"}, invoice),
+                               side_effect=failure) as fetch_invoice, \
+             mock.patch.object(sw, "ys_fetch_cancel_ratio", return_value=(0.0, 2)) as fetch_ratio:
+            got = sw.ys_shop_check(conn, "shop1", item)
+        return got, conn, fetch_invoice, fetch_ratio
+
+    def test_existing_ys_row_uses_db_values(self):
+        got, conn, invoice, ratio = self.check([(sw.YS_VENDOR_NAME, "T1234567890123", 1.2, 0, 1)])
+        self.assertEqual(got[0], sw.YS_SHOP_OK)
+        invoice.assert_not_called()
+        ratio.assert_not_called()
+        self.assertEqual([s for s, _ in conn.sql], ["SELECT"])
+
+    def test_same_id_of_other_vendor_is_hold(self):
+        got, _, invoice, ratio = self.check([("ラクマ", None, None, 0, 0)])
+        self.assertEqual(got[0], sw.YS_SHOP_HOLD)
+        invoice.assert_not_called()
+        ratio.assert_not_called()
+
+    def test_new_shop_inserted_then_judged(self):
+        got, conn, invoice, ratio = self.check([])
+        self.assertEqual(got, (sw.YS_SHOP_NG, "インボイス登録なし"))
+        self.assertEqual([s for s, _ in conn.sql], ["SELECT", "INSERT"])
+        invoice.assert_called_once_with("shop1")
+        ratio.assert_not_called()
+
+    def test_unreadable_shop_is_hold_without_insert(self):
+        got, conn, _, ratio = self.check([], failure=ValueError("取得失敗"))
+        self.assertEqual(got[0], sw.YS_SHOP_HOLD)
+        ratio.assert_not_called()
+        self.assertEqual([s for s, _ in conn.sql], ["SELECT"])
+
+    def test_expired_ratio_only(self):
+        got, _, invoice, ratio = self.check([(sw.YS_VENDOR_NAME, "T1234567890123", 5.1, 0, 0)])
+        invoice.assert_not_called()
+        ratio.assert_called_once_with("shop1", "code1")
+        self.assertEqual(got[0], sw.YS_SHOP_OK)
+
+
 if __name__ == "__main__":
     unittest.main()

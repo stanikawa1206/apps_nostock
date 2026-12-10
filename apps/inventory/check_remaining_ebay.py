@@ -192,6 +192,171 @@ RATE = {
 }
 
 
+# ===================== Yahoo!ショッピング（YS。2026-12-07 試験） =====================
+# 2026-12-07 本番開始: 定期の在庫確認（pull_remaining_targets・count_total_remaining）の仕入先に YS を入れた。
+# YS の出品は川島×スカーフメンズ×turuya783 だけ（新規出品は候補関数で止めてあり、手動の publish_ebay --one-sku のみ）。
+# --dry-run-one は、明示した1件を書き込みなしで既存の判定（process_status_and_sync）に通す確認用。
+YS_VENDOR_NAME = "Yahoo!ショッピング"
+YS_STORE_HOST = "store.shopping.yahoo.co.jp"
+YS_WEB_INTERVAL_SEC = 3.5   # 公開 Web へのアクセスは3秒以上あける
+_ys_last_access = 0.0
+
+
+# 商品ページの応答の分類（_ys_classify）。2026-12-07 実測:
+#   在庫ありの商品（turuya783/316792）: HTTP 200・pageProps.item あり（srid=商品コード）
+#   在庫なしの商品（turuya783/325564）: HTTP 200・item あり・stock.isAvailable=false・quantity=0
+#     （shippingType=Waiting・isBackOrder=true・isOnSale=true のまま）
+#   存在しない商品コード（turuya783/zz9999999999）: HTTP 404・リダイレクトなし・pageProps.error={"errorType":"notfound"}・item なし
+# 削除された実在商品の応答はまだ実測していない。そのため 404 だけでは削除にせず、
+#   ① 同じ回の中で 404（notfound）が2回続く（YS_WEB_INTERVAL_SEC 以上あける）
+#   ② 同じストアの既知の別商品（trx.vendor_item の販売中）が正常（200・item あり・同じ商品コード・営業中）
+# の両方を満たした時だけ「削除」とする。さらに process_status_and_sync で、後回しの再取得（2回目の取得）で
+# もう一度 ①② を満たすまでは判定不可（出品維持）にする（初回の 404 では終了しない）。
+# リダイレクト（3xx）・404 で notfound でない・5xx・429・通信エラー・解析できない・対照が正常でない は 判定不可。
+YS_OK, YS_NOTFOUND, YS_UNKNOWN = "ok", "notfound", "unknown"
+
+
+def _ys_get(url: str) -> requests.Response:
+    """公開 Web を1件取る（前回のアクセスから YS_WEB_INTERVAL_SEC 以上あける。リダイレクトは追わない）。"""
+    global _ys_last_access
+    wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30, allow_redirects=False)
+    finally:
+        _ys_last_access = time.time()
+    resp.encoding = "utf-8"
+    return resp
+
+
+def _ys_url_parts(url: str) -> tuple[str, str]:
+    m = re.fullmatch(r"https://" + re.escape(YS_STORE_HOST) + r"/([^/]+)/([^/]+)\.html", url)
+    if not m:
+        raise ValueError(f"YS の商品 URL でない: {url}")
+    return m.group(1), m.group(2)
+
+
+def _ys_classify(url: str) -> tuple[str, dict, str]:
+    """(YS_OK / YS_NOTFOUND / YS_UNKNOWN, pageProps, 説明)。通信エラーも YS_UNKNOWN。"""
+    seller_id, code = _ys_url_parts(url)
+    try:
+        resp = _ys_get(url)
+    except requests.RequestException as e:
+        return YS_UNKNOWN, {}, f"{type(e).__name__}: {str(e)[:100]}"
+    if resp.is_redirect or 300 <= resp.status_code < 400:
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} リダイレクト Location={resp.headers.get('Location')}"
+    if resp.status_code not in (200, 404):
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code}"
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.S)
+    if not m:
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} __NEXT_DATA__ なし"
+    import json
+    try:
+        pp = (json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}
+    except ValueError as e:
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} __NEXT_DATA__ 解析失敗 {e}"
+    err = pp.get("error")
+    it = pp.get("item") or {}
+    if resp.status_code == 404:
+        if isinstance(err, dict) and err.get("errorType") == "notfound" and not it and not pp.get("redirect"):
+            return YS_NOTFOUND, pp, "HTTP 404 errorType=notfound"
+        return YS_UNKNOWN, pp, f"HTTP 404 だが notfound でない error={str(err)[:80]}"
+    seller = pp.get("seller") or {}
+    if (err or not it or str(it.get("srid") or "") != code or str(seller.get("id") or "") != seller_id
+            or pp.get("redirect")):
+        return YS_UNKNOWN, pp, (f"HTTP 200 だが商品を確認できない error={str(err)[:60]} srid={it.get('srid')} "
+                                f"seller={seller.get('id')}")
+    return YS_OK, pp, "HTTP 200"
+
+
+def _ys_control_url(seller_id: str, exclude_code: str) -> Optional[str]:
+    """同じストアの既知の別商品（trx.vendor_item の販売中で、最後に確認した日時が新しいもの）の URL。SELECT のみ。"""
+    conn = get_sql_server_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT TOP 1 vendor_item_id FROM trx.vendor_item
+             WHERE vendor_name = ? AND seller_id = ? AND vendor_item_id <> ? AND status = N'販売中'
+               AND vendor_item_id LIKE ? ESCAPE '\\'
+             ORDER BY last_checked_at DESC
+        """, YS_VENDOR_NAME, seller_id, f"{seller_id}_{exclude_code}",
+                    seller_id.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "\\_%")
+        row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    code = row[0].split("_", 1)[1] if "_" in row[0] else None
+    return f"https://{YS_STORE_HOST}/{seller_id}/{code}.html" if code else None
+
+
+def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
+    print(f"[YS] {url} {cause} → 判定不可（出品維持）", flush=True)
+    ops_stats.note_cause(f"YS {cause[:80]}")
+    return "判定不可", None
+
+
+def check_ys_item_status(url: str) -> tuple[Status, Optional[int]]:
+    """
+    (status, price_jpy)。
+    売り切れは、実測で確かめた在庫なしの表示（stock.isAvailable=false かつ stock.quantity=0）の時だけ。
+    販売中は 在庫品（delivery.shippingType=InStock・isBackOrder=false）・在庫あり・価格あり の時だけ。
+    削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（上のコメント）。
+    それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・取り寄せ/予約・
+    購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
+    delivery.inventoryMessage（在庫ありでも「入荷待ち」が入る）は見ない。
+    """
+    try:
+        seller_id, code = _ys_url_parts(url)
+    except ValueError as e:
+        return _ys_hold(url, str(e))
+    kind, pp, why = _ys_classify(url)
+    if kind == YS_NOTFOUND:
+        kind2, _, why2 = _ys_classify(url)
+        if kind2 != YS_NOTFOUND:
+            return _ys_hold(url, f"404 の後の再取得が {kind2}（{why2}）")
+        try:
+            control = _ys_control_url(seller_id, code)
+        except Exception as e:
+            return _ys_hold(url, f"404×2 だが対照商品を DB から取れない {type(e).__name__}")
+        if not control:
+            return _ys_hold(url, "404×2 だが同じストアの対照商品が無い")
+        ckind, cpp, cwhy = _ys_classify(control)
+        cseller = cpp.get("seller") or {}
+        if ckind != YS_OK or not cseller.get("isOpen") or cseller.get("isSuspend") or cseller.get("isClose"):
+            return _ys_hold(url, f"404×2 だが対照 {control} が正常でない（{ckind} {cwhy}）")
+        print(f"[YS_NOTFOUND] {url} 404(notfound)×2・対照 {control} は正常 → 削除", flush=True)
+        return "削除", None
+    if kind != YS_OK:
+        return _ys_hold(url, why)
+    it = pp.get("item") or {}
+    seller = pp.get("seller") or {}
+    stock = it.get("stock") or {}
+    delivery = it.get("delivery") or {}
+    qty = stock.get("quantity")
+    price = it.get("applicablePrice")
+    print(f"[YS_STOCK] {url} isOnSale={it.get('isOnSale')} isAvailable={stock.get('isAvailable')} "
+          f"quantity={qty} shippingType={delivery.get('shippingType')} isBackOrder={delivery.get('isBackOrder')} "
+          f"isNormalPurchaseDisable={it.get('isNormalPurchaseDisable')} store_open={seller.get('isOpen')} "
+          f"applicablePrice={price}", flush=True)
+    if not it or pp.get("error"):
+        ops_stats.note_cause("YS 商品情報なし")
+        return "判定不可", None
+    if not seller.get("isOpen") or seller.get("isSuspend") or seller.get("isClose"):
+        ops_stats.note_cause("YS ストア休止")
+        return "判定不可", None
+    if stock.get("isAvailable") is False and qty == 0:
+        return "売り切れ", None
+    if (it.get("isOnSale") is True and stock.get("isAvailable") is True and isinstance(qty, int) and qty >= 1
+            and not it.get("isNormalPurchaseDisable")
+            and delivery.get("shippingType") == "InStock" and delivery.get("isBackOrder") is False
+            and isinstance(price, int) and price > 0):
+        return "販売中", price
+    ops_stats.note_cause("YS 在庫品か確定できない")
+    return "判定不可", None
+
+
 # ===================== ユーティリティ =====================
 def get_status(page, driver: Optional[webdriver.Chrome], url: str) -> tuple[Status, Optional[int]]:
     """
@@ -229,6 +394,12 @@ def get_status(page, driver: Optional[webdriver.Chrome], url: str) -> tuple[Stat
             print(f"[YAHOO FETCH ERROR] {url} {type(e).__name__}: {str(e)[:200]} → 判定不可（出品維持）", flush=True)
             ops_stats.note_cause(f"{type(e).__name__} {getattr(e, 'status_code', '') or ''}".strip())
             return "判定不可", None
+
+    # --- 0''. Yahoo!ショッピングの場合：公開の商品ページを HTTP GET のみ（2026-12-07 試験。Yahoo! API は使わない） ---
+    #     構造化された在庫の値だけで判定する（delivery.inventoryMessage の文言は見ない）。
+    #     取得エラー・読めない・どちらとも言えない状態は「判定不可」（出品維持）。売り切れ扱いにしない。
+    if host_path.startswith(YS_STORE_HOST + "/"):
+        return check_ys_item_status(url)
 
     # --- 1. メルカリ（通常）の場合：Playwrightのpageを使って高速APIキャプチャ ---
     if "mercari.com" in host_path and "/shops/product/" not in host_path:
@@ -293,6 +464,9 @@ def build_mercari_url(vendor_name: str, sku: str) -> str:
         return f"https://item.fril.jp/{sku}"
     if vendor_name == yahoo.VENDOR_NAME:
         return yahoo.item_url(sku)
+    if vendor_name == YS_VENDOR_NAME:
+        seller_id, code = sku.split("_", 1)   # vendor_item_id = {ストアID}_{商品コード}
+        return f"https://{YS_STORE_HOST}/{seller_id}/{code}.html"
     return f"https://jp.mercari.com/item/{sku}"
 
 def count_total_remaining(conn):
@@ -309,7 +483,8 @@ def count_total_remaining(conn):
                 ON v.vendor_name = l.vendor_name
                AND v.vendor_item_id = l.vendor_item_id
             WHERE l.is_deleted = 0
-              AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ')
+              -- 2026-12-07 Yahoo!ショッピング（YS）を追加（本番開始。出品は川島×turuya783 だけ）
+              AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
               AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
               AND v.remaining_check_at IS NULL
         """)
@@ -352,7 +527,8 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                AND r.vendor_code = vd.vendor_code
             WHERE
                 l.is_deleted = 0
-                AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ')
+                -- count_total_remaining と同じ仕入先（2026-12-07 YS を追加。判定は check_ys_item_status）
+                AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL
                 AND (
@@ -583,6 +759,11 @@ def process_status_and_sync(
         print(f"[STATUS] {url} -> {status} (price_jpy={price_jpy})")
         cause, retries = ops_stats.take_pending()
         retry_pass = bool(row.get("retry_pass"))
+        # Yahoo!ショッピングの 404 による削除は、初回では終了しない（2026-12-07）。判定不可として後回しにし、
+        # 後回しの再取得（RETRY_WAIT_SEC 秒以上あと）でもう一度 404×2・対照正常なら削除にする。
+        if status == "削除" and vendor_name == YS_VENDOR_NAME and not retry_pass:
+            print(f"[YS_NOTFOUND] 初回のため保留（後回しの再取得で確定） sku={sku}", flush=True)
+            status, cause = "判定不可", "YS 404 初回（再取得で確認）"
         if status == "判定不可":
             cause = cause or "原因不明"
 
@@ -772,6 +953,123 @@ import socket
 def get_processing_by():
     return os.environ.get("WORKER_NAME", socket.gethostname())
 
+# ===================== 1件の書き込みなし試験（2026-12-07 YS） =====================
+#   python -m apps.inventory.check_remaining_ebay --dry-run-one <SKU>
+# 出品中（trx.listings is_deleted=0）の指定の1件だけを、既存の process_status_and_sync に通す。
+# DB は SELECT だけ実行し、UPDATE 等の書き込みは実行せずに記録する。eBay の終了・価格改定
+# （handle_listing_delete・handle_listing_price_update）も呼ばずに記録する。実績（ops_stats）も書かない。
+# 対象の取得は pull_remaining_targets と同じ結合・価格範囲で、ロック（remaining_check_by）は取らない。
+_DRY_WRITE_RE = re.compile(r"\b(UPDATE|INSERT|DELETE|MERGE|EXEC|EXECUTE|TRUNCATE|DROP|ALTER|CREATE)\b", re.I)
+
+
+class _DryRunCursor:
+    def __init__(self, real, log):
+        self._real, self._log, self._blocked = real, log, False
+
+    def execute(self, sql, *params):
+        if _DRY_WRITE_RE.search(sql):
+            self._blocked = True
+            self._log.append(("DB書き込み(実行しない)", " ".join(sql.split())[:160], params))
+            return self
+        self._blocked = False
+        self._real.execute(sql, *params)
+        return self
+
+    def fetchone(self):
+        return None if self._blocked else self._real.fetchone()
+
+    def fetchall(self):
+        return [] if self._blocked else self._real.fetchall()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self._real.close()
+        return False
+
+
+class _DryRunConn:
+    def __init__(self, real, log):
+        self._real, self._log = real, log
+
+    def cursor(self):
+        return _DryRunCursor(self._real.cursor(), self._log)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self._real.close()
+
+
+class _NoPage:
+    def close(self):
+        pass
+
+
+def dry_run_one(sku: str, retry_pass: bool = False) -> int:
+    os.environ["OPS_STATS_DISABLED"] = "1"
+    log: list = []
+    real = get_sql_server_connection()
+    try:
+        with real.cursor() as cur:
+            cur.execute("""
+                SELECT v.vendor_name, v.vendor_item_id, l.account, l.listing_id, v.preset, p.mode,
+                       COALESCE(r.low_usd_target, p.low_usd_target), COALESCE(r.high_usd_target, p.high_usd_target),
+                       p.preset, v.status, v.price, v.remaining_check_at
+                  FROM trx.vendor_item AS v
+                  JOIN trx.listings AS l ON l.vendor_name = v.vendor_name AND l.vendor_item_id = v.vendor_item_id
+                  LEFT JOIN mst.presets_lookup AS p ON p.preset = v.preset
+                  LEFT JOIN mst.ebay_accounts AS a ON a.account = l.account
+                  LEFT JOIN mst.vendors AS vd ON vd.vendor_name = v.vendor_name
+                  LEFT JOIN mst.presets_price_ranges AS r
+                    ON r.preset_group = a.preset_group AND r.category_group = p.category_group
+                   AND r.vendor_code = vd.vendor_code
+                 WHERE l.is_deleted = 0 AND v.vendor_item_id = ?""", sku)
+            rows = cur.fetchall()
+        if len(rows) != 1:
+            print(f"[DRY_RUN][STOP] 出品中の対象が1件でない: {len(rows)}件 sku={sku}")
+            return 2
+        r = rows[0]
+        has_preset = r[8] is not None
+        row = {
+            "vendor_name": r[0], "vendor_item_id": r[1], "account": r[2], "listing_id": r[3], "preset": r[4],
+            "mode": r[5],
+            "low_usd_target": float(r[6]) if has_preset else None,
+            "high_usd_target": float(r[7]) if has_preset else None,
+            "has_preset": has_preset, "retry_pass": retry_pass,
+        }
+        print(f"[DRY_RUN] 対象 {row} / DB: status={r[9]!r} price={r[10]} remaining_check_at={r[11]}")
+
+        g = globals()
+        saved = {k: g[k] for k in ("handle_listing_delete", "handle_listing_price_update")}
+        g["handle_listing_delete"] = lambda conn, s, v, reason, *a, **k: log.append(("eBay終了(実行しない)", s, reason))
+        g["handle_listing_price_update"] = lambda conn, s, v, usd, *a, **k: log.append(("eBay価格改定(実行しない)", s, usd))
+        try:
+            process_status_and_sync(_DryRunConn(real, log), _NoPage(), None, row, "dry-run-one")
+        finally:
+            g.update(saved)
+        print("[DRY_RUN] ===== 既存処理が行おうとした書き込み（どれも実行していない） =====")
+        for x in log:
+            print(f"  {x}")
+        if not log:
+            print("  なし")
+        return 0
+    finally:
+        real.close()
+
+
 if __name__ == "__main__":
+    if "--dry-run-one" in sys.argv[1:]:
+        # --retry-pass: 後回しの再取得（2回目）として判定する
+        sys.exit(dry_run_one(sys.argv[sys.argv.index("--dry-run-one") + 1].strip(),
+                             retry_pass="--retry-pass" in sys.argv[1:]))
     worker_name = get_processing_by()
     run_remaining_worker(worker_name)

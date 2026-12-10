@@ -6,11 +6,15 @@ import sys
 import json
 import time
 import random
+import multiprocessing
 import traceback
 import socket
 import pyodbc
 import glob
+import re
+import unicodedata
 
+import requests
 from playwright.sync_api import sync_playwright
 from typing import Any, Dict, List, Tuple, Optional
 from urllib.parse import urlencode, urlparse, parse_qsl, urlunparse
@@ -99,7 +103,13 @@ for file in glob.glob(os.path.join(LOG_DIR, "worker_*.log")):
         os.remove(file)
 
 
+# --manual-job で1ジョブだけ動かす時は True（statusファイルを書かない。watchdog の監視・回収の対象外にする）
+MANUAL_MODE = False
+
+
 def write_status(job_id, page):
+    if MANUAL_MODE:
+        return
     with open(STATUS_FILE, "w", encoding="utf-8") as f:
         f.write(f"pid={WORKER_PID}\n")
         f.write(f"job_id={job_id}\n")
@@ -110,6 +120,8 @@ def write_status(job_id, page):
 def remove_status_file():
     """statusファイルを消す。mouse では watchdog が読んでいる瞬間に消すと WinError 32 になるため、少し待って再試行する。
     消せなくてもジョブの結果（done 等）は確定済みなので例外にしない（2026-11-23 job 6371410 が done→error に上書きされた）。"""
+    if MANUAL_MODE:
+        return
     for i in range(5):
         try:
             os.remove(STATUS_FILE)
@@ -1676,7 +1688,710 @@ def run_fetch_sold_yahoo(payload: dict, job_id: int) -> Tuple[int, int]:
 
 
 # メルカリ処理（ブラウザ・メルカリ検索API）へ渡してよい仕入先。これ以外の未知の仕入先はジョブを error にする
+# =========================
+# Yahoo!ショッピング（YS）
+# 公開 Web のストア内検索だけを使う（Yahoo! の API は商用利用の規約確認中のため使わない）。
+# 2026-12-07 川島×スカーフメンズ×turuya783 で本番開始（定期の fetch_active が status=manual のジョブを
+#   scrape_worker --manual-job で直列に実行）。2026-12-08 から店を指定しないカテゴリー横断の検索
+#   （ys_collect_category_items。保存する店はインボイス登録あり・キャンセル率5%未満）。
+#   - 出品は出品候補の関数（dbo.fn_take_one_candidates_base）で YS を除いて止めている。
+#   - fetch_sold は YS を積まない。check_remaining は check_remaining_ebay.check_ys_item_status。
+# 保存するのは、状態・送料・発送日数が既知の方針で確定できた商品だけ。それ以外は理由ごとに数えてログに残す。
+# =========================
+YS_VENDOR_NAME = "Yahoo!ショッピング"
+YS_VENDOR_CODE = "YS"
+YS_STORE_BASE = "https://store.shopping.yahoo.co.jp"
+YS_WEB_INTERVAL_SEC = 3.5    # 公開 Web へのアクセスは3秒以上あける
+YS_PAGE_SIZE = 30            # ストア内検索の1ページの件数
+YS_RESULT_LIMIT = 1500       # ストア内検索は50ページ（1,500件）まで（51ページ目以降は50ページ目と同じ内容が返る）
+YS_SORT_PRICE_ASC = "2"      # 並び順を固定（ページをまたいだ重複・漏れを防ぐ）
+YS_LEAD_DAYS_MAX = 5         # 発送まで5日以内だけ（これより長いもの・日数を読めないものは保存しない）
+# 一覧の labels → item_condition_id（メルカリの 1〜6 と同じ意味。2026-12-05 に商品ページの usedCondition と13件一致）。
+# hasUsed0・中古の印なしは一覧で状態を確定しない（商品ページの usedCondition で照合する）。
+YS_USED_LABEL_CONDITIONS = (("hasUsed10", 2), ("hasUsed20", 3), ("hasUsed40", 4), ("hasUsed60", 5), ("hasUsed80", 6))
+YS_PAGE_CONDITIONS = {"BrandNew": 1, "NearMint": 2, "Excellent": 3, "VeryGood": 4, "Good": 5, "Normal": 6}
+YS_CONDITION_OK_MAX = 4      # 他の仕入先と同じ 1〜4（他は検索条件で 5・6 を除いている）
+# 在庫なし・取り寄せ・受注・受注生産・予約・発売前の印
+YS_UNAVAILABLE_LABELS = ("hasNoStock", "hasBackOrder", "hasOrder", "hasMadeToOrder", "hasReservation", "hasPreRelease")
+_YS_RANGE_DAYS_RE = re.compile(r"(\d+)\s*[〜~～\-]\s*(\d+)日以内に発送")
+_YS_WITHIN_DAYS_RE = re.compile(r"(\d+)日以内に発送")
+_YS_ARRIVAL_DATE_RE = re.compile(r"最短(\d{1,2})/(\d{1,2})(?:\([^)]*\))?お届け")
+_ys_last_access = 0.0
+
+
+def ys_get(url: str) -> requests.Response:
+    """公開 Web を1件取る（前回のアクセスから YS_WEB_INTERVAL_SEC 以上あける）。"""
+    global _ys_last_access
+    wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        r = requests.get(url, headers={"User-Agent": yahoo.USER_AGENT}, timeout=30)
+    finally:
+        _ys_last_access = time.time()
+    r.raise_for_status()
+    return r
+
+
+def ys_next_data(html: str) -> dict:
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not m:
+        raise ValueError("YS: ページに __NEXT_DATA__ がない")
+    return json.loads(m.group(1))
+
+
+def ys_search_url(seller_id: str, category_id: int, min_price: int, max_price: int, start: int) -> str:
+    """ストア内検索。状態（中古の段階・新品/中古）は条件にしない（結果の labels で判定する）。"""
+    q = {"cid": category_id, "pf": min_price, "pt": max_price, "X": YS_SORT_PRICE_ASC}
+    if start > 1:
+        q["b"] = start
+    return f"{YS_STORE_BASE}/{seller_id}/search.html?{urlencode(q)}"
+
+
+def ys_parse_search_page(html: str) -> Tuple[List[dict], Optional[int]]:
+    """(商品の一覧, 総件数)。総件数は PAGER の total（結果0件でブロックが無ければ None）。"""
+    pages = ys_next_data(html)["props"]["initialState"]["bff"]["searchResults"]["items"]
+    items, total = [], None
+    for blocks in pages.values():
+        for b in blocks or []:
+            content = b.get("content") or {}
+            if b.get("type") == "PAGER":
+                total = content.get("total")
+            elif b.get("type") == "RESULT":
+                items.extend(content.get("items") or [])
+    return items, total
+
+
+def ys_shipping_days(texts: List[str], today=None) -> Tuple[Optional[int], str]:
+    """
+    一覧の配送の文言から発送までの日数（上限）。読めなければ (None, 理由)。
+    「最短明日お届け」はお届け（到着）の表示なので発送は1日以内として扱う。
+    「1〜2日で発送」のように「以内」が無い条件付きの表記などは、合意していないので読まない。
+    """
+    t = " / ".join(unicodedata.normalize("NFKC", x) for x in texts if x)
+    if not t:
+        return None, "発送日の表示なし"
+    if "発送日情報なし" in t:
+        return None, "発送日情報なし"
+    if any(w in t for w in ("入荷", "取り寄せ", "予約", "受注")):
+        return None, "取り寄せ・予約の表示"
+    if "最短今日お届け" in t or "最短本日お届け" in t:
+        return 0, t
+    if "最短明日お届け" in t:
+        return 1, t
+    m = _YS_ARRIVAL_DATE_RE.search(t)
+    if m:
+        # 「最短12/9お届け」（締め時刻を過ぎると明日ではなく日付の表示になる）。今日からお届け日までの日数を
+        # 発送までの日数の上限とみなす（「最短明日お届け」を1日とするのと同じ考え方）
+        today = (today or now_jst().date())
+        try:
+            arrival = today.replace(month=int(m.group(1)), day=int(m.group(2)))
+        except ValueError:
+            return None, "発送日数の表記が未対応"
+        if arrival < today:
+            arrival = arrival.replace(year=today.year + 1)
+        return (arrival - today).days, t
+    if "当日発送" in t:
+        return 0, t
+    m = _YS_RANGE_DAYS_RE.search(t) or _YS_WITHIN_DAYS_RE.search(t)
+    if m:
+        return int(m.groups()[-1]), t
+    return None, "発送日数の表記が未対応"
+
+
+def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: int, max_price: int):
+    """
+    一覧の1商品を判定する。(保存する行の元 or None, 除外理由 or None, 詳細)。
+    行の item_condition_id が None なら、商品ページで状態を照合する必要がある。
+    """
+    iid = it.get("itemId") or ""
+    if not iid.startswith(seller_id + "_"):
+        return None, "別ストアの商品", iid
+    price = it.get("price")
+    if price is None or not (min_price <= int(price) <= max_price):
+        return None, "価格範囲外", str(price)
+    m = re.search(r"(?:^|;)catid:(\d+)", it.get("dataBeacon") or "")
+    # モール全体のカテゴリー一覧では catid が最上位のジャンル（13457 等）で、商品のジャンルの経路は categoryIds
+    # （例 "13457,2495,1695,22701"）にある（2026-12-08 実測）。どちらかで一致すればそのジャンルの商品とする
+    path_ids = [c for c in str(it.get("categoryIds") or "").split(",") if c]
+    if not ((m and int(m.group(1)) == int(category_id)) or str(int(category_id)) in path_ids):
+        return None, "ジャンル不一致", (m.group(1) if m else "catid なし") + f" categoryIds={','.join(path_ids)}"
+    labels = it.get("labels") or {}
+    bad = [k for k in YS_UNAVAILABLE_LABELS if labels.get(k)]
+    if bad:
+        return None, "在庫なし・取り寄せ・予約", ",".join(bad)
+    if not (it.get("freeCondition") == "FREE" and it.get("shippingCode") == 2):
+        # 送料別の商品は送料を保存する列が無く、原価（商品価格＋送料）を決められないので今回は保存しない
+        return None, "送料無料以外", f"freeCondition={it.get('freeCondition')} shippingCode={it.get('shippingCode')}"
+    texts = [x.get("content") for x in ((it.get("delivery") or {}).get("texts") or [])]
+    days, text = ys_shipping_days(texts)
+    if days is None:
+        return None, text, " / ".join(t for t in texts if t)
+    if days > YS_LEAD_DAYS_MAX:
+        return None, f"発送{YS_LEAD_DAYS_MAX}日超", text
+    condition = next((cid for key, cid in YS_USED_LABEL_CONDITIONS if labels.get(key)), None)
+    return {
+        "vendor_item_id": iid,
+        "title_jp": it.get("name"),
+        "price": int(price),
+        "item_condition_id": condition,
+        "shipping_days": text[:64],
+    }, None, ""
+
+
+def ys_page_condition(seller_id: str, vendor_item_id: str) -> Optional[int]:
+    """商品ページの usedCondition（一覧で状態を確定できない商品だけ）。読めなければ None。"""
+    code = vendor_item_id[len(seller_id) + 1:]
+    item = ys_next_data(ys_get(f"{YS_STORE_BASE}/{seller_id}/{code}.html").text)["props"]["pageProps"].get("item") or {}
+    return YS_PAGE_CONDITIONS.get(item.get("usedCondition"))
+
+
+def ys_seller_id_from_preset(conn, preset: str, category_id: int) -> str:
+    """
+    旧形式の preset 名（カテゴリー名＋(men)＋ショップID＋YS。2026-12-08 までの daily_check.generate_preset_rows の 4)）
+    からショップIDを取り出し（payload に ys_seller_id が無い旧形式のジョブだけ）、
+    mst.seller に Yahoo!ショッピングのショップとしてあることを確かめる。
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT DISTINCT pc.category_name_ja, pc.department
+              FROM mst.presets_categories AS pc
+              INNER JOIN mst.vendors AS v ON v.vendor_group = pc.vendor_group
+             WHERE v.vendor_code = ? AND pc.category_id = ? AND pc.is_active = 1
+        """, YS_VENDOR_CODE, int(category_id))
+        prefixes = {(name or "") + ("men" if dept == "Men" else "") for name, dept in cur.fetchall()}
+        found = [
+            preset[len(p):-len(YS_VENDOR_CODE)] for p in prefixes
+            if preset.startswith(p) and preset.endswith(YS_VENDOR_CODE) and len(preset) > len(p) + len(YS_VENDOR_CODE)
+        ]
+        if len(found) != 1:
+            raise ValueError(f"YS: preset {preset!r} からショップIDを決められない（候補 {found}）")
+    return ys_require_seller(conn, found[0])
+
+
+def ys_require_seller(conn, seller_id: str) -> str:
+    """mst.seller に Yahoo!ショッピングのショップとして1行あることを確かめる（無ければ ValueError）。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM mst.seller WHERE seller_id = ? AND vendor_name = ?", seller_id, YS_VENDOR_NAME)
+        if cur.fetchone()[0] != 1:
+            raise ValueError(f"YS: mst.seller に {YS_VENDOR_NAME} のショップ {seller_id!r} がない")
+    return seller_id
+
+
+def ys_collect(seller_id: str, category_id: int, min_price: int, max_price: int, job_id=None):
+    """
+    ストア内検索を全ページ読み、商品ごとに判定する（DB には書かない）。
+    戻り値: (読んだページ数, 総件数, 一覧で見た商品数, 保存する行の list, {除外理由: 件数})
+    """
+    seen: Dict[str, Tuple[dict, int]] = {}
+    pages, total, start = 0, None, 1
+    while True:
+        write_status(job_id, pages + 1)
+        url = ys_search_url(seller_id, category_id, min_price, max_price, start)
+        items, page_total = ys_parse_search_page(ys_get(url).text)
+        pages += 1
+        print(f"[YS PAGE {pages}] start={start} items={len(items)} total={page_total} {url}", flush=True)
+        if total is None:
+            total = int(page_total or 0)
+            if total > YS_RESULT_LIMIT:
+                # 条件の自動分割は未実装。上限を超えた分は取れないので、途中まで保存せずにエラーにする
+                raise ValueError(f"YS: 検索結果 {total} 件がストア内検索の上限 {YS_RESULT_LIMIT} 件を超える（条件の分割は未実装）")
+        for it in items:
+            seen.setdefault(it.get("itemId") or "", (it, pages))
+        start += YS_PAGE_SIZE
+        if len(items) < YS_PAGE_SIZE or start > total:
+            break
+    if len(seen) != total:
+        print(f"[YS WARN] 総件数 {total} と取得した商品数 {len(seen)} が違う（取得中の増減の可能性）", flush=True)
+
+    rows, excluded = [], {}
+    for iid, (it, page_no) in seen.items():
+        row, reason, detail = ys_check_list_item(it, seller_id, category_id, min_price, max_price)
+        if row is not None and (row["item_condition_id"] or 0) > YS_CONDITION_OK_MAX:
+            row, reason, detail = None, "状態5・6", str(row["item_condition_id"])
+        if row is not None and row["item_condition_id"] is None:
+            cond = ys_page_condition(seller_id, iid)
+            print(f"[YS PAGE CHECK] {iid} 一覧で状態未確定 → 商品ページ item_condition_id={cond}", flush=True)
+            if cond is None:
+                row, reason, detail = None, "状態不明", "商品ページの usedCondition を読めない"
+            elif cond > YS_CONDITION_OK_MAX:
+                row, reason, detail = None, "状態5・6", str(cond)
+            else:
+                row["item_condition_id"] = cond
+        if row is None:
+            excluded[reason] = excluded.get(reason, 0) + 1
+            print(f"[YS SKIP] {iid} {reason} {detail} title={(it.get('name') or '')[:40]}", flush=True)
+            continue
+        row["vendor_page"] = page_no
+        rows.append(row)
+    return pages, total, len(seen), rows, excluded
+
+
+# ----- カテゴリー横断の検索（2026-12-08 ユーザー承認: スカーフmenYS を店の指定なしで検索）-----
+# モール全体のカテゴリー一覧 https://shopping.yahoo.co.jp/category/{cid}/list/?pf=&pt=&X=2&b=
+# （ストア内検索と同じ __NEXT_DATA__ の searchResults。商品ごとに storeId・categoryIds がある。2026-12-08 実測）。
+# 店は商品ごとに mst.seller の Yahoo!ショッピングの行で判定する: インボイス登録あり（T＋13桁）かつ
+# キャンセル率（%）が YS_CANCEL_RATIO_MAX 未満。行が無い店は、店舗情報ページ（info.html の bcpf.registrationNo・
+# seller.name・ratingCount）と商品ページ（pageProps.seller.cancelRatio）を1回ずつ読んで行を作る（以後は DB の値を使う。
+# 定期の更新は未実装）。読めない店・別の仕入先と同じ ID の店は保留（行を作らず、その店の商品は保存しない）。
+YS_MALL_BASE = "https://shopping.yahoo.co.jp"
+YS_SEARCH_CATEGORY = "category"   # fetch_active_ebay が payload の ys_search に入れる値
+YS_CANCEL_RATIO_MAX = 5           # キャンセル率 5% 未満（0% も対象）
+_YS_INVOICE_RE = re.compile(r"T\d{13}")
+YS_SHOP_OK, YS_SHOP_NG, YS_SHOP_HOLD = "OK", "対象外", "保留"
+
+
+def ys_category_search_url(category_id: int, min_price: int, max_price: int, start: int) -> str:
+    q = {"pf": min_price, "pt": max_price, "X": YS_SORT_PRICE_ASC}
+    if start > 1:
+        q["b"] = start
+    return f"{YS_MALL_BASE}/category/{int(category_id)}/list/?{urlencode(q)}"
+
+
+class YsSplitRequired(Exception):
+    """最初のページの総件数が上限を超えたため、親は保存せず子を登録する。"""
+
+
+def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id=None, fetch=None, *, distributed=False):
+    """
+    モール全体のカテゴリー一覧を全ページ読む（DB には書かない）。1つの価格範囲の総件数が上限（1,500件）を超えたら
+    価格を [lo, mid]・[mid+1, hi] に分けて読み直す。1円の範囲でも超えるときは上限まで読み、その範囲を不完全として返す
+    （全件を取れたとは扱わない）。
+    戻り値: (読んだページ数, 最初の範囲の総件数, {itemId: (商品, ページ番号)}, 読んだ範囲 [(lo, hi, 総件数)], 不完全な範囲)
+    """
+    fetch = fetch or (lambda url: ys_get(url).text)
+    seen: Dict[str, Tuple[dict, int]] = {}
+    pages, root_total, leaves, incomplete = 0, None, [], []
+    todo = [(int(min_price), int(max_price))]
+    while todo:
+        lo, hi = todo.pop(0)
+        start, total = 1, None
+        while True:
+            write_status(job_id, pages + 1)
+            url = ys_category_search_url(category_id, lo, hi, start)
+            items, page_total = ys_parse_search_page(fetch(url))
+            pages += 1
+            print(f"[YS PAGE {pages}] 価格 {lo}〜{hi} start={start} items={len(items)} total={page_total} {url}", flush=True)
+            if distributed and page_total is None and items:
+                raise ValueError("YS: 一覧の総件数を取得できません")
+            if distributed and lo < hi and (page_total or 0) > YS_RESULT_LIMIT:
+                raise YsSplitRequired(lo, hi, page_total, pages)
+            for it in items:
+                seen.setdefault(it.get("itemId") or "", (it, pages))
+            if total is None:
+                total = int(page_total or 0)
+                if root_total is None:
+                    root_total = total
+                if total > YS_RESULT_LIMIT:
+                    if lo < hi:
+                        mid = (lo + hi) // 2
+                        todo[:0] = [(lo, mid), (mid + 1, hi)]
+                        print(f"[YS SPLIT] 価格 {lo}〜{hi} 総件数 {total} > {YS_RESULT_LIMIT} → {lo}〜{mid} / {mid + 1}〜{hi}", flush=True)
+                        break
+                    incomplete.append((lo, hi, total))
+                    print(f"[YS INCOMPLETE] 価格 {lo}〜{hi} 総件数 {total} は1円の範囲で上限 {YS_RESULT_LIMIT} を超える"
+                          f"（上限まで読む。全件ではない）", flush=True)
+            if distributed and (page_total or 0) > YS_RESULT_LIMIT and not incomplete:
+                incomplete.append((lo, hi, page_total))
+            if distributed and len(items) < min(YS_PAGE_SIZE, min(total, YS_RESULT_LIMIT) - start + 1):
+                raise ValueError(f"YS: 一覧が途中で終了 price={lo}〜{hi} start={start} total={total}")
+            start += YS_PAGE_SIZE
+            if len(items) < YS_PAGE_SIZE or start > min(total, YS_RESULT_LIMIT):
+                leaves.append((lo, hi, total))
+                break
+    leaf_total = sum(t for _, _, t in leaves)
+    if leaf_total != root_total:
+        print(f"[YS WARN] 分けた範囲の総件数の合計 {leaf_total} と最初の総件数 {root_total} が違う（取得中の増減か価格の境界）", flush=True)
+    return pages, root_total or 0, seen, leaves, incomplete
+
+
+def ys_shop_judge(invoice_no, cancel_ratio) -> Tuple[str, str]:
+    """mst.seller の値から店の判定。インボイスが無い（NULL＝未登録）・キャンセル率 5% 以上は対象外、率が不明は保留。"""
+    if not invoice_no or not _YS_INVOICE_RE.fullmatch(str(invoice_no)):
+        return YS_SHOP_NG, "インボイス登録なし"
+    if cancel_ratio is None:
+        return YS_SHOP_HOLD, "キャンセル率不明"
+    if float(cancel_ratio) >= YS_CANCEL_RATIO_MAX:
+        return YS_SHOP_NG, f"キャンセル率 {cancel_ratio}%"
+    return YS_SHOP_OK, ""
+
+
+def ys_fetch_invoice(seller_id: str):
+    pp = ys_next_data(ys_get(f"{YS_STORE_BASE}/{seller_id}/info.html").text)["props"]["pageProps"]
+    seller, bcpf = pp.get("seller") or {}, pp.get("bcpf")
+    if seller.get("id") != seller_id or not isinstance(bcpf, dict) or "registrationNo" not in bcpf:
+        raise ValueError("店舗IDまたはインボイス項目を確認できない")
+    reg = bcpf["registrationNo"]
+    if reg is not None and not _YS_INVOICE_RE.fullmatch(str(reg)):
+        raise ValueError("インボイス番号の形式が違う")
+    return seller, reg
+
+
+def ys_fetch_cancel_ratio(seller_id: str, item_code: str):
+    pp = ys_next_data(ys_get(f"{YS_STORE_BASE}/{seller_id}/{item_code}.html").text)["props"]["pageProps"]
+    item, seller = pp.get("item") or {}, pp.get("seller") or {}
+    if pp.get("error") or seller.get("id") != seller_id or item.get("srid") != item_code:
+        raise ValueError("店舗IDまたは商品コードを確認できない")
+    ratio = float(seller["cancelRatio"])
+    if not 0 <= ratio <= 100:
+        raise ValueError("キャンセル率が範囲外")
+    return round(ratio, 3), YS_PAGE_CONDITIONS.get(item.get("usedCondition"))
+
+
+def ys_shop_check(conn, seller_id: str, representative: dict) -> Tuple[str, str]:
+    """値と確認日は、対応するページで確認できたときだけ更新する。"""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT vendor_name, invoice_registration_no, cancel_ratio,
+                   CASE WHEN invoice_checked_at > DATEADD(day, -30, SYSDATETIME()) THEN 1 ELSE 0 END,
+                   CASE WHEN cancel_ratio_checked_at > DATEADD(day, -30, SYSDATETIME()) THEN 1 ELSE 0 END
+              FROM mst.seller WHERE seller_id = ? OR seller_id2 = ?
+        """, seller_id, seller_id)
+        found = cur.fetchall()
+    if len(found) > 1 or (found and found[0][0] != YS_VENDOR_NAME):
+        return YS_SHOP_HOLD, "mst.seller で店舗IDが重複"
+    _, invoice, ratio, invoice_fresh, ratio_fresh = found[0] if found else (None, None, None, False, False)
+    if not invoice and not invoice_fresh:
+        try:
+            seller, invoice = ys_fetch_invoice(seller_id)
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            return YS_SHOP_HOLD, f"インボイス取得失敗 {type(e).__name__}"
+        with conn.cursor() as cur:
+            if found:
+                cur.execute("""
+                    UPDATE mst.seller SET invoice_registration_no = ?, invoice_checked_at = SYSDATETIME()
+                     WHERE vendor_name = ? AND (seller_id = ? OR seller_id2 = ?)
+                       AND invoice_registration_no IS NULL
+                """, invoice, YS_VENDOR_NAME, seller_id, seller_id)
+            else:
+                cur.execute("""
+                    INSERT INTO mst.seller (seller_id, vendor_name, seller_name, rating_count, is_ng, last_checked_at,
+                                            allow_new_items, is_furima_ng, invoice_registration_no, invoice_checked_at)
+                    SELECT ?, ?, ?, ?, 0, SYSDATETIME(), 0, 0, ?, SYSDATETIME()
+                     WHERE NOT EXISTS (SELECT 1 FROM mst.seller WITH (UPDLOCK, HOLDLOCK)
+                                        WHERE seller_id = ? OR seller_id2 = ?)
+                """, seller_id, YS_VENDOR_NAME, seller.get("name"), seller.get("ratingCount"),
+                            invoice, seller_id, seller_id)
+            written = cur.rowcount
+        conn.commit()
+        if written != 1:
+            return YS_SHOP_HOLD, "店舗レコードが同時に更新された"
+
+    if invoice and (ratio is None or not ratio_fresh):
+        try:
+            code = representative["vendor_item_id"][len(seller_id) + 1:]
+            new_ratio, condition = ys_fetch_cancel_ratio(seller_id, code)
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            print(f"[YS SHOP RETRY] {seller_id} キャンセル率取得失敗 {type(e).__name__}", flush=True)
+        else:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE mst.seller SET cancel_ratio = ?, cancel_ratio_checked_at = SYSDATETIME()
+                     WHERE vendor_name = ? AND (seller_id = ? OR seller_id2 = ?)
+                """, new_ratio, YS_VENDOR_NAME, seller_id, seller_id)
+            conn.commit()
+            ratio = new_ratio
+            if representative["item_condition_id"] is None:
+                representative["item_condition_id"] = condition
+    return ys_shop_judge(invoice, ratio)
+
+
+def ys_shared_shop_check(conn, seller_id, representative):
+    # 同じ店を別の価格帯でも取得する。先行workerが確認日を書いた後で判定をやり直す。
+    resource = f"YS:seller:{seller_id}"
+    with conn.cursor() as cur:
+        cur.execute("""
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock @Resource=?, @LockMode='Exclusive',
+                 @LockOwner='Session', @LockTimeout=90000;
+            SELECT @result;
+        """, resource)
+        if cur.fetchall()[0][0] < 0:
+            raise TimeoutError(f"YS 店舗確認ロック失敗: {seller_id}")
+        try:
+            return ys_shop_check(conn, seller_id, representative)
+        finally:
+            cur.execute("EXEC sys.sp_releaseapplock @Resource=?, @LockOwner='Session'", resource)
+
+
+def ys_collect_category_items(conn, category_id: int, min_price: int, max_price: int, job_id=None, *, distributed=False):
+    """
+    カテゴリー横断で読み、商品ごとに既存の条件（ys_check_list_item）→ 店の判定 → 状態の照合をする。
+    戻り値: (ページ数, 総件数, 一覧で見た商品数, 保存する行, {除外理由: 件数}, {店ID: 判定}, 不完全な範囲)
+    行には seller_id（商品の storeId）が入る。
+    """
+    pages, total, seen, _leaves, incomplete = ys_collect_category(
+        category_id, min_price, max_price, job_id, distributed=distributed)
+    check_shop = ys_shared_shop_check if distributed else ys_shop_check
+    candidates = {}
+    shops: Dict[str, Tuple[str, str]] = {}
+    rows, excluded = [], {}
+    for iid, (it, page_no) in seen.items():
+        sid = it.get("storeId") or ""
+        row, reason, detail = (ys_check_list_item(it, sid, category_id, min_price, max_price)
+                               if sid else (None, "店ID なし", iid))
+        if row is None:
+            excluded[reason] = excluded.get(reason, 0) + 1
+            print(f"[YS SKIP] {iid} {reason} {detail} title={(it.get('name') or '')[:40]}", flush=True)
+            continue
+        row["vendor_page"] = page_no
+        row["seller_id"] = sid
+        candidates.setdefault(sid, []).append(row)
+
+    for sid, seller_rows in candidates.items():
+        representative = next((r for r in seller_rows if r["item_condition_id"] is None), seller_rows[0])
+        status, why = check_shop(conn, sid, representative)
+        shops[sid] = (status, why)
+        if status != YS_SHOP_OK:
+            reason = f"店{status}（{why}）"
+            excluded[reason] = excluded.get(reason, 0) + len(seller_rows)
+            print(f"[YS SHOP {status}] {sid} {why}", flush=True)
+            continue
+        rows.extend(seller_rows)
+    ok_count = sum(r["item_condition_id"] is not None and r["item_condition_id"] <= YS_CONDITION_OK_MAX for r in rows)
+    ng_count = sum((r["item_condition_id"] or 0) > YS_CONDITION_OK_MAX for r in rows)
+    print(f"[YS CONDITION] job_id={job_id} OK={ok_count} NG={ng_count} NULL={len(rows) - ok_count - ng_count}", flush=True)
+    return pages, total, len(seen), rows, excluded, shops, incomplete
+
+
+def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, int]:
+    print(f"[ENV] host={socket.gethostname()} pid={os.getpid()} SIMULATE={SIMULATE}", flush=True)
+    preset = payload["preset"]
+    vendor_name = payload["vendor_name"]
+    mode = payload["mode"]
+    category_id = int(payload["category_id"])
+    low_usd_target = float(payload["low_usd_target"])
+    high_usd_target = float(payload["high_usd_target"])
+    distributed = payload.get("ys_distributed") == 1
+    if distributed and "ys_min_price" in payload:
+        min_cost, max_cost = int(payload["ys_min_price"]), int(payload["ys_max_price"])
+        if min_cost < 0 or min_cost > max_cost:
+            raise ValueError("YS: 価格範囲が不正です")
+    else:
+        min_cost, max_cost = compute_cost_range_jpy_from_usd_range(
+            mode=mode,
+            low_usd_target=float(payload["search_low_usd_target"]),
+            high_usd_target=float(payload["search_high_usd_target"]),
+        )
+
+    conn = get_sql_server_connection()
+    try:
+        shops, incomplete = {}, []
+        if payload.get("ys_search") == YS_SEARCH_CATEGORY:
+            # 2026-12-08 から定期の fetch_active は店を指定しないカテゴリー横断の検索（店は商品ごとに判定）
+            print(f"[SCRAPE START][YS] preset={preset} 店指定なし category={category_id} price={min_cost}〜{max_cost}", flush=True)
+            pages, total, seen, kept, excluded, shops, incomplete = ys_collect_category_items(
+                conn, category_id, min_cost, max_cost, job_id, distributed=distributed)
+        else:
+            # 店を指定するジョブ（payload の ys_seller_id、無ければ旧形式の preset 名 カテゴリー名＋(men)＋ショップID＋YS）
+            if payload.get("ys_seller_id"):
+                seller_id = ys_require_seller(conn, str(payload["ys_seller_id"]))
+            else:
+                seller_id = ys_seller_id_from_preset(conn, preset, category_id)
+            print(f"[SCRAPE START][YS] preset={preset} seller={seller_id} category={category_id} price={min_cost}〜{max_cost}", flush=True)
+            pages, total, seen, kept, excluded = ys_collect(seller_id, category_id, min_cost, max_cost, job_id)
+            for r in kept:
+                r["seller_id"] = seller_id
+
+        item_ids = [r["vendor_item_id"] for r in kept]
+        existing_dates = get_vendor_item_dates_batch(conn, vendor_name, item_ids)
+        old_price_map = get_vendor_item_prices_batch(conn, vendor_name, item_ids)
+
+        # 価格変化: 出品中（trx.listings）の商品だけ既存の処理（eBay の価格更新・範囲外の終了）に渡す。
+        # YS は出品処理が未実装で出品は無いはずだが、出品の無い商品で eBay 側を触らないよう限定する。
+        listed = set()
+        if item_ids:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT vendor_item_id FROM trx.listings WHERE is_deleted = 0 AND vendor_name = ? "
+                    f"AND vendor_item_id IN ({','.join('?' for _ in item_ids)})",
+                    vendor_name, *item_ids,
+                )
+                listed = {r[0] for r in cur.fetchall()}
+        price_retry = {}
+        cnt_changed = 0
+        for r in kept:
+            iid = r["vendor_item_id"]
+            old_price = old_price_map.get(iid)
+            if old_price is not None and old_price != r["price"]:
+                cnt_changed += 1
+                if iid not in listed:
+                    continue
+                try:
+                    handle_price_change_side_effects(
+                        conn, iid, vendor_name, old_price, r["price"],
+                        mode=mode, low_usd_target=low_usd_target, high_usd_target=high_usd_target,
+                    )
+                except RuntimeError as e:
+                    print(f"[PRICE_RETRY_PENDING] sku={iid} {old_price} -> {r['price']} JPY: {e}", flush=True)
+                    price_retry[iid] = old_price
+
+        rows = []
+        for r in kept:
+            iid = r["vendor_item_id"]
+            existing_created, existing_updated = existing_dates.get(iid, (None, None))
+            rows.append({
+                "vendor_name": vendor_name,
+                "vendor_item_id": iid,
+                "status": "販売中",
+                "preset": preset,
+                "title_jp": r["title_jp"],
+                "vendor_page": r["vendor_page"],
+                "price": price_retry.get(iid, r["price"]),
+                # 検索結果に出品日時・更新日時は無い（既存行の値を保持）
+                "vendor_created_at": existing_created,
+                "vendor_updated_at": existing_updated,
+                "item_condition_id": r["item_condition_id"],
+            })
+        upsert_vendor_items(conn, rows, now_jst())
+
+        # upsert_vendor_items（全仕入先共通）は seller_id・発送日数を書かないので、YS の行だけ別に書く
+        if kept:
+            with conn.cursor() as cur:
+                for r in kept:
+                    cur.execute(
+                        "UPDATE trx.vendor_item SET seller_id = ?, shipping_days = ? WHERE vendor_name = ? AND vendor_item_id = ?",
+                        r["seller_id"], r["shipping_days"], vendor_name, r["vendor_item_id"],
+                    )
+            conn.commit()
+
+        reasons = "、".join(f"{k} {v}" for k, v in sorted(excluded.items(), key=lambda kv: -kv[1])) or "なし"
+        shop_text = ""
+        if shops:
+            cnt = {s: sum(1 for v in shops.values() if v[0] == s) for s in (YS_SHOP_OK, YS_SHOP_NG, YS_SHOP_HOLD)}
+            shop_text = (f" 店の判定={len(shops)}（OK {cnt[YS_SHOP_OK]}・対象外 {cnt[YS_SHOP_NG]}・保留 {cnt[YS_SHOP_HOLD]}）"
+                         f" 保存した店={len({r['seller_id'] for r in kept})}")
+        print(
+            f"[YS RESULT] preset={preset} 検索の総件数={total} 一覧で見た商品={seen} 保存={len(rows)} "
+            f"価格変化={cnt_changed}（うち出品中 {len(listed)}） 保存しない={sum(excluded.values())}（{reasons}）{shop_text}"
+            + (f" 取得は不完全（全件ではない）: {incomplete}" if incomplete else ""),
+            flush=True,
+        )
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if distributed and incomplete:
+        lo, hi, count = incomplete[0]
+        raise YsIncomplete(f"[YS INCOMPLETE] {lo}〜{hi}円 総件数={count} 取得={seen} 保存={len(rows)}", pages, seen)
+    print(f"[SCRAPE END][YS] preset={preset}", flush=True)
+    return pages, seen
+
+
+class YsIncomplete(Exception):
+    """同一価格で上限を超えた。取得分は保存し、個別確認と通知の対象にする。"""
+
+
+YS_JOB_TIMEOUT_SEC = 30 * 60
+
+
+def ys_part_process(sender, payload, job_id):
+    # watchdog用の状態ファイルはジョブを取得した常駐workerが管理する。
+    global MANUAL_MODE
+    MANUAL_MODE = True
+    with sender:
+        try:
+            pages, items = run_fetch_active_yahoo_shopping(payload, job_id)
+            sender.send((pages, items, None, None))
+        except YsSplitRequired as exc:
+            lo, hi, total, pages = exc.args
+            print(f"[YS SPLIT] job={job_id} {lo}〜{hi}円 {total}件", flush=True)
+            sender.send((pages, 0, (lo, hi), None))
+        except YsIncomplete as exc:
+            message, pages, items = exc.args
+            sender.send((pages, items, None, message))
+        except Exception:
+            sender.send((None, None, None, traceback.format_exc()[-4000:]))
+
+
+def ys_run_with_timeout(payload, job_id):
+    """Web取得やDBが応答しない場合も、担当workerが子を停止して結果を確定する。"""
+    ctx = multiprocessing.get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=ys_part_process, args=(sender, payload, job_id), daemon=True)
+    deadline = time.monotonic() + YS_JOB_TIMEOUT_SEC
+    with receiver, sender:
+        write_status(job_id, 1)
+        process.start()
+        sender.close()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, None, None, f"[YS TIMEOUT] {YS_JOB_TIMEOUT_SEC}秒で打ち切り"
+                if receiver.poll(min(30, remaining)):
+                    return receiver.recv()
+                write_status(job_id, 1)
+        finally:
+            process.join(timeout=1)
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+
+
+def ys_finish_job(conn, job_id, locked_at, payload, pages, items, split, error):
+    """担当が変わっていない場合だけ親を確定し、分割した子も同じトランザクションで追加する。"""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE trx.scrape_job
+                   SET status=?, finished_at=?, fetched_pages=?, fetched_items=?, error_message=?, current_page=NULL
+                OUTPUT inserted.created_at
+                 WHERE job_id=? AND status='running' AND worker_name=? AND locked_at=?
+            """, "error" if error else "done", now_jst(), pages, items, error, job_id, WORKER_NAME, locked_at)
+            owner = cur.fetchone()
+            if owner is None:
+                conn.rollback()
+                print(f"[YS] job={job_id} 担当変更済み", flush=True)
+                return
+            if split:
+                lo, hi = split
+                mid = (lo + hi) // 2
+                for lower, upper in ((lo, mid), (mid + 1, hi)):
+                    child = dict(payload, ys_min_price=lower, ys_max_price=upper, parent_job_id=job_id)
+                    cur.execute("""
+                        INSERT INTO trx.scrape_job (job_kind, job_payload, status, created_at)
+                        VALUES ('fetch_active_ebay', ?, 'pending', ?)
+                    """, json.dumps(child, ensure_ascii=False), owner[0])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 MERCARI_VENDOR_NAMES = ("メルカリ", "メルカリshops")
+
+
+def dispatch_job(job_kind: str, payload: dict, page, start_page, job_id: int) -> Tuple[int, int]:
+    """ジョブ種別・仕入先ごとの処理に振り分ける（常駐ループと --manual-job で共通）。(ページ数, 件数)"""
+    job_vendor = payload.get("vendor_name")
+    if job_kind in ("fetch_active_ebay", "fetch_sold_ebay") and job_vendor not in (
+        "ラクマ", yahoo.VENDOR_NAME, YS_VENDOR_NAME, *MERCARI_VENDOR_NAMES
+    ):
+        raise ValueError(f"未対応の仕入先: {job_vendor!r}（メルカリ処理には流さない）")
+
+    if job_kind == "fetch_active_ebay":
+        if job_vendor == "ラクマ":
+            return run_fetch_active_rakuma(payload, job_id)
+        elif job_vendor == yahoo.VENDOR_NAME:
+            return run_fetch_active_yahoo(payload, job_id)
+        elif job_vendor == YS_VENDOR_NAME:
+            return run_fetch_active_yahoo_shopping(payload, job_id)
+        else:
+            return run_fetch_active_ebay(page, start_page, payload, job_id)
+    elif job_kind == "fetch_sold_ebay":
+        if job_vendor == "ラクマ":
+            return run_fetch_sold_rakuma(payload, job_id)
+        elif job_vendor == yahoo.VENDOR_NAME:
+            return run_fetch_sold_yahoo(payload, job_id)
+        elif job_vendor == YS_VENDOR_NAME:
+            raise ValueError("Yahoo!ショッピングの fetch_sold は未対応")
+        else:
+            return run_fetch_sold_ebay(page, start_page, payload, job_id)
+    raise ValueError(f"unknown job_kind: {job_kind}")
 
 
 # =========================
@@ -1708,6 +2423,61 @@ def open_search_page(browser):
     page.on("request", lambda r: "entities:search" in r.url and print("REQ:", r.url, flush=True))
     page.on("response", lambda r: "entities:search" in r.url and print("RES:", r.url, flush=True))
     return page
+
+
+# =========================
+# 手動ジョブ（--manual-job）
+# =========================
+# fetch_active_ebay.py --vendor で積んだ status='manual' のジョブを1件だけ、このプロセスで処理する。
+# 常駐ワーカー（SQL_PICK_JOBS）は manual を取らないので、他のPC・VPS のワーカーに流れない。
+# worker_name はホスト名＋"-manual"（watchdog はホスト名のジョブだけを pending に戻すので回収されない）。
+# ブラウザが要る仕入先（メルカリ・メルカリshops）は対象外。
+SQL_SELECT_MANUAL_JOB = "SELECT job_kind, job_payload FROM trx.scrape_job WHERE job_id = ? AND status = 'manual'"
+SQL_PICK_MANUAL_JOB = """
+UPDATE trx.scrape_job
+SET status = 'running', worker_name = ?, locked_at = ?, error_message = NULL
+OUTPUT inserted.job_kind, inserted.job_payload, inserted.current_page
+WHERE job_id = ? AND status = 'manual';
+"""
+
+
+def run_manual_job(job_id: int) -> int:
+    global MANUAL_MODE
+    MANUAL_MODE = True
+    worker = f"{WORKER_NAME}-manual"
+    conn = get_sql_server_connection()
+    conn.autocommit = False
+    try:
+        cur = conn.cursor()
+        row = cur.execute(SQL_SELECT_MANUAL_JOB, job_id).fetchone()
+        if row is None:
+            print(f"[MANUAL] job_id={job_id} は status='manual' ではない（処理しない）", flush=True)
+            return 2
+        if json.loads(row[1]).get("vendor_name") in MERCARI_VENDOR_NAMES:
+            print(f"[MANUAL] job_id={job_id} はブラウザが要る仕入先のため対象外", flush=True)
+            return 2
+        cur.execute(SQL_PICK_MANUAL_JOB, worker, now_jst(), job_id)
+        picked = cur.fetchone()
+        conn.commit()
+        if picked is None:
+            print(f"[MANUAL] job_id={job_id} を取得できなかった（他で処理済み）", flush=True)
+            return 2
+        job_kind, job_payload, current_page = picked
+        print(f"[MANUAL JOB START] id={job_id} kind={job_kind} worker={worker}", flush=True)
+        try:
+            fetched_pages, fetched_items = dispatch_job(job_kind, json.loads(job_payload), None, current_page, job_id)
+        except Exception:
+            err = traceback.format_exc()
+            print(err, flush=True)
+            cur.execute(SQL_MARK_ERROR, now_jst(), err[-4000:], job_id)
+            conn.commit()
+            return 1
+        cur.execute(SQL_MARK_DONE, now_jst(), fetched_pages, fetched_items, job_id)
+        conn.commit()
+        print(f"[MANUAL JOB DONE] id={job_id} pages={fetched_pages} items={fetched_items}", flush=True)
+        return 0
+    finally:
+        conn.close()
 
 
 # =========================
@@ -1749,8 +2519,9 @@ def main():
             cur = None
             try:
                 cur = conn.cursor()
-                now = now_jst()
-                cur.execute(SQL_PICK_JOBS, WORKER_NAME, now, now)
+                # locked_at は datetime2(0)。完了時にもこの取得時刻で担当を照合する。
+                locked_at = now_jst().replace(microsecond=0)
+                cur.execute(SQL_PICK_JOBS, WORKER_NAME, locked_at, locked_at)
                 jobs = cur.fetchall()
                 conn.commit()
                 print(f"[PICK] fetched jobs={len(jobs)} committed", flush=True)
@@ -1777,30 +2548,29 @@ def main():
 
                 try:
                     payload = json.loads(job_payload)
+                except (ValueError, TypeError):
+                    with conn.cursor() as invalid:
+                        invalid.execute(SQL_MARK_ERROR, now_jst(), traceback.format_exc()[-4000:], job_id)
+                    conn.commit()
+                    continue
+
+                if (job_kind == "fetch_active_ebay" and payload.get("vendor_name") == YS_VENDOR_NAME
+                        and payload.get("ys_distributed") == 1):
+                    try:
+                        result = ys_run_with_timeout(payload, job_id)
+                    except Exception:
+                        result = (None, None, None, traceback.format_exc()[-4000:])
+                    ys_finish_job(conn, job_id, locked_at, payload, *result)
+                    remove_status_file()
+                    print(f"[YS END] id={job_id} result={result}", flush=True)
+                    if os.environ.get("ONESHOT") == "1":
+                        return
+                    continue
+
+                try:
                     start_page = current_page
 
-                    job_vendor = payload.get("vendor_name")
-                    if job_kind in ("fetch_active_ebay", "fetch_sold_ebay") and job_vendor not in (
-                        "ラクマ", yahoo.VENDOR_NAME, *MERCARI_VENDOR_NAMES
-                    ):
-                        raise ValueError(f"未対応の仕入先: {job_vendor!r}（メルカリ処理には流さない）")
-
-                    if job_kind == "fetch_active_ebay":
-                        if job_vendor == "ラクマ":
-                            fetched_pages, fetched_items = run_fetch_active_rakuma(payload, job_id)
-                        elif job_vendor == yahoo.VENDOR_NAME:
-                            fetched_pages, fetched_items = run_fetch_active_yahoo(payload, job_id)
-                        else:
-                            fetched_pages, fetched_items = run_fetch_active_ebay(page, start_page, payload, job_id)
-                    elif job_kind == "fetch_sold_ebay":
-                        if job_vendor == "ラクマ":
-                            fetched_pages, fetched_items = run_fetch_sold_rakuma(payload, job_id)
-                        elif job_vendor == yahoo.VENDOR_NAME:
-                            fetched_pages, fetched_items = run_fetch_sold_yahoo(payload, job_id)
-                        else:
-                            fetched_pages, fetched_items = run_fetch_sold_ebay(page, start_page, payload, job_id)
-                    else:
-                        raise ValueError(f"unknown job_kind: {job_kind}")
+                    fetched_pages, fetched_items = dispatch_job(job_kind, payload, page, start_page, job_id)
 
                     cur2 = conn.cursor()
                     now = now_jst()
@@ -1900,4 +2670,6 @@ def main():
                     return
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--manual-job":
+        sys.exit(run_manual_job(int(sys.argv[2])))
     main()

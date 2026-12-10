@@ -19,6 +19,27 @@ from apps.adapters.mercari_search import fetch_scrape_presets
 
 JOB_KIND = "fetch_sold_ebay"
 
+# fetch_sold のジョブを積まない仕入先（mst.vendors.vendor_code）。在庫取得の停止（is_scrape_stopped）とは別に、
+# 停止を解除しても常に除く。
+#   YS（Yahoo!ショッピング）: 売り切れ・取引中だけの一覧が無く、scrape_worker にも fetch_sold の処理が無い
+#   （ジョブが来るとエラーにする）。売れた商品は在庫確認で扱う設計（2026-12-07）。
+FETCH_SOLD_EXCLUDED_VENDOR_CODES = ("YS",)
+
+
+def exclude_vendors_without_sold(conn, presets):
+    """FETCH_SOLD_EXCLUDED_VENDOR_CODES の仕入先の preset を除く（他の仕入先の preset はそのまま・順序も変えない）。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT vendor_name FROM mst.vendors WHERE vendor_code IN "
+            f"({','.join('?' for _ in FETCH_SOLD_EXCLUDED_VENDOR_CODES)})",
+            *FETCH_SOLD_EXCLUDED_VENDOR_CODES,
+        )
+        excluded = {r[0] for r in cur.fetchall()}
+    kept = [p for p in presets if p["vendor_name"] not in excluded]
+    if len(kept) != len(presets):
+        print(f"[PRODUCER] fetch_sold を積まない仕入先 {sorted(excluded)}: {len(presets) - len(kept)} preset を除外")
+    return kept
+
 
 def insert_job(conn, job_kind: str, payload: dict):
     with conn.cursor() as cur:
@@ -38,7 +59,7 @@ def insert_job(conn, job_kind: str, payload: dict):
 def main():
     conn = get_sql_server_connection()
 
-    presets = fetch_scrape_presets(conn)
+    presets = exclude_vendors_without_sold(conn, fetch_scrape_presets(conn))
     print(f"[PRODUCER] presets={len(presets)}")
 
     count = 0
