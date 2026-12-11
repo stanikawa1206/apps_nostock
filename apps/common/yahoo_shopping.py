@@ -4,6 +4,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 MAX_DAYS = 7
+MAX_SKU_LENGTH = 50  # 暫定: 店IDを含む商品IDをそのままeBayのSKUに使用
 
 
 def jst_today():

@@ -365,6 +365,25 @@ class YsCategoryCollectTest(unittest.TestCase):
         self.assertEqual(incomplete, [(100, 100, 1600)])
         self.assertIn((100, 100, 1600), leaves)
 
+    def test_long_id_skipped_without_losing_other_items(self):
+        items = [ys_item("s", "a" * (n - 2)) for n in (50, 51, 101, 49)]
+        seen = {it["itemId"]: (it, 1) for it in items}
+        with mock.patch.object(sw, "ys_collect_category", return_value=(1, 4, seen, [], [])), \
+             mock.patch.object(sw, "ys_shared_shop_check", return_value=(sw.YS_SHOP_OK, "")), \
+             mock.patch("builtins.print") as log:
+            result = sw.ys_collect_category_items(None, 22701, 1, 20000, distributed=True)
+        self.assertEqual([r["vendor_item_id"] for r in result[3]], [items[0]["itemId"], items[3]["itemId"]])
+        self.assertEqual(result[4], {"商品ID50文字超": 2})
+        self.assertEqual(sum("[YS SKIP]" in str(c) for c in log.call_args_list), 2)
+
+    def test_saved_long_ids_not_published(self):
+        from apps.publish import publish_ebay as pe
+        for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL):
+            self.assertIn("t.vendor_name <> N'Yahoo!ショッピング' OR LEN(t.vendor_item_id) <= 50", sql)
+        with mock.patch.object(pe, "get_sql_server_connection") as connect:
+            self.assertEqual(pe.publish_one_sku("test", "s_" + "a" * 49), 2)
+            connect.assert_not_called()
+
     def test_genre_by_category_path(self):
         row, reason, _ = sw.ys_check_list_item(ys_item("s", "1"), "s", 22701, 5000, 20000)
         self.assertIsNone(reason)

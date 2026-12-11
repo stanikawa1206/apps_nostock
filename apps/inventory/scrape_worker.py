@@ -1774,6 +1774,8 @@ def ys_mark_excluded(conn, seen):
     """古い候補も止める。掲載中の在庫statusは触らず、残存確認に委ねる。"""
     blocked = []
     for iid, (item, _) in seen.items():
+        if len(iid) > ys.MAX_SKU_LENGTH:
+            continue
         count = ys.option_count(item)
         if count is not None and count > 1:
             blocked.append((iid, "NG(バリエーション商品)", f"一覧選択肢={count}"))
@@ -1807,6 +1809,8 @@ def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: in
     iid = it.get("itemId") or ""
     if not iid.startswith(seller_id + "_"):
         return None, "別ストアの商品", iid
+    if len(iid) > ys.MAX_SKU_LENGTH:
+        return None, f"商品ID{ys.MAX_SKU_LENGTH}文字超", f"{len(iid)}文字"
     price = it.get("price")
     if price is None or not (min_price <= int(price) <= max_price):
         return None, "価格範囲外", str(price)

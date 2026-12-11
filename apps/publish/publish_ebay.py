@@ -3942,6 +3942,7 @@ SELECT
 FROM dbo.fn_take_one_candidates_base(?) t
 -- 区分（Collectibles=1／非Collectibles=0）。区分ごとに目標・終了理由を持つので、指定の区分の候補だけを読む（2026-11-17）
 WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
+  AND (t.vendor_name <> N'Yahoo!ショッピング' OR LEN(t.vendor_item_id) <= {YS_MAX_SKU_LENGTH})
   AND NOT EXISTS (
       SELECT 1 FROM #ys_publish_attempted y
        WHERE t.vendor_name = N'Yahoo!ショッピング' AND y.vendor_item_id = t.vendor_item_id
@@ -4083,6 +4084,7 @@ LEFT JOIN (
 ) AS r ON 1 = 1;
 """
 # 障害中の判定は在庫管理と同じ条件（? = このワーカーの名前）。
+TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_MAX_SKU_LENGTH}", str(ys.MAX_SKU_LENGTH))
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
 
 
@@ -4724,6 +4726,9 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
     """戻り値: 0=完了（確認だけ・出品成功）、2=出品しない判定・前提の不一致、3=画像の利用権の入力なし、4=eBay側と不整合"""
     from apps.adapters import ebay_api
 
+    if len(sku) > ys.MAX_SKU_LENGTH:
+        print(f"[ONE_SKU][STOP] YS 商品ID{ys.MAX_SKU_LENGTH}文字超: {sku}")
+        return 2
     processing_by = f"{get_processing_by()}-one-sku"
     conn = get_sql_server_connection()
     locked = False
