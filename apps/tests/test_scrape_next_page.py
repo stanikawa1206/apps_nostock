@@ -564,10 +564,32 @@ class YsVariationLtTest(unittest.TestCase):
             self.assertTrue(api.sync_ys_offer_policy(*args, "10"))
             self.assertFalse(api.sync_ys_offer_policy(*args, "10"))
             self.assertTrue(api.sync_ys_offer_policy(*args, "5"))
+            del offer["availableQuantity"]
+            stock = {"quantity": 1, "allocationByFormat": {"fixedPrice": 1}}
+            inv = {"sku": "s_a", "availability": {"shipToLocationAvailability": stock}}
+            with mock.patch.object(api.requests, "get") as get:
+                get.return_value.status_code = 200
+                get.return_value.json.return_value = inv
+                for q, fixed, sku in [(0, 1, "s_a"), (1, 0, "s_a"), (1, 1, "other")]:
+                    stock["quantity"], stock["allocationByFormat"]["fixedPrice"], inv["sku"] = q, fixed, sku
+                    with self.assertRaises(RuntimeError):
+                        api.sync_ys_offer_policy(*args, "10")
+                inv["sku"] = "s_a"
+                get.return_value.status_code = 503
+                with self.assertRaises(RuntimeError):
+                    api.sync_ys_offer_policy(*args, "10")
+                get.return_value.status_code = 200
+                self.assertEqual(update.call_count, 2)
+                def put_inherited(token, offer_id, body):
+                    self.assertNotIn("availableQuantity", body)
+                    offer["listingPolicies"] = body["listingPolicies"]
+                    return True, {}
+                update.side_effect = put_inherited
+                self.assertTrue(api.sync_ys_offer_policy(*args, "10"))
             offer["listing"]["listingId"] = "22"
             with self.assertRaises(RuntimeError):
                 api.sync_ys_offer_policy(*args, "10")
-            self.assertEqual(update.call_count, 2)
+            self.assertEqual(update.call_count, 3)
             publish.assert_not_called()
 
 

@@ -1871,16 +1871,37 @@ def sync_ys_offer_policy(account, sku, listing_id, allowed_ids, target):
         raise RuntimeError("YS LT: 管理対象外の配送ポリシー")
     if old == target:
         return False
-    if not (policies.get("paymentPolicyId") and policies.get("returnPolicyId")
-            and offer.get("pricingSummary", {}).get("price") and offer.get("merchantLocationKey")
-            and offer.get("categoryId") and (offer.get("availableQuantity") or 0) > 0):
-        raise RuntimeError("YS LT: offer設定不足")
+    required = {k: policies.get(k) for k in ("paymentPolicyId", "returnPolicyId")}
+    required.update(categoryId=offer.get("categoryId"), merchantLocationKey=offer.get("merchantLocationKey"),
+                    price=(offer.get("pricingSummary") or {}).get("price"))
+    missing = [k for k, value in required.items() if not value]
+    if missing:
+        raise RuntimeError("YS LT: offer設定不足 " + ",".join(missing))
+    # getOffer は在庫レコードの数量を使う場合に availableQuantity を省略する。
+    # 数量を補って PUT すると販売可能数を変え得るため、確認だけ行い省略を維持。
+    qty = offer.get("availableQuantity")
+    if "availableQuantity" not in offer:
+        url = "https://api.ebay.com/sell/inventory/v1/inventory_item/" + quote(sku, safe="")
+        resp = requests.get(url, headers=_ebay_json_headers(token), timeout=30)
+        if resp.status_code != 200:
+            raise RuntimeError(f"YS LT: 在庫取得 HTTP {resp.status_code}")
+        inv = _safe_json(resp)
+        stock = (inv.get("availability") or {}).get("shipToLocationAvailability") or {}
+        qty = stock.get("quantity")
+        fixed = (stock.get("allocationByFormat") or {}).get("fixedPrice", qty)
+        if inv.get("sku") != sku or type(fixed) is not int or fixed <= 0:
+            raise RuntimeError("YS LT: SKU不一致または固定価格在庫なし")
+    if type(qty) is not int or qty <= 0:
+        raise RuntimeError("YS LT: 販売可能数量なし")
     # updateOffer は全置換。読み取り専用の項目を除き、価格・数量・他のポリシーを維持する。
     body = {k: v for k, v in offer.items() if k not in (
         "offerId", "listing", "status", "sku", "marketplaceId", "format", "listingId")}
     body["listingPolicies"] = dict(policies, fulfillmentPolicyId=target)
-    ok, _ = _inventory_put_offer(token, offer_id, body)
-    if not ok or str(current().get("listingPolicies", {}).get("fulfillmentPolicyId")) != target:
+    ok, result = _inventory_put_offer(token, offer_id, body)
+    if not ok:
+        code, msg = _extract_error(result)
+        raise RuntimeError(f"YS LT: updateOffer {code} {msg[:80]}")
+    if str(current().get("listingPolicies", {}).get("fulfillmentPolicyId")) != target:
         raise RuntimeError("YS LT: 配送ポリシー変更を確認できない")
     return True
 
