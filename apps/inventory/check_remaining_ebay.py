@@ -543,6 +543,8 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL
+                -- VPSで商品ページがHTTP 489になる間も、全体の残数にはYSを含める。
+                AND (v.vendor_name <> N'Yahoo!ショッピング' OR HOST_NAME() = N'MOUSE')
                 AND (
                     (ISNULL(v.remaining_check_by, N'') NOT IN ({RETRY_MARKS_SQL}) AND (
                         v.remaining_check_lock IS NULL
@@ -554,6 +556,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 )
             -- 後回しにした商品は、まだ取得していない商品が無くなってから取る
             ORDER BY CASE WHEN v.remaining_check_by IN ({RETRY_MARKS_SQL}) THEN 1 ELSE 0 END,
+                     CASE WHEN v.vendor_name = N'Yahoo!ショッピング' THEN 0 ELSE 1 END,
                      v.remaining_check_lock ASC
         )
         UPDATE v

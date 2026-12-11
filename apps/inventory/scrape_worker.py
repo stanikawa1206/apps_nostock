@@ -1720,6 +1720,9 @@ _ys_last_access = 0.0
 def ys_get(url: str) -> requests.Response:
     """公開 Web を1件取る（前回のアクセスから YS_WEB_INTERVAL_SEC 以上あける）。"""
     global _ys_last_access
+    # VPSのHTTP 489対策。カテゴリ一覧は分散し、店舗側の確認はmouseに限定する。
+    if url.startswith(YS_STORE_BASE + "/") and socket.gethostname().casefold() != "mouse":
+        raise requests.RequestException("YS店舗ページはmouseで確認")
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
