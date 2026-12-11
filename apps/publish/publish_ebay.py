@@ -1542,13 +1542,40 @@ def ys_item_url(sku: str) -> str:
     return f"{YS_STORE_BASE}/{seller_id}/{code}.html"
 
 
+# VPSごとに最初の489で当日分だけ停止。再起動しても同じ日付の印を参照する。
+_ys_489_day = None
+
+
+def _ys_pause_path(day):
+    return _PROJECT_ROOT / "logs" / f"ys_publish_489_{day.isoformat()}.flag"
+
+
+def ys_publish_paused():
+    if socket.gethostname().casefold() == "mouse":
+        return False
+    day = ys.jst_today()
+    return _ys_489_day == day or _ys_pause_path(day).is_file()
+
+
 def _ys_get(url: str) -> requests.Response:
-    global _ys_last_access
+    global _ys_last_access, _ys_489_day
+    if ys_publish_paused():
+        raise RuntimeError("YS HTTP 489 当日休止中")
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
     try:
-        return requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        if response.status_code == 489 and socket.gethostname().casefold() != "mouse":
+            _ys_489_day = ys.jst_today()
+            print(f"[YS 489] {socket.gethostname()} {_ys_489_day} YS出品を本日休止 {url}", flush=True)
+            try:
+                path = _ys_pause_path(_ys_489_day)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            except OSError as exc:
+                print(f"[YS 489] 休止の保存失敗（プロセス内のみ休止） {exc}", flush=True)
+        return response
     finally:
         _ys_last_access = time.time()
 
@@ -3923,6 +3950,13 @@ OPTION (MAXDOP 1);
 
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
+DECLARE @skip_ys BIT = 0;
+DECLARE @ys_paused INT = 0;
+IF @skip_ys = 1
+BEGIN
+    DELETE FROM @all WHERE vendor_name = N'Yahoo!ショッピング';
+    SET @ys_paused = @@ROWCOUNT;
+END
 DECLARE @rakuma_paused INT = 0;
 IF {PAUSED_EXISTS}
 BEGIN
@@ -4030,6 +4064,7 @@ SELECT vendor_item_id FROM @pick WHERE vendor_name = N'Yahoo!ショッピング'
 SELECT
     @cand_count AS cand_count,
     @rakuma_paused AS rakuma_paused_count,
+    @ys_paused AS ys_paused_count,
     r.vendor_item_id, r.vendor_name, r.price, r.shipping_region, r.shipping_days,
     r.preset, r.mode, r.default_brand_en, r.category_id_ebay, r.department, r.type_ebay,
     r.category_group, r.low_jpy_target, r.high_jpy_target, r.item_condition_id,
@@ -4063,6 +4098,9 @@ def smartwatch_take_params(account_name):
 
 
 # 候補が区分の中でラクマだけで、ラクマの障害中のため外した（枯渇ではない）ことを表す take_one_vendor_item の戻り値
+# 一時停止した候補のみ残る場合、全PC共通の EMPTY を書かずに別区分を処理する。
+TAKE_ONE_NO_YS_SQL = TAKE_ONE_SQL.replace("DECLARE @skip_ys BIT = 0;", "DECLARE @skip_ys BIT = 1;")
+TAKE_YS_PAUSED = "YS_PAUSED"
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
 
 
@@ -4088,7 +4126,8 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         t_start = time.time()
         try:
             with conn.cursor() as cur:
-                cur.execute(TAKE_ONE_SQL, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
+                sql = TAKE_ONE_NO_YS_SQL if ys_publish_paused() else TAKE_ONE_SQL
+                cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                                            *smartwatch_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))
                 row = cur.fetchone()
@@ -4110,6 +4149,9 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         cand_count = result.pop("cand_count")
         rakuma_paused_count = result.pop("rakuma_paused_count")
 
+        ys_paused_count = result.pop("ys_paused_count", 0)
+        if cand_count == 0 and ys_paused_count > 0:
+            return TAKE_YS_PAUSED
         if cand_count == 0 and rakuma_paused_count > 0:
             # 候補はラクマだけで、ラクマの障害中のため外した。枯渇ではないので、障害が明けてから取り直す
             # （EMPTY にすると、この区分はその日もう出品されない）。待つのは呼び出し側（その間はもう一方の区分を出品する）。
@@ -4196,7 +4238,7 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
         except BaseException:
             listing_class.release_class_slot(conn, slot)
             raise
-        if row is TAKE_RAKUMA_PAUSED:
+        if row is TAKE_RAKUMA_PAUSED or row is TAKE_YS_PAUSED:
             listing_class.release_class_slot(conn, slot)
             paused_until[c] = now + RAKUMA_PAUSED_WAIT_SEC
             continue

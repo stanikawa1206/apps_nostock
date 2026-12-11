@@ -449,6 +449,37 @@ class YsShopCheckTest(unittest.TestCase):
         self.assertEqual(got[0], sw.YS_SHOP_OK)
 
 
+class YsPublishPauseTest(unittest.TestCase):
+    def test_first_489_pauses_this_vps_until_next_jst_day(self):
+        from apps.publish import publish_ebay as pe
+        from datetime import date
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pe, "_PROJECT_ROOT", Path(tmp)), \
+             mock.patch.object(pe, "_ys_489_day", None), mock.patch.object(pe, "_ys_last_access", 0), \
+             mock.patch.object(pe.socket, "gethostname", return_value="vps") as host, \
+             mock.patch.object(pe.ys, "jst_today", return_value=date(2026, 12, 12)) as day, \
+             mock.patch.object(pe.requests, "get", return_value=mock.Mock(status_code=489)) as get:
+            self.assertFalse(pe.ys_publish_paused())
+            self.assertEqual(pe._ys_get("https://example.invalid/").status_code, 489)
+            pe._ys_489_day = None  # 再起動
+            self.assertTrue(pe.ys_publish_paused())
+            with self.assertRaises(RuntimeError):
+                pe._ys_get("https://example.invalid/")
+            get.assert_called_once()
+            conn = mock.MagicMock()
+            cur = conn.cursor.return_value.__enter__.return_value
+            cur.description = [(key,) for key in ("cand_count", "rakuma_paused_count", "ys_paused_count")]
+            cur.fetchone.return_value = (0, 0, 42)
+            self.assertIs(pe.take_one_vendor_item(conn, "川島", "vps", "川島"), pe.TAKE_YS_PAUSED)
+            self.assertIn("DECLARE @skip_ys BIT = 1;", cur.execute.call_args.args[0])
+            self.assertIn("DECLARE @skip_ys BIT = 0;", pe.TAKE_ONE_SQL)
+            host.return_value = "MOUSE"
+            self.assertFalse(pe.ys_publish_paused())
+            host.return_value = "vps"
+            day.return_value = date(2026, 12, 13)
+            self.assertFalse(pe.ys_publish_paused())
+
+
 class YsVariationLtTest(unittest.TestCase):
     def test_count_combinations_including_sold_out(self):
         item = ys_item("s", "1")
