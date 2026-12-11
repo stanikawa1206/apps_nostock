@@ -34,6 +34,7 @@ from apps.inventory.listing_price_range import listing_price_range
 from apps.adapters import search_api_block
 from apps.common.utils import compute_cost_range_jpy_from_usd_range
 from apps.adapters import yahoo_fleamarket as yahoo
+from apps.common import yahoo_shopping as ys
 from apps.adapters.rakuma_search import (
     rakuma_page_url,
     fetch_rakuma_search_html,
@@ -1694,9 +1695,9 @@ def run_fetch_sold_yahoo(payload: dict, job_id: int) -> Tuple[int, int]:
 # 2026-12-07 川島×スカーフメンズ×turuya783 で本番開始（定期の fetch_active が status=manual のジョブを
 #   scrape_worker --manual-job で直列に実行）。2026-12-08 から店を指定しないカテゴリー横断の検索
 #   （ys_collect_category_items。保存する店はインボイス登録あり・キャンセル率5%未満）。
-#   - 出品は出品候補の関数（dbo.fn_take_one_candidates_base）で YS を除いて止めている。
+#   - 複数選択肢は候補から除外。納期・選択肢の不明な商品は詳細で判定する。
 #   - fetch_sold は YS を積まない。check_remaining は check_remaining_ebay.check_ys_item_status。
-# 保存するのは、状態・送料・発送日数が既知の方針で確定できた商品だけ。それ以外は理由ごとに数えてログに残す。
+
 # =========================
 YS_VENDOR_NAME = "Yahoo!ショッピング"
 YS_VENDOR_CODE = "YS"
@@ -1705,7 +1706,7 @@ YS_WEB_INTERVAL_SEC = 3.5    # 公開 Web へのアクセスは3秒以上あけ�
 YS_PAGE_SIZE = 30            # ストア内検索の1ページの件数
 YS_RESULT_LIMIT = 1500       # ストア内検索は50ページ（1,500件）まで（51ページ目以降は50ページ目と同じ内容が返る）
 YS_SORT_PRICE_ASC = "2"      # 並び順を固定（ページをまたいだ重複・漏れを防ぐ）
-YS_LEAD_DAYS_MAX = 5         # 発送まで5日以内だけ（これより長いもの・日数を読めないものは保存しない）
+YS_LEAD_DAYS_MAX = ys.MAX_DAYS
 # 一覧の labels → item_condition_id（メルカリの 1〜6 と同じ意味。2026-12-05 に商品ページの usedCondition と13件一致）。
 # hasUsed0・中古の印なしは一覧で状態を確定しない（商品ページの usedCondition で照合する）。
 YS_USED_LABEL_CONDITIONS = (("hasUsed10", 2), ("hasUsed20", 3), ("hasUsed40", 4), ("hasUsed60", 5), ("hasUsed80", 6))
@@ -1713,9 +1714,6 @@ YS_PAGE_CONDITIONS = {"BrandNew": 1, "NearMint": 2, "Excellent": 3, "VeryGood": 
 YS_CONDITION_OK_MAX = 4      # 他の仕入先と同じ 1〜4（他は検索条件で 5・6 を除いている）
 # 在庫なし・取り寄せ・受注・受注生産・予約・発売前の印
 YS_UNAVAILABLE_LABELS = ("hasNoStock", "hasBackOrder", "hasOrder", "hasMadeToOrder", "hasReservation", "hasPreRelease")
-_YS_RANGE_DAYS_RE = re.compile(r"(\d+)\s*[〜~～\-]\s*(\d+)日以内に発送")
-_YS_WITHIN_DAYS_RE = re.compile(r"(\d+)日以内に発送")
-_YS_ARRIVAL_DATE_RE = re.compile(r"最短(\d{1,2})/(\d{1,2})(?:\([^)]*\))?お届け")
 _ys_last_access = 0.0
 
 
@@ -1763,40 +1761,39 @@ def ys_parse_search_page(html: str) -> Tuple[List[dict], Optional[int]]:
 
 
 def ys_shipping_days(texts: List[str], today=None) -> Tuple[Optional[int], str]:
-    """
-    一覧の配送の文言から発送までの日数（上限）。読めなければ (None, 理由)。
-    「最短明日お届け」はお届け（到着）の表示なので発送は1日以内として扱う。
-    「1〜2日で発送」のように「以内」が無い条件付きの表記などは、合意していないので読まない。
-    """
-    t = " / ".join(unicodedata.normalize("NFKC", x) for x in texts if x)
-    if not t:
-        return None, "発送日の表示なし"
-    if "発送日情報なし" in t:
-        return None, "発送日情報なし"
-    if any(w in t for w in ("入荷", "取り寄せ", "予約", "受注")):
-        return None, "取り寄せ・予約の表示"
-    if "最短今日お届け" in t or "最短本日お届け" in t:
-        return 0, t
-    if "最短明日お届け" in t:
-        return 1, t
-    m = _YS_ARRIVAL_DATE_RE.search(t)
-    if m:
-        # 「最短12/9お届け」（締め時刻を過ぎると明日ではなく日付の表示になる）。今日からお届け日までの日数を
-        # 発送までの日数の上限とみなす（「最短明日お届け」を1日とするのと同じ考え方）
-        today = (today or now_jst().date())
-        try:
-            arrival = today.replace(month=int(m.group(1)), day=int(m.group(2)))
-        except ValueError:
-            return None, "発送日数の表記が未対応"
-        if arrival < today:
-            arrival = arrival.replace(year=today.year + 1)
-        return (arrival - today).days, t
-    if "当日発送" in t:
-        return 0, t
-    m = _YS_RANGE_DAYS_RE.search(t) or _YS_WITHIN_DAYS_RE.search(t)
-    if m:
-        return int(m.groups()[-1]), t
-    return None, "発送日数の表記が未対応"
+    """一覧は到着日か、発送上限＋国内配送2日で仮判定。"""
+    text = " / ".join(unicodedata.normalize("NFKC", x) for x in texts if x)
+    days = ys.estimate_days(text, today)
+    return (days, text) if days is not None else (None, "納期未確定")
+
+
+def ys_mark_excluded(conn, seen):
+    """古い候補も止める。掲載中の在庫statusは触らず、残存確認に委ねる。"""
+    blocked = []
+    for iid, (item, _) in seen.items():
+        count = ys.option_count(item)
+        if count is not None and count > 1:
+            blocked.append((iid, "NG(バリエーション商品)", f"一覧選択肢={count}"))
+            continue
+        texts = [x.get("content") for x in (item.get("delivery") or {}).get("texts") or []]
+        days, _ = ys_shipping_days(texts)
+        if days is not None and days > YS_LEAD_DAYS_MAX:
+            blocked.append((iid, "配送条件NG", f"一覧到着見込={days}日"))
+    if not blocked:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE v SET 出品状況=b.reason, 出品状況詳細=b.detail
+            FROM trx.vendor_item v
+            JOIN OPENJSON(?) WITH (sku nvarchar(200) '$[0]', reason nvarchar(50) '$[1]',
+                                   detail nvarchar(100) '$[2]') b ON b.sku=v.vendor_item_id
+            WHERE v.vendor_name=? AND (ISNULL(v.出品状況,N'') IN (N'',N'NG(バリエーション商品)',N'配送条件NG')
+                  OR v.出品状況 IN (N'出品', N'保留(SKU確認)', N'保留(納期不明)'))
+              AND ISNULL(v.出品状況詳細,N'')<>b.detail
+              AND NOT EXISTS (SELECT 1 FROM trx.listings l WHERE l.vendor_name=v.vendor_name
+                  AND l.vendor_item_id=v.vendor_item_id AND l.is_deleted=0)
+        """, json.dumps(blocked, ensure_ascii=False), YS_VENDOR_NAME)
+    conn.commit()
 
 
 def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: int, max_price: int):
@@ -1824,11 +1821,16 @@ def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: in
         # 送料別の商品は送料を保存する列が無く、原価（商品価格＋送料）を決められないので今回は保存しない
         return None, "送料無料以外", f"freeCondition={it.get('freeCondition')} shippingCode={it.get('shippingCode')}"
     texts = [x.get("content") for x in ((it.get("delivery") or {}).get("texts") or [])]
+    count = ys.option_count(it)
+    if count is not None and count > 1:
+        return None, "複数選択肢", str(count)
     days, text = ys_shipping_days(texts)
     if days is None:
-        return None, text, " / ".join(t for t in texts if t)
-    if days > YS_LEAD_DAYS_MAX:
-        return None, f"発送{YS_LEAD_DAYS_MAX}日超", text
+        text = " / ".join(t for t in texts if t)
+        if any(k in text for k in ("入荷", "取り寄せ", "予約", "受注")):
+            return None, "取り寄せ・予約の表示", text
+    if days is not None and days > YS_LEAD_DAYS_MAX:
+        return None, f"到着{YS_LEAD_DAYS_MAX}日超", text
     condition = next((cid for key, cid in YS_USED_LABEL_CONDITIONS if labels.get(key)), None)
     return {
         "vendor_item_id": iid,
@@ -1836,6 +1838,8 @@ def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: in
         "price": int(price),
         "item_condition_id": condition,
         "shipping_days": text[:64],
+        "ys_lt": ys.handling_days(days),
+        "ys_count": count,
     }, None, ""
 
 
@@ -2125,6 +2129,8 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
     """
     pages, total, seen, _leaves, incomplete = ys_collect_category(
         category_id, min_price, max_price, job_id, distributed=distributed)
+    if conn is not None and not SIMULATE:
+        ys_mark_excluded(conn, seen)
     check_shop = ys_shared_shop_check if distributed else ys_shop_check
     candidates = {}
     shops: Dict[str, Tuple[str, str]] = {}
@@ -2196,21 +2202,29 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
             for r in kept:
                 r["seller_id"] = seller_id
 
-        item_ids = [r["vendor_item_id"] for r in kept]
-        existing_dates = get_vendor_item_dates_batch(conn, vendor_name, item_ids)
-        old_price_map = get_vendor_item_prices_batch(conn, vendor_name, item_ids)
-
-        # 価格変化: 出品中（trx.listings）の商品だけ既存の処理（eBay の価格更新・範囲外の終了）に渡す。
-        # YS は出品処理が未実装で出品は無いはずだが、出品の無い商品で eBay 側を触らないよう限定する。
-        listed = set()
-        if item_ids:
+        # 前回のLTが不明・変化・一覧の選択肢が不明なら、販売中で上書きせず
+        # check_remaining の詳細確認へ。SKUはJSONで渡してパラメータ上限を避ける。
+        listed = {}
+        if kept:
             with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT vendor_item_id FROM trx.listings WHERE is_deleted = 0 AND vendor_name = ? "
-                    f"AND vendor_item_id IN ({','.join('?' for _ in item_ids)})",
-                    vendor_name, *item_ids,
-                )
-                listed = {r[0] for r in cur.fetchall()}
+                cur.execute("""
+                    SELECT l.vendor_item_id, l.ys_handling_days
+                    FROM trx.listings l JOIN OPENJSON(?) j ON j.value=l.vendor_item_id
+                    WHERE l.is_deleted=0 AND l.vendor_name=?
+                """, json.dumps([r["vendor_item_id"] for r in kept], ensure_ascii=False), vendor_name)
+                listed = {v: lt for v, lt in cur.fetchall()}
+        before = len(kept)
+        kept = [r for r in kept if r["vendor_item_id"] not in listed or (
+            r.get("ys_lt") is not None and r["ys_lt"] == listed[r["vendor_item_id"]]
+            and r.get("ys_count") is not None)]
+        if before != len(kept):
+            print(f"[YS LT] 詳細確認へ {before-len(kept)}件", flush=True)
+        item_ids = [r["vendor_item_id"] for r in kept]
+        existing_dates, old_price_map = {}, {}
+        for start in range(0, len(item_ids), 1500):
+            batch = item_ids[start:start+1500]
+            existing_dates.update(get_vendor_item_dates_batch(conn, vendor_name, batch))
+            old_price_map.update(get_vendor_item_prices_batch(conn, vendor_name, batch))
         price_retry = {}
         cnt_changed = 0
         for r in kept:
@@ -2253,7 +2267,17 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
             with conn.cursor() as cur:
                 for r in kept:
                     cur.execute(
-                        "UPDATE trx.vendor_item SET seller_id = ?, shipping_days = ? WHERE vendor_name = ? AND vendor_item_id = ?",
+                        """UPDATE v SET seller_id = ?, shipping_days = ?,
+                               出品状況 = CASE WHEN reset_ng.ok=1 THEN NULL ELSE v.出品状況 END,
+                               出品状況詳細 = CASE WHEN reset_ng.ok=1 THEN NULL ELSE v.出品状況詳細 END
+                           FROM trx.vendor_item v
+                           CROSS APPLY (SELECT CASE WHEN
+                             (v.出品状況=N'NG(バリエーション商品)' AND
+                                (v.出品状況詳細=N'variants=1' OR v.出品状況詳細 LIKE N'一覧選択肢=%'))
+                             OR (v.出品状況=N'配送条件NG' AND
+                                (v.出品状況詳細 LIKE N'最短のお届けまで%5日以内だけ%' OR v.出品状況詳細 LIKE N'一覧到着見込=%'))
+                             THEN 1 ELSE 0 END AS ok) reset_ng
+                           WHERE v.vendor_name = ? AND v.vendor_item_id = ?""",
                         r["seller_id"], r["shipping_days"], vendor_name, r["vendor_item_id"],
                     )
             conn.commit()

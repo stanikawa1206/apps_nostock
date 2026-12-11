@@ -449,5 +449,127 @@ class YsShopCheckTest(unittest.TestCase):
         self.assertEqual(got[0], sw.YS_SHOP_OK)
 
 
+class YsVariationLtTest(unittest.TestCase):
+    def test_count_combinations_including_sold_out(self):
+        item = ys_item("s", "1")
+        self.assertIsNone(sw.ys.option_count(item))
+        item["quickView"] = {"isVariation": False, "stock": {"items": []}}
+        nodes = item["quickView"]["stock"]["items"]
+        self.assertEqual(sw.ys.option_count(item), 0)
+        nodes.append({"type": "黒", "items": [{"type": "M"}]})
+        self.assertEqual(sw.ys.option_count(item), 1)
+        nodes[0]["items"].append({"type": "L", "text": "売切れ"})
+        self.assertEqual(sw.ys.option_count(item), 2)
+        self.assertEqual(sw.ys_check_list_item(item, "s", 22701, 1, 20000)[1], "複数選択肢")
+        nodes.append({})
+        self.assertIsNone(sw.ys.option_count(item))
+
+    def test_single_sku_and_cross_page(self):
+        item = {"individualItemList": [], "applicablePrice": 39600}
+        self.assertFalse(sw.ys.variant_reason(item))
+        self.assertTrue(sw.ys.variant_reason(dict(item, multipleVariations={"axisCount": 2})))
+        sku = {"skuId": "90535-bkc", "price": None, "stock": {"quantity": 1, "isAvailable": True},
+               "image": {"isMainImage": True}}
+        item["individualItemList"] = [sku]
+        self.assertFalse(sw.ys.variant_reason(item))
+        self.assertTrue(sw.ys.variant_reason(dict(item, multipleVariations={"axisCount": 1})))
+        for change in ({"price": 45000}, {"stock": {"quantity": 0}}, {"image": {"isMainImage": False}},
+                       {"needsReload": True}, {"isPreOrder": True}):
+            self.assertTrue(sw.ys.variant_reason(dict(item, individualItemList=[dict(sku, **change)])))
+
+    def test_lt_bounds_and_dates(self):
+        from datetime import date
+        today = date(2026, 12, 11)
+        self.assertEqual([sw.ys.handling_days(n) for n in [None, -1, 0, 3, 4, 7, 8]],
+                         [None, None, 5, 5, 10, 10, None])
+        for text, expected in [("1日以内に発送", 3), ("1〜3日以内に発送", 5),
+                               ("3〜5日以内に発送", 7), ("7日以内に発送", 9),
+                               ("1〜3日以内に発送（休業日を除く）", 7),
+                               ("24時までの注文で12/16〜12/18の間に発送予定", 9),
+                               ("最短12/17お届け", 6), ("発送日情報なし", None)]:
+            self.assertEqual(sw.ys.estimate_days(text, today), expected, text)
+        self.assertEqual(sw.ys.estimate_days("最短1/2お届け", date(2026, 12, 31)), 2)
+        delivery = {"methodList": [{"shortestDate": "20261217"}], "messageText": "1日以内に発送"}
+        self.assertEqual(sw.ys.detail_days({"delivery": delivery}, today)[0], 6)
+        delivery["methodList"][0]["shortestDate"] = "20260231"
+        self.assertIsNone(sw.ys.detail_days({"delivery": delivery}, today)[0])
+
+    def test_remaining_only_ends_confirmed_long_delivery(self):
+        stdout, stderr = sys.stdout, sys.stderr
+        with mock.patch.dict(os.environ, {"NOSTOCK_LOG_DIR": _TMP.name}):
+            from apps.inventory import check_remaining_ebay as cr
+        if sys.stdout is not stdout:
+            sys.stdout, sys.stderr = stdout, stderr
+            cr._log_file.close()
+        row = dict(vendor_item_id="shop_1", vendor_name=cr.YS_VENDOR_NAME, account="test",
+                   listing_id="12", has_preset=True, preset="長財布menYS")
+        def invoke(days, marker=None):
+            def status(url, *, detail):
+                detail.update(days=days, lt=sw.ys.handling_days(days), text="test")
+                return ("販売中", 10000) if days is not None else ("判定不可", None)
+            with mock.patch.object(cr, "check_ys_item_status", side_effect=status), \
+                 mock.patch.object(cr, "sync_ys_lt") as sync, \
+                 mock.patch.object(cr, "handle_listing_delete") as end, \
+                 mock.patch.object(cr, "handle_listing_price_update") as price, \
+                 mock.patch.object(cr, "get_vendor_item_price", return_value=10000), \
+                 mock.patch.object(cr, "update_vendor_item_price_and_status"), \
+                 mock.patch.object(cr, "ops_stats") as stats, mock.patch("builtins.print"):
+                stats.take_pending.return_value = ("", 0)
+                conn = mock.MagicMock()
+                cr.process_status_and_sync(conn, mock.Mock(), None,
+                    dict(row, retry_pass=bool(marker), retry_reason=marker), "test")
+                price.assert_not_called()
+                return sync, end, conn
+        for days, marker in [(8, None), (8, cr.YS_WAIT_404), (8, cr.RETRY_WAIT_MARK), (None, cr.YS_WAIT_LT)]:
+            sync, end, conn = invoke(days, marker)
+            end.assert_not_called()
+            sync.assert_not_called()
+            if marker is None:
+                self.assertEqual(conn.cursor.return_value.__enter__.return_value.execute.call_args.args[1][0],
+                                 cr.YS_WAIT_LT)
+        sync, end, _ = invoke(8, cr.YS_WAIT_LT)
+        self.assertEqual(end.call_args.args[-1], "納期超過")
+        sync.assert_not_called()
+        for days, lt in [(3, 5), (4, 10), (7, 10)]:
+            sync, end, _ = invoke(days, cr.YS_WAIT_LT)
+            end.assert_not_called()
+            self.assertEqual(sync.call_args.args[-1], lt)
+
+    def test_policy_pair(self):
+        policies = {"fulfillment_policy_id": "123", "ys_lt10_policy_id": "456"}
+        self.assertEqual(sw.ys.policy_id(policies, 5), "123")
+        self.assertEqual(sw.ys.policy_id(policies, 10), "456")
+        with self.assertRaises(ValueError):
+            sw.ys.policy_id({"fulfillment_policy_id": "123"}, 10)
+
+    def test_offer_update_guard_and_preservation(self):
+        from apps.adapters import ebay_api as api
+        offer = {"offerId": "1", "sku": "s_a", "marketplaceId": "EBAY_US", "format": "FIXED_PRICE",
+                 "listing": {"listingStatus": "ACTIVE", "listingId": "11"}, "status": "PUBLISHED",
+                 "listingPolicies": {"fulfillmentPolicyId": "5", "paymentPolicyId": "22", "returnPolicyId": "33"},
+                 "availableQuantity": 1, "categoryId": "3", "merchantLocationKey": "Default",
+                 "pricingSummary": {"price": {"value": "123.00", "currency": "USD"}}}
+        def put(token, offer_id, body):
+            self.assertEqual(body["listingPolicies"]["paymentPolicyId"], "22")
+            self.assertEqual(body["pricingSummary"], offer["pricingSummary"])
+            self.assertEqual(body["availableQuantity"], 1)
+            offer["listingPolicies"] = body["listingPolicies"]
+            return True, {}
+        with mock.patch.object(api, "get_access_token_new", return_value="token"), \
+             mock.patch.object(api, "_inventory_find_offer_by_sku", return_value={"kind": "found", "offer_id": "1"}), \
+             mock.patch.object(api, "_inventory_get_offer", return_value=offer), \
+             mock.patch.object(api, "_inventory_put_offer", side_effect=put) as update, \
+             mock.patch.object(api, "_inventory_publish_offer") as publish:
+            args = ("a", "s_a", "11", {"5", "10"})
+            self.assertTrue(api.sync_ys_offer_policy(*args, "10"))
+            self.assertFalse(api.sync_ys_offer_policy(*args, "10"))
+            self.assertTrue(api.sync_ys_offer_policy(*args, "5"))
+            offer["listing"]["listingId"] = "22"
+            with self.assertRaises(RuntimeError):
+                api.sync_ys_offer_policy(*args, "10")
+            self.assertEqual(update.call_count, 2)
+            publish.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

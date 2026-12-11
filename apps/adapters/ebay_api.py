@@ -1844,6 +1844,47 @@ def _inventory_put_offer(token: str, offer_id: str, body: dict) -> tuple[bool, d
     r = requests.put(url, headers=_ebay_json_headers(token), json=body, timeout=45)
     return (r.status_code < 400), _safe_json(r)
 
+def sync_ys_offer_policy(account, sku, listing_id, allowed_ids, target):
+    """同一SKU・出品IDの公開中offerだけを更新する。再公開はしない。"""
+    token = get_access_token_new(account)
+    if not token:
+        raise RuntimeError("YS LT: 認証不可")
+    found = _inventory_find_offer_by_sku(token, sku)
+    offer_id = found.get("offer_id")
+    if found.get("kind") != "found" or not offer_id:
+        raise RuntimeError("YS LT: offer取得不可")
+
+    def current():
+        data = _inventory_get_offer(token, offer_id) or {}
+        listing = data.get("listing") or {}
+        if (data.get("sku") != sku or str(data.get("offerId")) != str(offer_id)
+                or data.get("marketplaceId") != "EBAY_US" or data.get("format") != "FIXED_PRICE"
+                or data.get("status") != "PUBLISHED" or listing.get("listingStatus") != "ACTIVE"
+                or not listing_id or str(listing.get("listingId")) != str(listing_id)):
+            raise RuntimeError("YS LT: 公開状態または出品ID不一致")
+        return data
+
+    offer = current()
+    policies = offer.get("listingPolicies") or {}
+    old = str(policies.get("fulfillmentPolicyId") or "")
+    if old not in allowed_ids or target not in allowed_ids:
+        raise RuntimeError("YS LT: 管理対象外の配送ポリシー")
+    if old == target:
+        return False
+    if not (policies.get("paymentPolicyId") and policies.get("returnPolicyId")
+            and offer.get("pricingSummary", {}).get("price") and offer.get("merchantLocationKey")
+            and offer.get("categoryId") and (offer.get("availableQuantity") or 0) > 0):
+        raise RuntimeError("YS LT: offer設定不足")
+    # updateOffer は全置換。読み取り専用の項目を除き、価格・数量・他のポリシーを維持する。
+    body = {k: v for k, v in offer.items() if k not in (
+        "offerId", "listing", "status", "sku", "marketplaceId", "format", "listingId")}
+    body["listingPolicies"] = dict(policies, fulfillmentPolicyId=target)
+    ok, _ = _inventory_put_offer(token, offer_id, body)
+    if not ok or str(current().get("listingPolicies", {}).get("fulfillmentPolicyId")) != target:
+        raise RuntimeError("YS LT: 配送ポリシー変更を確認できない")
+    return True
+
+
 def _inventory_publish_offer(token: str, offer_id: str) -> tuple[bool, dict]:
 
     url = f"https://api.ebay.com/sell/inventory/v1/offer/{offer_id}/publish/"

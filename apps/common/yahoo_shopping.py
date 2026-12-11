@@ -1,0 +1,153 @@
+"""Yahoo!ショッピングの一覧・出品・在庫確認で共用する判定。外部アクセスなし。"""
+import re
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+
+MAX_DAYS = 7
+
+
+def jst_today():
+    return datetime.now(timezone(timedelta(hours=9))).date()
+
+
+def handling_days(days):
+    if days is None or not 0 <= days <= MAX_DAYS:
+        return None
+    return 5 if days <= 3 else 10
+
+
+def option_count(item):
+    """色×サイズは末端の組み合わせを数える。売切れの選択肢も数に含む。"""
+    quick = item.get("quickView")
+    stock = quick.get("stock") if isinstance(quick, dict) else None
+
+    def count(nodes):
+        if not isinstance(nodes, list):
+            return None
+        total = 0
+        for node in nodes:
+            if not isinstance(node, dict) or not node.get("type"):
+                return None
+            children = node.get("items", [])
+            n = count(children)
+            if n is None:
+                return None
+            total += n or 1
+        return total
+
+    n = count(stock.get("items")) if isinstance(stock, dict) else None
+    if n in (0, 1) and quick.get("isVariation") is True:
+        return None  # 矛盾は詳細判定へ
+    return n
+
+
+def variant_reason(item):
+    """空文字は単品。別URLの柄・色の切替はSKU数にかかわらず除外する。"""
+    if item.get("multipleVariations"):
+        return "別ページの選択肢あり"
+    variants = item.get("individualItemList")
+    if not isinstance(variants, list):
+        return "SKU一覧不明"
+    if not variants:
+        return ""
+    if len(variants) > 1:
+        return "複数SKU"
+    sku = variants[0]
+    if not isinstance(sku, dict) or not sku.get("skuId"):
+        return "SKU不明"
+    stock = sku.get("stock") or {}
+    delivery = sku.get("delivery") or {}
+    if (stock.get("isAvailable") is not True or stock.get("isReserveOverdraft")
+            or not isinstance(stock.get("quantity"), int) or stock["quantity"] <= 0
+            or sku.get("isPreOrder") or sku.get("needsReload") or delivery.get("isBackOrder")
+            or delivery.get("shippingType") not in (None, "InStock")):
+        return "SKU在庫・配送未確定"
+    if not item.get("applicablePrice") or sku.get("price") not in (None, item["applicablePrice"]):
+        return "SKU価格不一致"
+    image = sku.get("image") or {}
+    if image.get("isMainImage") is not True:
+        return "SKU画像不一致"
+    return ""
+
+
+def _days_until(today, month, day):
+    try:
+        d = date(today.year, int(month), int(day))
+        if d < today:
+            if today.month != 12 or d.month != 1:
+                return None
+            d = d.replace(year=today.year + 1)
+        return (d - today).days
+    except ValueError:
+        return None
+
+
+def estimate_days(text, today=None, holidays=None):
+    """到着は暦日。発送だけなら最も遅い発送日＋国内配送2日。"""
+    today = today or jst_today()
+    text = unicodedata.normalize("NFKC", text or "")
+    if not text or any(k in text for k in ("入荷", "取り寄せ", "予約", "受注", "発送日情報なし")):
+        return None
+    if re.search(r"最短(?:今日|本日).*?お届け", text):
+        return 0
+    if re.search(r"最短明日.*?お届け", text):
+        return 1
+    arrival = re.search(r"最短\s*(\d{1,2})/(\d{1,2})(?:\([^)]*\))?\s*お届け", text)
+    if arrival:
+        return _days_until(today, *arrival.groups())
+    dated = re.search(r"(\d{1,2})/(\d{1,2})(?:\([^)]*\))?(?:の間に|に)発送", text)
+    if dated:
+        days = _days_until(today, *dated.groups())
+        return None if days is None else days + 2
+    match = re.search(r"(\d+)\s*(?:営業)?日以内に発送", text)
+    if not match and "当日発送" not in text:
+        return None
+    days = int(match[1]) if match else 0
+    if "休業日を除く" not in text and "営業日" not in text:
+        return days + 2
+    # YS の holidayList は1970-01-01からの日数。カレンダーがない一覧は土日で概算。
+    elapsed = 0
+    while days and elapsed <= MAX_DAYS:
+        elapsed += 1
+        d = today + timedelta(days=elapsed)
+        closed = d.weekday() >= 5 if holidays is None else (d - date(1970, 1, 1)).days in holidays
+        if not closed:
+            days -= 1
+    return elapsed + 2
+
+
+def detail_days(item, today=None):
+    today = today or jst_today()
+    delivery = item.get("delivery") or {}
+    dates = []
+    for method in delivery.get("methodList") or []:
+        value = str(method.get("shortestDate") or "")
+        if not value:
+            continue
+        if not re.fullmatch(r"\d{8}", value):
+            return None, "到着日形式不明"
+        try:
+            arrival = datetime.strptime(value, "%Y%m%d").date()
+        except ValueError:
+            return None, "到着日不正"
+        if arrival < today or arrival > today + timedelta(days=365):
+            return None, "到着日要再確認"
+        dates.append(arrival)
+    if dates:
+        d = min(dates)
+        return (d - today).days, f"最短{d.month}/{d.day}お届け"
+    text = delivery.get("messageText") or ""
+    holidays = delivery.get("holidayList")
+    days = estimate_days(text, today, holidays)
+    if ("休業日を除く" in text or "営業日" in text) and not isinstance(holidays, list):
+        days = None
+    return days, text[:64]
+
+
+def policy_id(policies, lt):
+    if lt not in (5, 10):
+        raise ValueError("YSの納期が未確定")
+    ids = [str(policies.get(n) or "").strip() for n in ("fulfillment_policy_id", "ys_lt10_policy_id")]
+    if not all(x.isdecimal() and int(x) > 0 for x in ids) or ids[0] == ids[1]:
+        raise ValueError("YS用LT5・LT10のポリシーIDが未設定または重複")
+    return ids[0] if lt == 5 else ids[1]

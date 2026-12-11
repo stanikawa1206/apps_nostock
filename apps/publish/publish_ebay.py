@@ -78,6 +78,7 @@ from apps.adapters import rakuma_outage
 from apps.common import policy_event
 from apps.adapters.rakuma_outage import RakumaHttpError
 from apps.adapters import yahoo_fleamarket as yahoo
+from apps.common import yahoo_shopping as ys
 from apps.publish import listing_class
 from apps.publish.listing_images import select_listing_images, upload_upscaled_image
 from apps.publish.material_check import (
@@ -714,7 +715,7 @@ def _is_db_connection_error(e: Exception) -> bool:
 
 
 def record_ebay_listing(listing_id: str, account_name: str, vendor_item_id: str, vendor_name: str,
-                        start_price: float, is_collectibles=None):
+                        start_price: float, is_collectibles=None, ys_lt=None):
     """
     出品成功時の trx.listings 登録と、商品の区分の月間無料出品残数(listing_left / listing_left_collectibles)の減算、
     区分の当日の出品数が目標(post_target / post_target_collectibles)に達した場合の区分の終了理由
@@ -753,10 +754,10 @@ def record_ebay_listing(listing_id: str, account_name: str, vendor_item_id: str,
                     return
                 cur.execute("""
 INSERT INTO [trx].[listings]
-    ([listing_id], [start_time], [account], [vendor_item_id], [vendor_name], [start_price], [is_deleted])
+    ([listing_id], [start_time], [account], [vendor_item_id], [vendor_name], [start_price], [is_deleted], [ys_handling_days])
 VALUES
-    (?, SYSDATETIME(), ?, ?, ?, ?, 0);
-""", (listing_id, account_name, vendor_item_id, vendor_name, start_price))
+    (?, SYSDATETIME(), ?, ?, ?, ?, 0, ?);
+""", (listing_id, account_name, vendor_item_id, vendor_name, start_price, ys_lt))
                 # 月間無料出品残数は商品の区分（Collectibles／非Collectibles）の列から1件減らす
                 cls = listing_class.class_of(is_collectibles)
                 left_col = listing_class.LEFT_COL[cls]
@@ -1507,12 +1508,12 @@ def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, cod
 # Yahoo!ショッピング（YS）: 商品ページの詳細（2026-12-07。川島×スカーフメンズ×turuya783 の試験）
 # 公開の商品ページ（__NEXT_DATA__）を requests で1回読む（Yahoo! の API は使わない。アクセスは3秒以上あける）。
 # 在庫取得（scrape_worker.run_fetch_active_yahoo_shopping）が保存した商品を、出品の直前に確かめる。
-# 通常の候補（fn_take_one_candidates_base）には YS を出さないので、今は publish_one_sku（--one-sku）からだけ通る。
+# 定期出品・単品出品とも同じSKU判定・納期判定を使用する。
 # =====================================================================
 YS_VENDOR_NAME = "Yahoo!ショッピング"
 YS_STORE_BASE = "https://store.shopping.yahoo.co.jp"
 YS_WEB_INTERVAL_SEC = 3.5     # 公開 Web へのアクセスは3秒以上あける
-YS_LEAD_DAYS_MAX = 5          # 在庫取得と同じ（最短のお届け日まで5日以内。2026-12-07 ユーザー確認待ちの規則）
+YS_LEAD_DAYS_MAX = ys.MAX_DAYS
 YS_CONDITION_OK_MAX = 4       # 在庫取得と同じ 1〜4
 # 商品ページの usedCondition → item_condition_id（scrape_worker.YS_PAGE_CONDITIONS と同じ）
 YS_PAGE_CONDITIONS = {"BrandNew": 1, "NearMint": 2, "Excellent": 3, "VeryGood": 4, "Good": 5, "Normal": 6}
@@ -1605,13 +1606,8 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
         raise Exception("no valid images (all <500px or error)")
 
     delivery = it.get("delivery") or {}
-    methods = delivery.get("methodList") or []
-    shortest = min((str(x.get("shortestDate") or "") for x in methods if x.get("shortestDate")), default="")
-    lead_days, shipping_days = None, None
-    if re.fullmatch(r"\d{8}", shortest):
-        d = datetime.strptime(shortest, "%Y%m%d").date()
-        lead_days = (d - (today or datetime.now().date())).days
-        shipping_days = f"最短{d.month}/{d.day}お届け"   # 在庫取得（一覧）と同じ表記
+    lead_days, shipping_days = ys.detail_days(it, today)
+    variant_reason = ys.variant_reason(it)
     postage = pp.get("postage") or {}
     genre_ids = [int(x.get("id")) for x in ((it.get("genreCategory") or {}).get("categoryPathsIgnoreShopping") or [])
                  if str(x.get("id") or "").isdigit()]
@@ -1646,7 +1642,9 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
         "description_en": "",
         "item_attributes": [],
         "item_condition_id": condition,
-        "is_variant": bool(it.get("individualItemList") or it.get("multipleVariations")),
+        "is_variant": bool(variant_reason),
+        "ys_variant_reason": variant_reason,
+        "ys_lt": ys.handling_days(lead_days),
         "variants": it.get("individualItemList") or [],
         # vendor_page は int 列（一覧のページ番号）なので URL を入れない（2026-12-07 の出品記録で 22018 になった）
         "vendor_page": None,
@@ -1676,8 +1674,10 @@ def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Opti
     if not rec.get("ys_postage_free"):
         return "配送条件NG", f"送料無料でない: {rec.get('ys_postage')}"
     days = rec.get("ys_lead_days")
-    if days is None or days > YS_LEAD_DAYS_MAX:
-        return "配送条件NG", f"最短のお届けまで{days}日（{YS_LEAD_DAYS_MAX}日以内だけ）: {rec.get('shipping_days')}"
+    if days is None:
+        return "保留(納期不明)", "商品ページの到着日・発送上限を確認できない"
+    if days > YS_LEAD_DAYS_MAX:
+        return "配送条件NG", f"到着見込{days}日（{YS_LEAD_DAYS_MAX}日以内だけ）: {rec.get('shipping_days')}"
     if (department or "") == "Men" and YS_MENS_GENRE_ID not in (rec.get("ys_genre_ids") or []):
         return "NG(カテゴリー不一致)", f"メンズのプリセットだがジャンルがメンズファッションでない: {rec.get('ys_genre_ids')}"
     return None
@@ -1880,6 +1880,11 @@ def heavy_check_detail(
         variants = rec.get("variants", [])
         rec["listing_head"] = "NG(バリエーション商品)"
         rec["listing_detail"] = f"variants={len(variants)}"
+        if vendor_name == YS_VENDOR_NAME:
+            reason = rec["ys_variant_reason"]
+            rec["listing_detail"] += f" {reason}"
+            if reason not in ("複数SKU", "別ページの選択肢あり"):
+                rec["listing_head"] = "保留(SKU確認)"
         upsert_vendor_item(conn, rec)
         writes_since_commit += 1
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
@@ -3267,6 +3272,13 @@ def post_to_ebay(
                 _smartwatch and _smartwatch.get("fcc_id") and watch_check.smartwatch_applies(acct)):
             # 確認済みの FCC ID 無しで 178893 に出品しない（eBay を呼ばずに「出品失敗(未分類)」として記録される）
             raise ValueError(f"178893 に確認済みの FCC ID が無い（出品しない）: acct={acct} SKU={sku}")
+        policies = acct_policies_map[acct]
+        if vendor_name == YS_VENDOR_NAME:
+            # 共通の辞書を書き換えると、次の他仕入先にもLT10が適用されてしまう。
+            lt = rec.get("ys_lt")
+            policy = ys.policy_id(policies, lt)
+            policies = dict(policies, fulfillment_policy_id=policy)
+            print(f"[YS LT] account={acct} sku={sku} days={rec['ys_lead_days']} LT={lt} policy={policy}")
         pic_urls = build_pic_urls(
             rec=rec,
             sku=sku,
@@ -3333,7 +3345,7 @@ def post_to_ebay(
 
             print(f"[INFO] C:Game={payload['C:Game']!r} (category_group={category_group!r})")
 
-        return post_one_item(payload, acct, acct_policies_map[acct])
+        return post_one_item(payload, acct, policies)
 
     # 1回目（現モード）
     _model_jp = (_camera_models or {}).get("model_jp") or None
@@ -3345,7 +3357,7 @@ def post_to_ebay(
         if item_id_ebay:
             print(f"✅ 出品成功: acct={acct} SKU={sku} listing_id={item_id_ebay}")
             # trx.listings 登録・残数減算・close_reason(DONE) は record_ebay_listing 内で1トランザクション
-            record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles)
+            record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles, rec.get("ys_lt"))
 
             conn.commit()
 
@@ -3460,7 +3472,7 @@ def post_to_ebay(
                 item_id_ebay = _attempt_post(image_mode, model_name=_model_us)
                 if item_id_ebay:
                     print(f"✅ 出品成功(model_us retry): acct={acct} SKU={sku} listing_id={item_id_ebay}")
-                    record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles)
+                    record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles, rec.get("ys_lt"))
                     conn.commit()
                     rec["processing_by"] = None
                     rec["processing_at"] = None
@@ -3531,7 +3543,7 @@ def post_to_ebay(
                 if item_id_ebay:
                     print(f"✅ 出品成功(CDN retry): acct={acct} SKU={sku} listing_id={item_id_ebay}")
                     # 以前はこの経路だけ残数を減算していなかった
-                    record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles)
+                    record_ebay_listing(item_id_ebay, acct, sku, vendor_name, start_price_usd, is_collectibles, rec.get("ys_lt"))
 
                     rec["processing_by"] = None
                     rec["processing_at"] = None
@@ -4343,7 +4355,8 @@ def main():
                 acct_policies_map = {}
                 with conn.cursor() as cur:
                     cur.execute("""
-                        SELECT fulfillment_policy_id, payment_policy_id, return_policy_id
+                        SELECT fulfillment_policy_id, payment_policy_id, return_policy_id,
+                               ys_lt10_policy_id
                         FROM mst.ebay_accounts WHERE account = ?
                     """, (acct.account,))
                     row = cur.fetchone()
@@ -4356,6 +4369,7 @@ def main():
                         "fulfillment_policy_id": str(row[0]),
                         "payment_policy_id": str(row[1]),
                         "return_policy_id": str(row[2]),
+                        "ys_lt10_policy_id": row[3],
                         "merchant_location_key": "Default",
                     }
 
@@ -4677,7 +4691,8 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
 
         acct = _one_sku_row(conn, """
             SELECT account, preset_group, close_reason, close_reason_collectibles,
-                   fulfillment_policy_id, payment_policy_id, return_policy_id
+                   fulfillment_policy_id, payment_policy_id, return_policy_id,
+                   ys_lt10_policy_id
               FROM mst.ebay_accounts WHERE account = ?""", account)
         if not acct:
             print(f"[ONE_SKU][STOP] mst.ebay_accounts に {account} がない")
@@ -4796,6 +4811,7 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
         policies = {
             account: {
                 "fulfillment_policy_id": str(acct["fulfillment_policy_id"]),
+                "ys_lt10_policy_id": acct["ys_lt10_policy_id"],
                 "payment_policy_id": str(acct["payment_policy_id"]),
                 "return_policy_id": str(acct["return_policy_id"]),
                 "merchant_location_key": "Default",

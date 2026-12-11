@@ -90,6 +90,7 @@ from apps.common.utils import get_sql_server_connection, compute_start_price_usd
 from apps.common.process_watchdog import kill_own_descendants, playwright_driver_monitor, start_watchdog
 from apps.adapters.rakuma_item_status import check_rakuma_item_status, RakumaItemUnavailableError, RakumaHttpError
 from apps.adapters import yahoo_fleamarket as yahoo
+from apps.common import yahoo_shopping as ys
 
 # 1回の繰り返し（10件ごとのブラウザ再起動・対象取得・1商品の処理）の上限秒数。これを超えたら
 # 子孫を kill して exit 2 で自己終了し、check_remaining_ebay.sh がこの実行だけを片付けて再起動する。
@@ -106,6 +107,10 @@ CHECK_ITEM_WATCHDOG_TIMEOUT_SEC = 10 * 60
 # 2回目も判定不可の時だけ、従来どおり status='判定不可'（出品維持）にして異常明細に記録する。
 # 印は reset_remaining_flags（サイクルの開始）が remaining_check_by ごと消す。
 RETRY_WAIT_MARK = "retry_wait"
+YS_WAIT_LT = "retry_ys_lt"
+YS_WAIT_404 = "retry_ys_404"
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404)
+RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
 # 広範囲な障害の監視（ops_alerts）の失敗には数える（全面停止の時に、後回しの再取得を待たずに気付くため）。
@@ -297,7 +302,7 @@ def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
     return "判定不可", None
 
 
-def check_ys_item_status(url: str) -> tuple[Status, Optional[int]]:
+def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int]]:
     """
     (status, price_jpy)。
     売り切れは、実測で確かめた在庫なしの表示（stock.isAvailable=false かつ stock.quantity=0）の時だけ。
@@ -352,6 +357,13 @@ def check_ys_item_status(url: str) -> tuple[Status, Optional[int]]:
             and not it.get("isNormalPurchaseDisable")
             and delivery.get("shippingType") == "InStock" and delivery.get("isBackOrder") is False
             and isinstance(price, int) and price > 0):
+        if detail is not None:
+            days, text = ys.detail_days(it)
+            detail.update(days=days, text=text, lt=ys.handling_days(days))
+            if days is None:
+                return _ys_hold(url, "納期不明")
+            if days <= ys.MAX_DAYS and ys.variant_reason(it):
+                return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
     ops_stats.note_cause("YS 在庫品か確定できない")
     return "判定不可", None
@@ -532,16 +544,16 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL
                 AND (
-                    (ISNULL(v.remaining_check_by, N'') <> N'{RETRY_WAIT_MARK}' AND (
+                    (ISNULL(v.remaining_check_by, N'') NOT IN ({RETRY_MARKS_SQL}) AND (
                         v.remaining_check_lock IS NULL
                         OR v.remaining_check_lock < DATEADD(MINUTE, -5, SYSDATETIME())
                     ))
                     -- 判定不可で後回しにした商品は、最後の失敗から RETRY_WAIT_SEC 秒たってから
-                    OR (v.remaining_check_by = N'{RETRY_WAIT_MARK}'
+                    OR (v.remaining_check_by IN ({RETRY_MARKS_SQL})
                         AND v.remaining_check_lock < DATEADD(SECOND, -{RETRY_WAIT_SEC}, SYSDATETIME()))
                 )
             -- 後回しにした商品は、まだ取得していない商品が無くなってから取る
-            ORDER BY CASE WHEN v.remaining_check_by = N'{RETRY_WAIT_MARK}' THEN 1 ELSE 0 END,
+            ORDER BY CASE WHEN v.remaining_check_by IN ({RETRY_MARKS_SQL}) THEN 1 ELSE 0 END,
                      v.remaining_check_lock ASC
         )
         UPDATE v
@@ -587,7 +599,8 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
             "high_usd_target": float(row[7]) if has_preset else None,
             "has_preset": has_preset,
             # True = 判定不可で後回しにした商品の再取得（2回目）。2回目も判定不可なら status='判定不可' にする
-            "retry_pass": row[9] == RETRY_WAIT_MARK,
+            "retry_pass": row[9] in RETRY_MARKS,
+            "retry_reason": row[9],
         })
 
     return result
@@ -732,6 +745,33 @@ def _proc_name(p) -> str:
     except Exception:
         return f"pid={p.pid}"
 
+def sync_ys_lt(conn, row, lt):
+    """現在もDBとeBayの両方で同一出品かを確認し、成功時だけLTを記録。"""
+    from apps.adapters.ebay_api import sync_ys_offer_policy
+    account, sku, lid = row["account"], row["vendor_item_id"], row["listing_id"]
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT a.fulfillment_policy_id, a.ys_lt10_policy_id, l.ys_handling_days
+            FROM trx.listings l JOIN mst.ebay_accounts a ON a.account=l.account
+            WHERE l.listing_id=? AND l.account=? AND l.vendor_item_id=?
+              AND l.vendor_name=? AND l.is_deleted=0
+        """, lid, account, sku, YS_VENDOR_NAME)
+        active = cur.fetchone()
+    conn.commit()
+    if not active or active[2] == lt:
+        return
+    policies = {"fulfillment_policy_id": active[0], "ys_lt10_policy_id": active[1]}
+    target = ys.policy_id(policies, lt)
+    changed = sync_ys_offer_policy(account, sku, lid, {str(active[0]), str(active[1])}, target)
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE trx.listings SET ys_handling_days=?
+            WHERE listing_id=? AND account=? AND vendor_item_id=? AND vendor_name=? AND is_deleted=0
+        """, lt, lid, account, sku, YS_VENDOR_NAME)
+    conn.commit()
+    print(f"[YS LT] account={account} sku={sku} listing={lid} LT={lt} changed={changed}", flush=True)
+
+
 def process_status_and_sync(
     conn,
     page,   # Playwright用に追加
@@ -750,7 +790,23 @@ def process_status_and_sync(
         # 実績の集計（ops_stats）: 判定結果ごとに数える。判定不可の原因・retry は判定の途中で note される
         ops_stats.take_pending()
         try:
-            status, price_jpy = get_status(page, driver, url)
+            ys_detail = {}
+            if vendor_name == YS_VENDOR_NAME:
+                status, price_jpy = check_ys_item_status(url, detail=ys_detail)
+                if status == "販売中":
+                    days = ys_detail["days"]
+                    if days > ys.MAX_DAYS:
+                        # 一覧の概算だけでは終了しない。再取得でも長納期のときだけ終了。
+                        status, price_jpy = "納期超過", None
+                        print(f"[YS LT] sku={sku} 到着見込={days}日 {ys_detail['text']}", flush=True)
+                    else:
+                        try:
+                            sync_ys_lt(conn, row, ys_detail["lt"])
+                        except Exception as exc:
+                            conn.rollback()
+                            status, price_jpy = _ys_hold(url, f"LT更新保留 {type(exc).__name__}: {str(exc)[:90]}")
+            else:
+                status, price_jpy = get_status(page, driver, url)
         except Exception as e:
             _, retries = ops_stats.take_pending()
             ops_stats.count("在庫チェック", vendor_name, "例外", cause=type(e).__name__, account=row.get("account"),
@@ -761,7 +817,12 @@ def process_status_and_sync(
         retry_pass = bool(row.get("retry_pass"))
         # Yahoo!ショッピングの 404 による削除は、初回では終了しない（2026-12-07）。判定不可として後回しにし、
         # 後回しの再取得（RETRY_WAIT_SEC 秒以上あと）でもう一度 404×2・対照正常なら削除にする。
-        if status == "削除" and vendor_name == YS_VENDOR_NAME and not retry_pass:
+        retry_mark = RETRY_WAIT_MARK
+        if status == "納期超過" and row.get("retry_reason") != YS_WAIT_LT:
+            retry_mark = YS_WAIT_LT
+            status, cause = "判定不可", "YS 納期超過の再確認"
+        if status == "削除" and vendor_name == YS_VENDOR_NAME and row.get("retry_reason") != YS_WAIT_404:
+            retry_mark = YS_WAIT_404
             print(f"[YS_NOTFOUND] 初回のため保留（後回しの再取得で確定） sku={sku}", flush=True)
             status, cause = "判定不可", "YS 404 初回（再取得で確認）"
         if status == "判定不可":
@@ -780,7 +841,7 @@ def process_status_and_sync(
                     UPDATE trx.vendor_item
                        SET remaining_check_by = ?, remaining_check_lock = SYSDATETIME()
                      WHERE vendor_name = ? AND vendor_item_id = ?
-                """, (RETRY_WAIT_MARK, vendor_name, sku))
+                """, (retry_mark, vendor_name, sku))
             conn.commit()
             print(f"[RETRY_WAIT] 判定不可（{cause}）→ 後回しにして {RETRY_WAIT_SEC}秒以上あとに再取得 sku={sku}", flush=True)
             return
@@ -916,7 +977,7 @@ def process_status_and_sync(
         # =====================
         # 5. 終了系ステータス → eBay削除
         # =====================
-        if status in {"削除", "オークション", "売り切れ", "公開停止"}:
+        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過"}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)
@@ -1049,7 +1110,8 @@ def dry_run_one(sku: str, retry_pass: bool = False) -> int:
         print(f"[DRY_RUN] 対象 {row} / DB: status={r[9]!r} price={r[10]} remaining_check_at={r[11]}")
 
         g = globals()
-        saved = {k: g[k] for k in ("handle_listing_delete", "handle_listing_price_update")}
+        saved = {k: g[k] for k in ("handle_listing_delete", "handle_listing_price_update", "sync_ys_lt")}
+        g["sync_ys_lt"] = lambda conn, item, lt: log.append(("eBay LT確認・変更(実行しない)", item["listing_id"], lt))
         g["handle_listing_delete"] = lambda conn, s, v, reason, *a, **k: log.append(("eBay終了(実行しない)", s, reason))
         g["handle_listing_price_update"] = lambda conn, s, v, usd, *a, **k: log.append(("eBay価格改定(実行しない)", s, usd))
         try:
