@@ -19,6 +19,7 @@ import logging
 import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import quote
 import sys
 from datetime import datetime
 from decimal import Decimal
@@ -858,6 +859,12 @@ def _build_vendor_url(vendor_name, vendor_item_id, shops_url_base: str):
     """
     if not vendor_item_id:
         return None
+    if vendor_name == "Yahoo!ショッピング":
+        # SKU は「ストアID_商品コード」。商品コード内の _ は残す。
+        store, _, code = vendor_item_id.strip().partition("_")
+        if not store or not code or store in (".", "..") or "/" in store or "/" in code:
+            return None
+        return f"https://store.shopping.yahoo.co.jp/{quote(store, safe='')}/{quote(code, safe='')}.html"
     if vendor_name == "メルカリshops":
         return f"{shops_url_base}{vendor_item_id}"
     if vendor_name == "ラクマ":
@@ -910,6 +917,9 @@ def send_new_order_mail(
     else:
         vendor_link_html = "仕入元不明（trx.vendor_itemで仕入元を特定できません）"
 
+    if vendor_name == "Yahoo!ショッピング":
+        vendor_link_html = "Yahoo!ショッピング<br>" + (vendor_link_html if vendor_url else "商品URL不明")
+
     ebay_url = f"https://www.ebay.com/itm/{ebay_id}"
 
     # -------------------------
@@ -939,7 +949,7 @@ def send_new_order_mail(
 
     <br>
 
-    <!-- 仕入元URL（ラベルなし） -->
+    <!-- 仕入元URL -->
     <div>
         {vendor_link_html}
     </div>
@@ -1081,8 +1091,15 @@ def send_line_new_order(
             vendor_name, vendor_item_id, "https://jp.mercari.com/shops/product/"
         )
         if vendor_url:
-            vendor_label = {"ラクマ": "ラクマ", "ＰａｙＰａｙフリマ": "Yahoo!フリマ"}.get(vendor_name, "メルカリ")
+            vendor_label = {
+                "ラクマ": "ラクマ",
+                "ＰａｙＰａｙフリマ": "Yahoo!フリマ",
+                "Yahoo!ショッピング": "Yahoo!ショッピング",
+            }.get(vendor_name, "メルカリ")
             vendor_url_text = f"{vendor_url}?openExternalBrowser=1"
+        elif vendor_name == "Yahoo!ショッピング":
+            vendor_label = vendor_name
+            vendor_url_text = f"商品URL不明（SKU: {vendor_item_id}）"
         elif vendor_item_id:
             vendor_label = "仕入元"
             vendor_url_text = f"不明（SKU: {vendor_item_id}）"
