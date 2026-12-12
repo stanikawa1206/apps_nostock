@@ -221,6 +221,29 @@ _ys_last_access = 0.0
 YS_OK, YS_NOTFOUND, YS_UNKNOWN = "ok", "notfound", "unknown"
 
 
+YS_TRIAL_HOST = "x210-131-209-232"
+
+
+class YsTrial489(Exception):
+    pass
+
+
+def _ys_trial_path():
+    return PROJECT_ROOT / "logs" / f"ys_remaining_trial_{ys.jst_today().isoformat()}"
+
+
+def _ys_trial_slot():
+    if socket.gethostname().casefold() != YS_TRIAL_HOST:
+        return None
+    path = _ys_trial_path()
+    if path.with_suffix(".stop").exists():
+        return None
+    publish_pause = path.parent / f"ys_publish_489_{ys.jst_today().isoformat()}.flag"
+    if publish_pause.exists() and time.time() - publish_pause.stat().st_mtime < 3600:
+        return None
+    return next((p for i in range(1, 4) if not (p := path.with_suffix(f".{i}")).exists()), None)
+
+
 def _ys_get(url: str) -> requests.Response:
     """公開 Web を1件取る（前回のアクセスから YS_WEB_INTERVAL_SEC 以上あける。リダイレクトは追わない）。"""
     global _ys_last_access
@@ -231,6 +254,9 @@ def _ys_get(url: str) -> requests.Response:
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30, allow_redirects=False)
     finally:
         _ys_last_access = time.time()
+    if resp.status_code == 489 and socket.gethostname().casefold() == YS_TRIAL_HOST:
+        ys.claim_flag(_ys_trial_path().with_suffix(".stop"))
+        raise YsTrial489(url)
     resp.encoding = "utf-8"
     return resp
 
@@ -503,6 +529,7 @@ def count_total_remaining(conn):
         return cur.fetchone()[0]
 
 def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
+    trial_slot = _ys_trial_slot() if batch_size == 1 else None
     # presets_lookup は LEFT JOIN にする。INNER JOIN だと、ブランド無効化などで
     # presets_lookup から消えた preset の既存出品が取得できなくなる一方、
     # count_total_remaining() / daily_check の待機ではカウントされ続けるため、
@@ -544,7 +571,8 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL
                 -- VPSで商品ページがHTTP 489になる間も、全体の残数にはYSを含める。
-                AND (v.vendor_name <> N'Yahoo!ショッピング' OR HOST_NAME() = N'MOUSE')
+                AND (v.vendor_name <> N'Yahoo!ショッピング' OR HOST_NAME() = N'MOUSE'
+                     OR (? = 1 AND HOST_NAME() = N'{YS_TRIAL_HOST}' AND v.remaining_check_by IS NULL))
                 AND (
                     (ISNULL(v.remaining_check_by, N'') NOT IN ({RETRY_MARKS_SQL}) AND (
                         v.remaining_check_lock IS NULL
@@ -581,7 +609,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
     """
 
     cur = conn.cursor()
-    cur.execute(sql, (worker_name,))
+    cur.execute(sql, (int(trial_slot is not None), worker_name))
     rows = cur.fetchall()
     conn.commit()
 
@@ -590,6 +618,11 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
 
     result = []
     for row in rows:
+        if trial_slot is not None and row[0] == YS_VENDOR_NAME:
+            if not ys.claim_flag(trial_slot):
+                _ys_return_to_mouse(conn, row[1], worker_name)
+                return []
+            print(f"[YS REMAINING TRIAL] slot={trial_slot.suffix} sku={row[1]}", flush=True)
         has_preset = row[8] is not None
         result.append({
             "vendor_name": row[0],
@@ -607,6 +640,17 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
         })
 
     return result
+
+
+def _ys_return_to_mouse(conn, sku, worker_name):
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE trx.vendor_item SET remaining_check_lock=NULL, remaining_check_by=N'ys_mouse'
+            WHERE vendor_name=? AND vendor_item_id=? AND remaining_check_by=?
+              AND remaining_check_at IS NULL
+        """, YS_VENDOR_NAME, sku, worker_name)
+    conn.commit()
+    print(f"[YS REMAINING TRIAL] mouseへ引き継ぎ sku={sku}", flush=True)
 
 
 def run_remaining_worker(worker_name: str):
@@ -795,7 +839,11 @@ def process_status_and_sync(
         try:
             ys_detail = {}
             if vendor_name == YS_VENDOR_NAME:
-                status, price_jpy = check_ys_item_status(url, detail=ys_detail)
+                try:
+                    status, price_jpy = check_ys_item_status(url, detail=ys_detail)
+                except YsTrial489:
+                    _ys_return_to_mouse(conn, sku, worker_name)
+                    return
                 if status == "販売中":
                     days = ys_detail["days"]
                     if days > ys.MAX_DAYS:

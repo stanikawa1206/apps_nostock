@@ -7,6 +7,16 @@ MAX_DAYS = 7
 MAX_SKU_LENGTH = 50  # 暫定: 店IDを含む商品IDをそのままeBayのSKUに使用
 
 
+def claim_flag(path):
+    """同じ端末の複数プロセスからも一度だけ実行する。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.touch(exist_ok=False)
+    except FileExistsError:
+        return False
+    return True
+
+
 def jst_today():
     return datetime.now(timezone(timedelta(hours=9))).date()
 

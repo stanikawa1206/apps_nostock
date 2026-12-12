@@ -1542,39 +1542,75 @@ def ys_item_url(sku: str) -> str:
     return f"{YS_STORE_BASE}/{seller_id}/{code}.html"
 
 
-# VPSごとに最初の489で当日分だけ停止。再起動しても同じ日付の印を参照する。
-_ys_489_day = None
-
-
 def _ys_pause_path(day):
     return _PROJECT_ROOT / "logs" / f"ys_publish_489_{day.isoformat()}.flag"
 
 
+def _ys_recovery_state(path):
+    if not path.exists():
+        return "open"
+    if path.with_suffix(".stop").exists():
+        return "paused"
+    if path.with_suffix(".ok").exists():
+        return "open"
+    age = time.time() - path.stat().st_mtime
+    if age >= 3600 and not path.with_suffix(".hour").exists():
+        return "hour"
+    if 300 <= age < 3600 and not path.with_suffix(".five").exists():
+        return "five"
+    return "paused"
+
+
 def ys_publish_paused():
-    if socket.gethostname().casefold() == "mouse":
+    return (socket.gethostname().casefold() != "mouse"
+            and _ys_recovery_state(_ys_pause_path(ys.jst_today())) == "paused")
+
+
+def _ys_recovery_ok(response, url):
+    if response.status_code != 200:
         return False
-    day = ys.jst_today()
-    return _ys_489_day == day or _ys_pause_path(day).is_file()
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', response.text, re.S)
+    if not m:
+        return False
+    try:
+        pp = json.loads(m[1])["props"]["pageProps"]
+        item, seller = pp["item"], pp["seller"]
+        stock = item["stock"]
+        return (not pp.get("error") and not pp.get("redirect")
+                and ys_item_url(f"{seller['id']}_{item['srid']}") == url
+                and type(stock.get("isAvailable")) is bool and type(stock.get("quantity")) is int)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _ys_get(url: str) -> requests.Response:
-    global _ys_last_access, _ys_489_day
-    if ys_publish_paused():
-        raise RuntimeError("YS HTTP 489 当日休止中")
+    global _ys_last_access
+    vps = socket.gethostname().casefold() != "mouse"
+    path = _ys_pause_path(ys.jst_today())
+    state = _ys_recovery_state(path) if vps else "open"
+    probe = state in ("five", "hour")
+    if state == "paused" or (probe and not ys.claim_flag(path.with_suffix("." + state))):
+        raise RuntimeError("YS HTTP 489 休止中")
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
     try:
+        if probe:
+            print(f"[YS 489 PROBE] {state} {url}", flush=True)
         response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
-        if response.status_code == 489 and socket.gethostname().casefold() != "mouse":
-            _ys_489_day = ys.jst_today()
-            print(f"[YS 489] {socket.gethostname()} {_ys_489_day} YS出品を本日休止 {url}", flush=True)
-            try:
-                path = _ys_pause_path(_ys_489_day)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
-            except OSError as exc:
-                print(f"[YS 489] 休止の保存失敗（プロセス内のみ休止） {exc}", flush=True)
+        if probe:
+            ok = _ys_recovery_ok(response, url)
+            if ok:
+                ys.claim_flag(path.with_suffix(".ok"))
+            print(f"[YS 489 PROBE] {state} HTTP {response.status_code} 復旧={ok}", flush=True)
+            if not ok:
+                raise RuntimeError(f"YS 復旧未確認 HTTP {response.status_code}")
+        elif vps and response.status_code == 489:
+            if path.with_suffix(".ok").exists():
+                ys.claim_flag(path.with_suffix(".stop"))
+            else:
+                ys.claim_flag(path)
+            print(f"[YS 489] {socket.gethostname()} {url}", flush=True)
         return response
     finally:
         _ys_last_access = time.time()
@@ -1634,6 +1670,10 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
 
     delivery = it.get("delivery") or {}
     lead_days, shipping_days = ys.detail_days(it, today)
+    print("[YS DELIVERY] " + json.dumps({"sku": sku, "days": lead_days,
+          "message": delivery.get("messageText"), "parsed": shipping_days,
+          "dates": [m.get("shortestDate") for m in delivery.get("methodList") or []]},
+          ensure_ascii=False), flush=True)
     variant_reason = ys.variant_reason(it)
     postage = pp.get("postage") or {}
     genre_ids = [int(x.get("id")) for x in ((it.get("genreCategory") or {}).get("categoryPathsIgnoreShopping") or [])
@@ -1702,7 +1742,7 @@ def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Opti
         return "配送条件NG", f"送料無料でない: {rec.get('ys_postage')}"
     days = rec.get("ys_lead_days")
     if days is None:
-        return "保留(納期不明)", "商品ページの到着日・発送上限を確認できない"
+        return "保留(納期不明)", f"商品詳細: {rec.get('shipping_days') or '配送表示なし'}（到着日未確定）"
     if days > YS_LEAD_DAYS_MAX:
         return "配送条件NG", f"到着見込{days}日（{YS_LEAD_DAYS_MAX}日以内だけ）: {rec.get('shipping_days')}"
     if (department or "") == "Men" and YS_MENS_GENRE_ID not in (rec.get("ys_genre_ids") or []):
