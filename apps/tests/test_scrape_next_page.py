@@ -520,36 +520,40 @@ class YsPublishPauseTest(unittest.TestCase):
             self.assertFalse(pe.ys_publish_paused())
 
 
-class YsRemainingTrialTest(unittest.TestCase):
-    def test_quota_and_489_returns_unfinished_item_to_mouse(self):
+class YsRemainingWorkerTest(unittest.TestCase):
+    def test_no_quota_and_489_returns_unfinished_item_to_mouse(self):
         from pathlib import Path
         from apps.inventory import check_remaining_ebay as cr
-        from apps.common import yahoo_shopping as ys
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cr, "PROJECT_ROOT", Path(tmp)), \
-             mock.patch.object(cr.socket, "gethostname", return_value=cr.YS_TRIAL_HOST) as host:
-            for i in range(1, 4):
-                slot = cr._ys_trial_slot()
-                self.assertEqual(slot.suffix, f".{i}")
-                self.assertTrue(ys.claim_flag(slot))
-                self.assertFalse(ys.claim_flag(slot))
-            self.assertIsNone(cr._ys_trial_slot())
-            with mock.patch.object(cr.requests, "get", return_value=mock.Mock(status_code=489)), \
+             mock.patch.object(cr.socket, "gethostname", return_value="vps") as host:
+            path = cr._ys_last_489_path()
+            path.parent.mkdir()
+            url = "https://example.invalid/"
+            with mock.patch.object(cr.requests, "get", return_value=mock.Mock(status_code=200)) as get, \
                  mock.patch.object(cr.time, "sleep"):
-                with self.assertRaises(cr.YsTrial489):
-                    cr._ys_get("https://example.invalid/")
-            self.assertTrue(cr._ys_trial_path().with_suffix(".stop").exists())
+                for _ in range(5):
+                    self.assertEqual(cr._ys_get(url).status_code, 200)
+                get.return_value.status_code = 489
+                with self.assertRaises(cr.YsRemainingPaused):
+                    cr._ys_get(url)
+                with self.assertRaises(cr.YsRemainingPaused):
+                    cr._ys_get(url)
+                self.assertEqual(get.call_count, 6)
+                with mock.patch.object(cr.time, "time", return_value=path.stat().st_mtime + 3600):
+                    get.return_value.status_code = 200
+                    self.assertEqual(cr._ys_get(url).status_code, 200)
             conn, page = mock.MagicMock(), mock.MagicMock()
             row = dict(vendor_name=cr.YS_VENDOR_NAME, vendor_item_id="s_1")
-            with mock.patch.object(cr, "check_ys_item_status", side_effect=cr.YsTrial489()), \
+            with mock.patch.object(cr, "check_ys_item_status", side_effect=cr.YsRemainingPaused()), \
                  mock.patch.object(cr, "handle_listing_delete") as end, mock.patch.object(cr, "sync_ys_lt") as lt:
-                cr.process_status_and_sync(conn, page, None, row, cr.YS_TRIAL_HOST)
+                cr.process_status_and_sync(conn, page, None, row, "vps")
             sql, *args = conn.cursor.return_value.__enter__.return_value.execute.call_args.args
             self.assertIn("remaining_check_lock=NULL", sql)
-            self.assertEqual(args, [cr.YS_VENDOR_NAME, "s_1", cr.YS_TRIAL_HOST])
+            self.assertEqual(args, [cr.YS_VENDOR_NAME, "s_1", "vps"])
             end.assert_not_called()
             lt.assert_not_called()
-            host.return_value = "other-vps"
-            self.assertIsNone(cr._ys_trial_slot())
+            host.return_value = "mouse"
+            self.assertFalse(cr._ys_remaining_paused())
 
 
 class YsVariationLtTest(unittest.TestCase):
