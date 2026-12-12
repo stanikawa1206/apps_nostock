@@ -94,7 +94,7 @@ def estimate_days(text, today=None, holidays=None):
     arrival = re.search(r"最短\s*(\d{1,2})/(\d{1,2})(?:\([^)]*\))?\s*お届け", text)
     if arrival:
         return _days_until(today, *arrival.groups())
-    dated = re.search(r"(\d{1,2})/(\d{1,2})(?:\([^)]*\))?(?:の間に|に)発送", text)
+    dated = re.search(r"(\d{1,2})/(\d{1,2})(?:\([^)]*\))?(?:の間に|に|までに(?=発送(?:予定)?(?:$|[ (])))発送", text)
     if dated:
         days = _days_until(today, *dated.groups())
         return None if days is None else days + 2

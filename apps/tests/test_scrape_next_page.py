@@ -543,6 +543,10 @@ class YsVariationLtTest(unittest.TestCase):
                                ("翌日発送不可", None), ("入荷後に翌日発送", None)]:
             self.assertEqual(sw.ys.estimate_days(text, today), expected, text)
         self.assertEqual(sw.ys.estimate_days("最短1/2お届け", date(2026, 12, 31)), 2)
+        for message, expected in [("24時までの注文で12/16までに発送予定", 6),
+                                  ("13時までの注文で12/21までに発送予定", 11),
+                                  ("12/16までに発送不可", None)]:
+            self.assertEqual(sw.ys.detail_days({"delivery": {"messageText": message}}, date(2026, 12, 12))[0], expected)
         delivery = {"methodList": [{"shortestDate": "20261217"}], "messageText": "1日以内に発送"}
         self.assertEqual(sw.ys.detail_days({"delivery": delivery}, today)[0], 6)
         delivery["methodList"][0]["shortestDate"] = "20260231"
