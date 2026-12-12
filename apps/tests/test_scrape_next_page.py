@@ -523,7 +523,9 @@ class YsVariationLtTest(unittest.TestCase):
         item["individualItemList"] = [sku]
         self.assertFalse(sw.ys.variant_reason(item))
         self.assertTrue(sw.ys.variant_reason(dict(item, multipleVariations={"axisCount": 1})))
-        for change in ({"price": 45000}, {"stock": {"quantity": 0}}, {"image": {"isMainImage": False}},
+        for image in ({}, {"isMainImage": False}):
+            self.assertFalse(sw.ys.variant_reason(dict(item, individualItemList=[dict(sku, image=image)])))
+        for change in ({"price": 45000}, {"stock": {"quantity": 0}},
                        {"needsReload": True}, {"isPreOrder": True}):
             self.assertTrue(sw.ys.variant_reason(dict(item, individualItemList=[dict(sku, **change)])))
 
@@ -536,7 +538,9 @@ class YsVariationLtTest(unittest.TestCase):
                                ("3〜5日以内に発送", 7), ("7日以内に発送", 9),
                                ("1〜3日以内に発送（休業日を除く）", 7),
                                ("24時までの注文で12/16〜12/18の間に発送予定", 9),
-                               ("最短12/17お届け", 6), ("発送日情報なし", None)]:
+                               ("最短12/17お届け", 6), ("発送日情報なし", None),
+                               ("24時までの注文で翌日発送", 3), ("翌日発送（休業日を除く）", 5),
+                               ("翌日発送不可", None), ("入荷後に翌日発送", None)]:
             self.assertEqual(sw.ys.estimate_days(text, today), expected, text)
         self.assertEqual(sw.ys.estimate_days("最短1/2お届け", date(2026, 12, 31)), 2)
         delivery = {"methodList": [{"shortestDate": "20261217"}], "messageText": "1日以内に発送"}

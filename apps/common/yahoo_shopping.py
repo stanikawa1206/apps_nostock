@@ -65,9 +65,7 @@ def variant_reason(item):
         return "SKU在庫・配送未確定"
     if not item.get("applicablePrice") or sku.get("price") not in (None, item["applicablePrice"]):
         return "SKU価格不一致"
-    image = sku.get("image") or {}
-    if image.get("isMainImage") is not True:
-        return "SKU画像不一致"
+    # 単一SKU。出品画像の有無・サイズは出品処理で商品画像から確認する。
     return ""
 
 
@@ -101,9 +99,14 @@ def estimate_days(text, today=None, holidays=None):
         days = _days_until(today, *dated.groups())
         return None if days is None else days + 2
     match = re.search(r"(\d+)\s*(?:営業)?日以内に発送", text)
-    if not match and "当日発送" not in text:
+    if match:
+        days = int(match[1])
+    elif re.fullmatch(r"(?:24時までの注文で)?翌日発送(?:\s*\(休業日を除く\))?", text.strip()):
+        days = 1
+    elif "当日発送" in text:
+        days = 0
+    else:
         return None
-    days = int(match[1]) if match else 0
     if "休業日を除く" not in text and "営業日" not in text:
         return days + 2
     # YS の holidayList は1970-01-01からの日数。カレンダーがない一覧は土日で概算。
