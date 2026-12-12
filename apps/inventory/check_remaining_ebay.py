@@ -331,7 +331,7 @@ def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
 def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int]]:
     """
     (status, price_jpy)。
-    売り切れは、実測で確かめた在庫なしの表示（stock.isAvailable=false かつ stock.quantity=0）の時だけ。
+    商品全体の stock.isAvailable が false なら売り切れ。在庫数量は使わない。
     販売中は 在庫品（delivery.shippingType=InStock・isBackOrder=false）・在庫あり・価格あり の時だけ。
     削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（上のコメント）。
     それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・取り寄せ/予約・
@@ -363,11 +363,13 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         return _ys_hold(url, why)
     it = pp.get("item") or {}
     seller = pp.get("seller") or {}
-    stock = it.get("stock") or {}
+    stock = it.get("stock")
+    stock = stock if isinstance(stock, dict) else {}
+    available = stock.get("isAvailable")
     delivery = it.get("delivery") or {}
     qty = stock.get("quantity")
     price = it.get("applicablePrice")
-    print(f"[YS_STOCK] {url} isOnSale={it.get('isOnSale')} isAvailable={stock.get('isAvailable')} "
+    print(f"[YS_STOCK] {url} isOnSale={it.get('isOnSale')} isAvailable={available} "
           f"quantity={qty} shippingType={delivery.get('shippingType')} isBackOrder={delivery.get('isBackOrder')} "
           f"isNormalPurchaseDisable={it.get('isNormalPurchaseDisable')} store_open={seller.get('isOpen')} "
           f"applicablePrice={price}", flush=True)
@@ -377,9 +379,9 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     if not seller.get("isOpen") or seller.get("isSuspend") or seller.get("isClose"):
         ops_stats.note_cause("YS ストア休止")
         return "判定不可", None
-    if stock.get("isAvailable") is False and qty == 0:
+    if available is False:
         return "売り切れ", None
-    if (it.get("isOnSale") is True and stock.get("isAvailable") is True and isinstance(qty, int) and qty >= 1
+    if (it.get("isOnSale") is True and available is True
             and not it.get("isNormalPurchaseDisable")
             and delivery.get("shippingType") == "InStock" and delivery.get("isBackOrder") is False
             and isinstance(price, int) and price > 0):
@@ -388,7 +390,7 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             detail.update(days=days, text=text, lt=ys.handling_days(days))
             if days is None:
                 return _ys_hold(url, "納期不明")
-            if days <= ys.MAX_DAYS and ys.variant_reason(it):
+            if days <= ys.MAX_DAYS and ys.variant_reason(it, check_sku_stock=False):
                 return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
     ops_stats.note_cause("YS 在庫品か確定できない")

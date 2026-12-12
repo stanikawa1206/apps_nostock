@@ -52,7 +52,7 @@ def option_count(item):
     return n
 
 
-def variant_reason(item):
+def variant_reason(item, *, check_sku_stock=True):
     """空文字は単品。別URLの柄・色の切替はSKU数にかかわらず除外する。"""
     if item.get("multipleVariations"):
         return "別ページの選択肢あり"
@@ -68,8 +68,10 @@ def variant_reason(item):
         return "SKU不明"
     stock = sku.get("stock") or {}
     delivery = sku.get("delivery") or {}
-    if (stock.get("isAvailable") is not True or stock.get("isReserveOverdraft")
-            or not isinstance(stock.get("quantity"), int) or stock["quantity"] <= 0
+    if check_sku_stock and (stock.get("isAvailable") is not True
+            or not isinstance(stock.get("quantity"), int) or stock["quantity"] <= 0):
+        return "SKU在庫・配送未確定"
+    if (stock.get("isReserveOverdraft")
             or sku.get("isPreOrder") or sku.get("needsReload") or delivery.get("isBackOrder")
             or delivery.get("shippingType") not in (None, "InStock")):
         return "SKU在庫・配送未確定"
