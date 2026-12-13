@@ -47,7 +47,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from apps.common.utils import get_sql_server_connection
+from apps.common.utils import active_execute_pcs, get_sql_server_connection, request_windows_worker
 from apps.publish import listing_class
 
 # ======================
@@ -81,19 +81,6 @@ LOCAL_PUBLISH_LOG_DIR = PROJECT_ROOT / "logs"
 # この日数より古い publish_ebay_local_*.log は run_local の起動時に削除する（VPS側の publish_ebay_loop.sh と同じ日数）
 LOCAL_PUBLISH_LOG_KEEP_DAYS = 30
 GET_ACTIVE_LISTINGS_SCRIPT = BASE_DIR / "apps" / "publish" / "get_active_listings.py"
-
-# ======================
-# VPS一覧
-# ======================
-VPS_LIST = [
-    "162.43.42.135",
-    "162.43.15.160",
-    "162.43.29.154",
-    "210.131.209.103",
-    "162.43.39.209",
-    "85.131.251.127",
-    "210.131.209.232",
-]
 
 # LIMIT監視の間隔（秒）
 LIMIT_CHECK_INTERVAL_SECONDS = 5
@@ -588,7 +575,7 @@ def check_local_publish_exit(local_proc):
     return None
 
 
-def run_vps():
+def run_publish_workers():
     """
     VPS版 publish を全台起動する（起動のみ、完了は待たない）。
 
@@ -598,11 +585,21 @@ def run_vps():
 
     print("🟢 VPS publish 開始")
 
-    for ip in VPS_LIST:
+    local_enabled = False
+    for pc, os_type, host in active_execute_pcs():
+        if pc.casefold() == LOCAL_EXECUTE_PC.casefold():
+            local_enabled = True
+            continue
+        if os_type == "windows":
+            request_windows_worker(pc, "publish")
+            continue
+        if os_type != "linux" or not host:
+            print(f"[WORKER SKIP] {pc}: invalid os_type/connect_host", flush=True)
+            continue
         subprocess.Popen(
             [
                 "ssh",
-                f"root@{ip}",
+                f"root@{host}",
                 (
                     "cd /opt/apps_nostock && "
                     "git pull && "
@@ -614,7 +611,7 @@ def run_vps():
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    print("🚀 VPS全台で publish 起動完了")
+    return run_local() if local_enabled else None
 
 
 # ======================
@@ -661,7 +658,9 @@ def run_get_active_listings_vps():
 
     processes = []
 
-    for ip in VPS_LIST:
+    for _, os_type, ip in active_execute_pcs():
+        if os_type != "linux" or not ip:
+            continue
         proc = subprocess.Popen(
             [
                 "ssh",
@@ -1306,8 +1305,7 @@ def main():
         )
 
     # 出品処理を開始する（VPS・ローカルとも常駐して出品を続ける）
-    run_vps()
-    local_proc = run_local()
+    local_proc = run_publish_workers()
 
     # LIMITを監視する（publish を再度起動することはない）。
     # LIMIT検知 → 必要件数の計算 → 出品枠確保 → LIMIT状態解除、という一連の対応を

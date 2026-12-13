@@ -577,6 +577,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
             WHERE
                 l.is_deleted = 0
                 -- count_total_remaining と同じ仕入先（2026-12-07 YS を追加。判定は check_ys_item_status）
+                AND EXISTS (SELECT 1 FROM mst.execute_pcs WHERE execute_pc=HOST_NAME() AND is_active=1)
                 AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL

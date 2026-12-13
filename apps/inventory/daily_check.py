@@ -73,7 +73,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]  # D:/apps_nostock
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from apps.common.utils import send_mail, get_sql_server_connection, compute_cost_range_jpy_from_usd_range
+from apps.common.utils import active_execute_pcs, request_windows_worker, send_mail, get_sql_server_connection, compute_cost_range_jpy_from_usd_range
 from apps.publish import listing_class
 import pyodbc
 
@@ -731,41 +731,27 @@ def wait_until_no_pending(conn, phase_name="active"):
 
 def launch_remaining_workers():
 
-    print("🟢 ローカル + VPS 複数で remaining worker 起動")
-
-    # -----------------------------
-    # ① ローカル側
-    # -----------------------------
-    local_cmd = (
-        'start "LOCAL_CHECK" '
-        '/d "D:\\apps_nostock\\apps\\inventory" '
-        'check_remaining_ebay.bat'
-    )
-    subprocess.Popen(local_cmd, shell=True)
-
-    # -----------------------------
-    # ② VPS側（複数）
-    # -----------------------------
-    VPS_LIST = [
-        "162.43.42.135",
-        "162.43.15.160",
-        "162.43.29.154",
-        "210.131.209.103",
-        "162.43.39.209",
-        "85.131.251.127",
-        "210.131.209.232",
-    ]
-
-
-    # 画面は出さない（CREATE_NO_WINDOW）が、SSH接続と -tt の端末割り当ては従来どおり維持する。
-    # SSHが切れると check_remaining_ebay.sh が HUP を受けて後片付けするため、接続は終了まで張ったままにする。
-    for ip in VPS_LIST:
-
+    import socket
+    for pc, os_type, host in active_execute_pcs():
+        if pc.casefold() == socket.gethostname().casefold():
+            local_cmd = (
+                'start "LOCAL_CHECK" '
+                '/d "D:\\apps_nostock\\apps\\inventory" '
+                'check_remaining_ebay.bat'
+            )
+            subprocess.Popen(local_cmd, shell=True)
+            continue
+        if os_type == "windows":
+            request_windows_worker(pc, "remaining")
+            continue
+        if os_type != "linux" or not host:
+            print(f"[WORKER SKIP] {pc}: invalid os_type/connect_host", flush=True)
+            continue
         subprocess.Popen(
             [
                 "ssh",
                 "-tt",
-                f"root@{ip}",
+                f"root@{host}",
                 (
                     "cd /opt/apps_nostock && "
                     "git pull && "
@@ -777,7 +763,7 @@ def launch_remaining_workers():
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    print("🚀 remaining worker を全VPSで起動しました")
+    print("remaining worker の起動依頼を完了しました")
 
 def refresh_presets_and_clear_locks(conn):
     """

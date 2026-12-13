@@ -877,6 +877,88 @@ def get_sql_server_connection():
     return pyodbc.connect(conn_str)
 
 
+def active_execute_pcs():
+    """在庫確認・出品を起動する時点の有効な端末。"""
+    conn = get_sql_server_connection()
+    try:
+        return conn.cursor().execute(
+            "SELECT execute_pc, os_type, connect_host FROM mst.execute_pcs "
+            "WHERE is_active=1 ORDER BY execute_pc"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def request_windows_worker(pc, kind):
+    """共有には固定の工程名と起動世代だけを渡す。"""
+    from uuid import uuid4
+    if kind not in ("remaining", "publish") or not re.fullmatch(r"[\w-]+", pc):
+        raise ValueError(f"Invalid Windows worker: {pc!r}, {kind!r}")
+    folder = Path(__file__).resolve().parents[2] / "logs" / "worker_requests" / pc.lower()
+    folder.mkdir(parents=True, exist_ok=True)
+    request_id = uuid4().hex
+    temporary = folder / f"{request_id}.tmp"
+    temporary.write_text(request_id, encoding="ascii")
+    temporary.replace(folder / f"{kind}.request")
+    print(f"[WORKER REQUEST] pc={pc} kind={kind} id={request_id}", flush=True)
+
+
+def run_requested_windows_worker(kind, shared_root):
+    """依頼を受けたWindows端末で、登録状態を再確認して固定のworkerを起動する。"""
+    import socket
+    import subprocess
+    from dotenv import dotenv_values
+
+    modules = {"remaining": "apps.inventory.check_remaining_ebay", "publish": "apps.publish.publish_ebay"}
+    module = modules[kind]
+    name = socket.gethostname().casefold()
+    root = Path(__file__).resolve().parents[2]
+    request = Path(shared_root) / "logs" / "worker_requests" / name / f"{kind}.request"
+    receipt = root / "logs" / f"worker_{kind}_last_request.txt"
+    request_id = request.read_text(encoding="ascii").strip()
+    if (not re.fullmatch("[0-9a-f]{32}", request_id) or time.time() - request.stat().st_mtime > 600
+            or (receipt.exists() and receipt.read_text(encoding="ascii") == request_id)):
+        return
+
+    def enabled():
+        return any(pc.casefold() == name and system == "windows"
+                   for pc, system, _ in active_execute_pcs())
+
+    if not enabled():
+        return
+    env = os.environ.copy()
+    keys = ["EBAY_TAKAFUMI_CLIENT_ID", "EBAY_TAKAFUMI_CLIENT_SECRET"]
+    if kind == "publish":
+        keys += ["OPENAI_API_KEY", "DEEPL_API_KEY_JOOM", "R2_ENDPOINT", "R2_ACCESS_KEY_ID",
+                 "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_BASE"]
+    if any(not env.get(k) for k in keys):
+        shared = dotenv_values(Path(shared_root) / ".env")
+        for key in keys:
+            if not env.get(key):
+                if not shared.get(key):
+                    raise RuntimeError(f"Missing worker setting: {key}")
+                env[key] = shared[key]
+    env["PYTHONIOENCODING"] = "utf-8"
+    if kind == "publish":
+        env["PUBLISH_EBAY_LOG_PATH"] = str(root / "logs" / time.strftime("publish_ebay_local_%Y%m%d.log"))
+    temporary = receipt.with_suffix(".tmp")
+    temporary.write_text(request_id, encoding="ascii")
+    temporary.replace(receipt)
+    failures = 0
+    while True:
+        started = time.monotonic()
+        code = subprocess.run([sys.executable, "-u", "-m", module], cwd=root, env=env).returncode
+        if code == 0 or (kind == "publish" and code == 10):
+            return
+        # remainingは100件ごとのメモリ解放でも再起動する。起動直後の連続異常だけ打ち切る。
+        failures = failures + 1 if time.monotonic() - started < 60 else 0
+        if failures >= 3:
+            raise RuntimeError(f"{module} exited repeatedly: {code}")
+        time.sleep(15)
+        if not enabled():
+            return
+
+
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
