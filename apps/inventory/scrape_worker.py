@@ -547,6 +547,25 @@ WHEN NOT MATCHED THEN
 """
 
     MAX_RETRY = 3
+    vendor_name_type = (pyodbc.SQL_WVARCHAR, 50, 0)
+    vendor_item_id_type = (pyodbc.SQL_WVARCHAR, 100, 0)
+    status_type = (pyodbc.SQL_WVARCHAR, 50, 0)
+    preset_type = (pyodbc.SQL_WVARCHAR, 100, 0)
+    title_type = (pyodbc.SQL_WVARCHAR, 255, 0)
+    datetime_type = (pyodbc.SQL_TYPE_TIMESTAMP, 27, 7)
+    integer_type = (pyodbc.SQL_INTEGER, 10, 0)
+    # Keep all 26 ODBC declarations stable across different string lengths and NULLs.
+    input_sizes = (
+        vendor_name_type, vendor_item_id_type,
+        # UPDATE
+        status_type, preset_type, title_type, datetime_type,
+        integer_type, integer_type, integer_type, integer_type,
+        datetime_type, datetime_type, integer_type, integer_type,
+        # INSERT
+        vendor_name_type, vendor_item_id_type, status_type, preset_type, title_type,
+        integer_type, integer_type, datetime_type, datetime_type, integer_type,
+        datetime_type, datetime_type,
+    )
 
     for attempt in range(1, MAX_RETRY + 1):
 
@@ -555,6 +574,7 @@ WHEN NOT MATCHED THEN
         count = 0
 
         try:
+            cursor.setinputsizes(input_sizes)
             for r in rows:
                 params = (
                     r["vendor_name"],
