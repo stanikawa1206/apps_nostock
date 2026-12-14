@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import unicodedata
 import sys
 import traceback
 import time
@@ -1479,6 +1480,29 @@ def preset_category_id(conn, preset) -> Optional[int]:
     return _PRESET_CATEGORY_CACHE[key]
 
 
+_DRAFTING_ACCESSORY = re.compile(
+    r"(?:ドラフター|製図[機器板版台]|平行定規|ライナーボード|プランマスター|"
+    r"ドラフコンポ(?:ジュニア)?|drafting\s*machine)"
+    r"\s*(?:専?用\s*(?:の\s*)?)?"
+    r"(?:スケール|替え?定規|ブラシ|テープ|(?:キャリング)?ケース|バッグ|カバー|マグネットプレート|"
+    r"取扱説明書|説明書|(?:交換)?部品|アクセサリー|scale\b|case\b|manual\b)"
+)
+_DRAFTING_EQUIPMENT = re.compile(
+    r"製図[機板版台棒]|製図(?:用)?アーム|ドラフティング\s*(?:マシ[ーン]+|ボード|テーブル)|"
+    r"プラン\s*マスター|ドラフ\s*コンポ|ライナー\s*ボード|平行定規(?!用)|並行定規(?!用)|"
+    r"\b(?:drafting\s+(?:machine|board|table|arm)|plan[\s-]*master|drafcompo|liner\s*board)\b|"
+    r"(?<!サイド)ドラフター(?!\s*用(?!\s*(?:レール|アーム)))|"
+    r"\bpm\s*[-−]?\s*1as\s*(?:ii|2)?\b"
+)
+
+
+def _drafting_shipping_risk(title: str) -> str | None:
+    normalized = unicodedata.normalize("NFKC", title).lower()
+    without_accessories = _DRAFTING_ACCESSORY.sub(" ", normalized)
+    match = _DRAFTING_EQUIPMENT.search(without_accessories)
+    return match.group() if match else None
+
+
 def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, code,
                  debug_unavailable_dump, writes_since_commit):
     """
@@ -2115,6 +2139,14 @@ def heavy_check_detail(
         if category_group == yahoo.LENS_CATEGORY_GROUP:
             type_ebay, lens_why = yahoo.lens_type_from_title(rec.get("title_jp"))
             print(f"  └─ [TYPE] {type_ebay}（{lens_why}）", flush=True)
+
+    drafting_risk = _drafting_shipping_risk(rec.get("title_jp") or "")
+    if drafting_risk:
+        return _precheck_ng(
+            conn, rec, vendor_name, sku, preset, account, "NG(大型製図用品)",
+            f"高額送料の可能性がある製図用品: {drafting_risk}", "大型製図用品",
+            debug_unavailable_dump, writes_since_commit,
+        )
 
     # === ラクマ: 購入申請ありNG ===
     # class="item__icon request-required"（「すぐに購入可」。タグはspanのこともdivのこともある）
