@@ -1528,6 +1528,10 @@ YS_MENS_GENRE_ID = 2495       # Yahoo!ショッピングのジャンル「メン
 _ys_last_access = 0.0
 
 
+class YsPublishPaused(RuntimeError):
+    """端末のアクセス休止で確保した候補を返す。"""
+
+
 class YsItemUnavailableError(Exception):
     """YS の商品が買えない（売り切れ・販売終了・ストア休止等）。state は trx.vendor_item.status に書く値。"""
 
@@ -1561,9 +1565,19 @@ def _ys_recovery_state(path):
     return "paused"
 
 
+def _ys_publish_state(path):
+    _, retry_until = ys.access_pauses(path.parent / "ys_remaining_last_489.flag")
+    if time.time() < retry_until:
+        return "paused"
+    if os.environ.get("YS_PUBLISH_VPS") == "1":
+        return "paused" if path.exists() else "open"
+    if socket.gethostname().casefold() == "mouse":
+        return "open"
+    return _ys_recovery_state(path)
+
+
 def ys_publish_paused():
-    return (socket.gethostname().casefold() != "mouse"
-            and _ys_recovery_state(_ys_pause_path(ys.jst_today())) == "paused")
+    return _ys_publish_state(_ys_pause_path(ys.jst_today())) == "paused"
 
 
 def _ys_recovery_ok(response, url):
@@ -1585,19 +1599,21 @@ def _ys_recovery_ok(response, url):
 
 def _ys_get(url: str) -> requests.Response:
     global _ys_last_access
-    vps = socket.gethostname().casefold() != "mouse"
     path = _ys_pause_path(ys.jst_today())
-    state = _ys_recovery_state(path) if vps else "open"
-    probe = state in ("five", "hour")
-    if state == "paused" or (probe and not ys.claim_flag(path.with_suffix("." + state))):
-        raise RuntimeError("YS HTTP 489 休止中")
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
+    state = _ys_publish_state(path)
+    probe = state in ("five", "hour")
+    if state == "paused" or (probe and not ys.claim_flag(path.with_suffix("." + state))):
+        if os.environ.get("YS_PUBLISH_VPS") == "1":
+            raise YsPublishPaused("YS HTTP 489 休止中")
+        raise RuntimeError("YS HTTP 489 休止中")
     try:
         if probe:
             print(f"[YS 489 PROBE] {state} {url}", flush=True)
         response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        ys.record_access_pause(path.parent / "ys_remaining_last_489.flag", response)
         if probe:
             ok = _ys_recovery_ok(response, url)
             if ok:
@@ -1605,8 +1621,8 @@ def _ys_get(url: str) -> requests.Response:
             print(f"[YS 489 PROBE] {state} HTTP {response.status_code} 復旧={ok}", flush=True)
             if not ok:
                 raise RuntimeError(f"YS 復旧未確認 HTTP {response.status_code}")
-        elif vps and response.status_code == 489:
-            if path.with_suffix(".ok").exists():
+        elif socket.gethostname().casefold() != "mouse" and response.status_code == 489:
+            if os.environ.get("YS_PUBLISH_VPS") != "1" and path.with_suffix(".ok").exists():
                 ys.claim_flag(path.with_suffix(".stop"))
             else:
                 ys.claim_flag(path)
@@ -1631,6 +1647,8 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
     """
     url = ys_item_url(sku)
     resp = _ys_get(url)
+    if resp.status_code == 489 and os.environ.get("YS_PUBLISH_VPS") == "1":
+        raise YsPublishPaused(f"YS 商品ページ HTTP 489: {url}")
     if resp.status_code == 404:
         raise YsItemUnavailableError(f"商品ページなし(404): {url}", state="削除")
     if resp.status_code >= 400:
@@ -1854,6 +1872,10 @@ def heavy_check_detail(
             # 商品詳細ページ解析側(parse_detail_rakuma)が設定した値をそのまま使う。
             # Yahoo!フリマも商品詳細の値（検索時より新しい）を使う。
             rec["item_condition_id"] = item_condition_id
+
+    except YsPublishPaused:
+        release_vendor_item(conn, vendor_name, sku)
+        return None, debug_unavailable_dump, writes_since_commit, 0, 0
 
     except (yahoo.YahooItemUnavailableError, YsItemUnavailableError) as e:
         mark_vendor_item_unavailable(conn, vendor_name, sku, e.state)

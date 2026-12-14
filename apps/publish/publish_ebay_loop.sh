@@ -42,7 +42,7 @@ if [ $? != 0 ]; then
             log_file=\"$LOG_DIR/publish_ebay_\$(date +%Y%m%d).log\"
             echo \"=== \$(date '+%F %T') host=\$(hostname) start publish_ebay ===\" | tee -a \"\$log_file\"
             run_tmp=\$(mktemp -d /tmp/publish_ebay.XXXXXX)
-            PUBLISH_EBAY_LOG_PATH=\"\$log_file\" TMPDIR=\"\$run_tmp\" python3 -m publish_ebay
+            YS_PUBLISH_VPS=1 PUBLISH_EBAY_LOG_PATH=\"\$log_file\" TMPDIR=\"\$run_tmp\" python3 -m publish_ebay
             code=\$?
             rm -rf -- \"\$run_tmp\"
             echo \"=== \$(date '+%F %T') host=\$(hostname) exited with code=\$code ===\" | tee -a \"\$log_file\"

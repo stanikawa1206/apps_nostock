@@ -1,5 +1,7 @@
 """Yahoo!ショッピングの一覧・出品・在庫確認で共用する判定。外部アクセスなし。"""
+from email.utils import parsedate_to_datetime
 import re
+import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
@@ -15,6 +17,48 @@ def claim_flag(path):
     except FileExistsError:
         return False
     return True
+
+
+def access_pauses(path):
+    """既存の端末別フラグから、在庫確認の最終489とYSが指定したアクセス再開時刻を読む。"""
+    try:
+        with path.open(encoding="ascii") as f:
+            lines = f.readlines()
+            if not lines:  # 旧版は空ファイルの更新時刻を使用
+                return path.stat().st_mtime, 0
+    except FileNotFoundError:
+        return 0, 0
+    latest = {"remaining": 0, "retry": 0}
+    for line in lines:
+        key, _, value = line.strip().partition(" ")
+        if key in latest and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+            latest[key] = max(latest[key], float(value))
+    return latest["remaining"], latest["retry"]
+
+
+def record_access_pause(path, response, *, remaining_489=False):
+    header = response.headers.get("Retry-After")
+    now = time.time()
+    until = 0
+    if isinstance(header, str):
+        value = header.strip()
+        try:
+            until = now + int(value) if value.isascii() and value.isdigit() else parsedate_to_datetime(value).timestamp()
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    if not remaining_489 and until <= now:
+        return
+    records = []
+    if remaining_489:
+        records.append(f"remaining {now}\n")
+    elif path.exists() and path.stat().st_size == 0:
+        records.append(f"remaining {path.stat().st_mtime}\n")
+    if until > now:
+        records.append(f"retry {until}\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 追記により、同時に返った短い Retry-After が先に受けた長い期限を上書きしない。
+    with path.open("a", encoding="ascii") as f:
+        f.write("".join(records))
 
 
 def jst_today():

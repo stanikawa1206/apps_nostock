@@ -469,13 +469,13 @@ class YsShopCheckTest(unittest.TestCase):
 
 
 class YsPublishPauseTest(unittest.TestCase):
-    def test_vps_recovery_windows_and_daily_reset(self):
+    def test_non_vps_recovery_windows_and_daily_reset(self):
         from apps.publish import publish_ebay as pe
         from datetime import date
         from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pe, "_PROJECT_ROOT", Path(tmp)), \
              mock.patch.object(pe, "_ys_last_access", 0), \
-             mock.patch.object(pe.socket, "gethostname", return_value="vps") as host, \
+             mock.patch.object(pe.socket, "gethostname", return_value="hp-pc") as host, \
              mock.patch.object(pe.ys, "jst_today", return_value=date(2026, 12, 12)) as day, \
              mock.patch.object(pe.requests, "get", return_value=mock.Mock(status_code=489)) as get:
             self.assertFalse(pe.ys_publish_paused())
@@ -515,9 +515,81 @@ class YsPublishPauseTest(unittest.TestCase):
                 self.assertTrue(pe.ys_publish_paused())
             host.return_value = "MOUSE"
             self.assertFalse(pe.ys_publish_paused())
-            host.return_value = "vps"
+            host.return_value = "hp-pc"
             day.return_value = date(2026, 12, 13)
             self.assertFalse(pe.ys_publish_paused())
+
+
+class YsVpsPauseScopeTest(unittest.TestCase):
+    def test_vps_489_releases_claim_without_marking_sku_failed(self):
+        from pathlib import Path
+        from apps.publish import publish_ebay as pe
+        conn = mock.MagicMock()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pe, "_PROJECT_ROOT", Path(tmp)),
+            mock.patch.dict(os.environ, {"YS_PUBLISH_VPS": "1"}),
+            mock.patch.object(pe.socket, "gethostname", return_value="vps"),
+            mock.patch.object(pe.requests, "get", return_value=mock.Mock(status_code=489, headers={})),
+            mock.patch.object(pe.time, "sleep"),
+            mock.patch.object(pe, "upsert_vendor_item") as save,
+            mock.patch.object(pe, "release_vendor_item") as release,
+        ):
+            result = pe.heavy_check_detail(conn, None, "", "s_1", "p", pe.YS_VENDOR_NAME,
+                                          "", "", None, "", "", "", {}, 0, 0, 0, None, None)
+            self.assertIsNone(result[0])
+            release.assert_called_once_with(conn, pe.YS_VENDOR_NAME, "s_1")
+            save.assert_not_called()
+
+    def test_day_cycle_and_explicit_server_deadline(self):
+        from datetime import date
+        from pathlib import Path
+        from apps.inventory import check_remaining_ebay as cr
+        from apps.publish import publish_ebay as pe
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pe, "_PROJECT_ROOT", Path(tmp)), \
+             mock.patch.object(cr, "PROJECT_ROOT", Path(tmp)), \
+             mock.patch.dict(os.environ, {"YS_PUBLISH_VPS": "1", "YS_REMAINING_CYCLE_START": "100000"}), \
+             mock.patch.object(pe.socket, "gethostname", return_value="vps"), \
+             mock.patch.object(pe.ys, "jst_today", return_value=date(2026, 12, 14)) as day, \
+             mock.patch.object(pe.time, "time", return_value=100001) as clock, \
+             mock.patch.object(pe.time, "sleep"), mock.patch.object(pe.requests, "get") as get:
+            url = "https://example.invalid/"
+            get.return_value = mock.Mock(status_code=489, headers={})
+            pe._ys_get(url)
+            self.assertFalse(cr._ys_remaining_paused())
+            for seconds in (300, 3600, 7200):
+                clock.return_value = 100001 + seconds
+                with self.assertRaises(RuntimeError):
+                    pe._ys_get(url)
+            get.assert_called_once()
+            day.return_value = date(2026, 12, 15)
+            self.assertFalse(pe.ys_publish_paused())
+            with self.assertRaises(cr.YsRemainingPaused):
+                cr._ys_get(url)
+            self.assertFalse(pe.ys_publish_paused())
+            clock.return_value += 5
+            with mock.patch.dict(os.environ, {"YS_REMAINING_CYCLE_START": str(clock.return_value)}):
+                self.assertFalse(cr._ys_remaining_paused())
+            clock.return_value += 7200
+            self.assertTrue(cr._ys_remaining_paused())
+            os.environ["YS_REMAINING_CYCLE_START"] = str(clock.return_value)
+            self.assertFalse(cr._ys_remaining_paused())
+            get.return_value.headers = {"Retry-After": "600"}
+            pe._ys_get(url)
+            self.assertTrue(cr._ys_remaining_paused())
+            day.return_value = date(2026, 12, 16)
+            self.assertTrue(pe.ys_publish_paused())
+            clock.return_value += 600
+            self.assertFalse(cr._ys_remaining_paused())
+            self.assertFalse(pe.ys_publish_paused())
+            from email.utils import formatdate
+            get.return_value.headers = {"Retry-After": formatdate(clock.return_value + 900, usegmt=True)}
+            with self.assertRaises(cr.YsRemainingPaused):
+                cr._ys_get(url)
+            self.assertTrue(pe.ys_publish_paused())
+            clock.return_value += 900
+            self.assertFalse(pe.ys_publish_paused())
+            self.assertTrue(cr._ys_remaining_paused())
 
 
 class YsRemainingWorkerTest(unittest.TestCase):
@@ -539,7 +611,7 @@ class YsRemainingWorkerTest(unittest.TestCase):
                 with self.assertRaises(cr.YsRemainingPaused):
                     cr._ys_get(url)
                 self.assertEqual(get.call_count, 6)
-                with mock.patch.object(cr.time, "time", return_value=path.stat().st_mtime + 3600):
+                with mock.patch.object(cr.time, "time", return_value=cr.ys.access_pauses(path)[0] + 3600):
                     get.return_value.status_code = 200
                     self.assertEqual(cr._ys_get(url).status_code, 200)
             conn, page = mock.MagicMock(), mock.MagicMock()

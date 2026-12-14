@@ -233,16 +233,15 @@ def _ys_last_489_path():
 
 
 def _ys_remaining_paused():
-    if socket.gethostname().casefold() == "mouse":
-        return False
-    last = _ys_last_489_path()
-    if last.exists() and time.time() - last.stat().st_mtime < YS_REMAINING_COOLDOWN_SEC:
+    last_489, retry_until = ys.access_pauses(_ys_last_489_path())
+    now = time.time()
+    if now < retry_until:
         return True
-    publish = last.parent / f"ys_publish_489_{ys.jst_today().isoformat()}.flag"
-    if publish.with_suffix(".stop").exists():
-        return True
-    return (publish.exists() and not publish.with_suffix(".ok").exists()
-            and (publish.with_suffix(".hour").exists() or time.time() - publish.stat().st_mtime < 3600))
+    cycle_start = os.environ.get("YS_REMAINING_CYCLE_START")
+    if cycle_start:
+        return last_489 >= float(cycle_start)
+    return (socket.gethostname().casefold() != "mouse"
+            and now - last_489 < YS_REMAINING_COOLDOWN_SEC)
 
 
 def _ys_get(url: str) -> requests.Response:
@@ -262,8 +261,9 @@ def _ys_get(url: str) -> requests.Response:
     finally:
         _ys_last_access = time.time()
     print(f"[YS REMAINING HTTP] {datetime.now().astimezone().isoformat()} host={host} status={resp.status_code} {url}", flush=True)
-    if resp.status_code == 489 and host != "mouse":
-        _ys_last_489_path().touch()
+    remaining_489 = resp.status_code == 489 and host != "mouse"
+    ys.record_access_pause(_ys_last_489_path(), resp, remaining_489=remaining_489)
+    if remaining_489:
         raise YsRemainingPaused(url)
     resp.encoding = "utf-8"
     return resp
@@ -582,8 +582,8 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
                 AND v.remaining_check_at IS NULL
                 -- VPSで商品ページがHTTP 489になる間も、全体の残数にはYSを含める。
-                AND (v.vendor_name <> N'Yahoo!ショッピング' OR HOST_NAME() = N'MOUSE'
-                     OR (? = 1 AND v.remaining_check_by IS NULL))
+                AND (v.vendor_name <> N'Yahoo!ショッピング' OR (? = 1 AND
+                     (HOST_NAME() = N'MOUSE' OR v.remaining_check_by IS NULL)))
                 AND (
                     (ISNULL(v.remaining_check_by, N'') NOT IN ({RETRY_MARKS_SQL}) AND (
                         v.remaining_check_lock IS NULL
@@ -652,11 +652,14 @@ def _ys_return_to_mouse(conn, sku, worker_name):
     with conn.cursor() as cur:
         cur.execute("""
             UPDATE trx.vendor_item SET remaining_check_lock=NULL, remaining_check_by=N'ys_mouse'
+            OUTPUT inserted.vendor_item_id
             WHERE vendor_name=? AND vendor_item_id=? AND remaining_check_by=?
               AND remaining_check_at IS NULL
         """, YS_VENDOR_NAME, sku, worker_name)
+        handed_off = cur.fetchone() is not None
     conn.commit()
-    print(f"[YS REMAINING] mouseへ引き継ぎ sku={sku}", flush=True)
+    if handed_off:
+        print(f"[YS REMAINING] mouseへ引き継ぎ sku={sku} host={worker_name}", flush=True)
 
 
 def run_remaining_worker(worker_name: str):

@@ -28,6 +28,10 @@ cleanup_run() {
 # この実行を片付けてから終了する
 trap 'cleanup_run; exit 130' INT TERM HUP
 
+# 同一サイクル内で Python が100件ごとに再起動しても、YSの489停止を保つ。
+YS_REMAINING_CYCLE_START=$(date +%s.%N)
+export YS_REMAINING_CYCLE_START
+
 # 無限ループ
 while true; do
   echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] start check_remaining_ebay ==="
