@@ -24,7 +24,9 @@ from apps.adapters.ebay_api import (
     delete_items_from_ebay_batch,
     end_listing_by_id_verified,
     get_listing_status,
+    is_picture_resolution_failure,
     mark_listing_deleted_if_ended,
+    repair_ys_listing_images,
     update_ebay_price_rest,
 )
 from apps.common.utils import get_sql_server_connection, log_listings_change, send_mail
@@ -1043,6 +1045,81 @@ def _clear_price_update_pending(conn, account: str, listing_id: str) -> None:
     if any("_error_25019:" in m for m in cleared):
         policy_event.resolve_price_ok(account, listing_id)
 
+YS_VENDOR_NAME = "Yahoo!ショッピング"
+YS_IMAGE_REPAIR_MARK = "YS画像自動修復"
+_ys_image_repair_tried = set()  # (account, listing_id)。同じプロセスで同じ出品を2回修復しない
+
+
+def _replace_vendor_item_images(conn, sku: str, replaced: Dict[str, str]) -> int:
+    """出品で置き換えた画像 URL を trx.vendor_item（YS のこの SKU）にも同じく置き換える。外した写真はそのまま残す。"""
+    if not replaced:
+        return 0
+    cols = [f"image_url{i}" for i in range(1, 21)]
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {', '.join(cols)} FROM trx.vendor_item WHERE vendor_item_id = ? AND vendor_name = ?",
+                    (sku, YS_VENDOR_NAME))
+        row = cur.fetchone()
+        if not row:
+            return 0
+        values = [replaced.get(v, v) for v in row]
+        if values == list(row):
+            return 0
+        cur.execute(f"UPDATE trx.vendor_item SET {', '.join(c + ' = ?' for c in cols)} "
+                    "WHERE vendor_item_id = ? AND vendor_name = ?", (*values, sku, YS_VENDOR_NAME))
+        n = cur.rowcount
+    conn.commit()
+    return n
+
+
+def _repair_ys_images_and_retry(conn, account: str, listing_id: str, sku: str, usd, resp: Dict[str, Any]):
+    """
+    YS の価格更新が画像の解像度不足(25002)で失敗した時だけ、同じ出品の画像を /i/l/ 等の実寸確認済み URL に
+    直して価格更新を1回だけ再試行する（2026-12-15）。
+    戻り値: (resp, 成功したか, エラーに付け足す説明 or None)。
+    1つの出品につき1回: 同じプロセスで実施済み、または前回の失敗記録（trx.listings.error_message）に
+    実施の記録があれば行わない（失敗時は従来どおり再試行待ち・通知へ）。
+    """
+    key = (account, str(listing_id))
+    if key in _ys_image_repair_tried:
+        return resp, False, f"{YS_IMAGE_REPAIR_MARK}: 実施済みのため再実施なし"
+    _ys_image_repair_tried.add(key)
+    with conn.cursor() as cur:
+        cur.execute("SELECT error_message FROM trx.listings WHERE account = ? AND listing_id = ? AND is_deleted = 0",
+                    (account, listing_id))
+        row = cur.fetchone()
+    conn.commit()
+    if row and YS_IMAGE_REPAIR_MARK in str(row[0] or ""):
+        return resp, False, f"{YS_IMAGE_REPAIR_MARK}: 前回実施済みのため再実施なし"
+
+    try:
+        rep = repair_ys_listing_images(account, sku, str(listing_id))
+    except Exception as e:
+        rep = {"ok": False, "reason": f"例外 {type(e).__name__}: {str(e)[:150]}"}
+    if not rep.get("ok"):
+        return resp, False, f"{YS_IMAGE_REPAIR_MARK}失敗: {rep.get('reason')}"
+
+    try:
+        n = _replace_vendor_item_images(conn, sku, rep.get("replaced") or {})
+        print(f"[YS_IMAGE_REPAIR_DB] sku={sku} vendor_item 更新={n}件", flush=True)
+    except Exception as e:
+        print(f"[YS_IMAGE_REPAIR_DB_NG] sku={sku} {type(e).__name__}: {e}（出品の画像は修復済み）", flush=True)
+
+    try:
+        retry = update_ebay_price_rest(account, sku, usd, debug=True, expected_listing_id=listing_id)
+    except Exception as e:
+        retry = {"success": False, "sku": sku, "error": f"exception:{type(e).__name__}: {str(e)[:150]}",
+                 "old_price": resp.get("old_price")}
+    if retry and retry.get("success"):
+        print(f"[YS_IMAGE_REPAIR_PRICE_OK] account={account} sku={sku} listing_id={listing_id} "
+              f"{rep.get('reason')} → 価格更新成功", flush=True)
+        return retry, True, None
+    retry = retry or {}
+    retry.setdefault("old_price", resp.get("old_price"))
+    print(f"[YS_IMAGE_REPAIR_PRICE_NG] account={account} sku={sku} listing_id={listing_id} "
+          f"error={retry.get('error')}", flush=True)
+    return retry, False, f"{YS_IMAGE_REPAIR_MARK}済み({rep.get('reason')})・価格再試行失敗"
+
+
 def handle_listing_price_update(
     conn,
     vendor_item_id: str,
@@ -1120,6 +1197,14 @@ def handle_listing_price_update(
         ):
             return
 
+    # YS の画像の解像度不足(25002)だけ: 画像を直して1回だけ再試行する。その他のエラー・他の仕入先は従来どおり。
+    repair_note = None
+    if (not did_update and vendor_name == YS_VENDOR_NAME and resp
+            and is_picture_resolution_failure(resp.get("error"))):
+        resp, did_update, repair_note = _repair_ys_images_and_retry(
+            conn, account, listing_id, vendor_item_id, usd, resp)
+        tries += 1
+
     if did_update:
         _clear_price_update_pending(conn, account, listing_id)
         ops_stats.count("価格更新", vendor_name, "成功", account=account, attempts=tries, retried=int(tries > 1))
@@ -1127,6 +1212,8 @@ def handle_listing_price_update(
 
     resp = resp or {}
     error = resp.get("error") or "exception"
+    if repair_note:
+        error += f" / {repair_note}"
     # 集計の原因: eBay のエラー番号（あれば）と一時的な障害かどうか。個別商品のエラーと eBay 全体の障害を分けて数える
     _code = re.search(r"\b(2\d{4}|10007|518|5\d\d)\b", str(error))
     ops_stats.count("価格更新", vendor_name, "失敗",

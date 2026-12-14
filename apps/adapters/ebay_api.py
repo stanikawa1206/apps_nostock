@@ -1906,6 +1906,100 @@ def sync_ys_offer_policy(account, sku, listing_id, allowed_ids, target):
     return True
 
 
+def is_picture_resolution_failure(error_message: str) -> bool:
+    """
+    価格更新(PUT/publish)の 25002 のうち、画像の解像度不足（"The resolution for provided picture(s) ...
+    at least 500 pixels on the longest side"）か。25002 は汎用コードのため本文で判定する（2026-12-15）。
+    """
+    s = str(error_message or "")
+    return (bool(re.match(r"^(inventory_put|publish)_error_25002:", s))
+            and "resolution for provided picture" in s.lower())
+
+
+# inventory_item の GET にだけ付く項目（PUT の本文には入れない）
+_INVENTORY_ITEM_READ_ONLY = ("sku", "groupIds", "inventoryItemGroupKeys")
+
+
+def repair_ys_listing_images(account: str, sku: str, listing_id: str, get=None) -> Dict[str, Any]:
+    """
+    YS の出品の価格更新が画像の解像度不足(25002)で失敗した時だけ使う、出品画像の修復（2026-12-15）。
+    同じ SKU・同じ出品ID・公開中の offer の inventory_item だけを対象にし、画像 URL の並びだけを
+    ys_images.repair_image_urls で作り直して PUT する（数量・タイトル・説明・項目などは GET した値のまま）。
+    PUT の後にもう一度 GET して、画像だけが変わったことを確かめる。価格の再試行は呼び出し元で行う。
+    戻り値: {"ok": bool, "reason": str, "old": [...], "new": [...], "replaced": {元URL: 新URL}}
+    """
+    import json
+    from apps.publish.ys_images import repair_image_urls
+
+    def fail(reason, **kw):
+        print(f"[YS_IMAGE_REPAIR_NG] account={account} sku={sku} listing_id={listing_id} {reason}", flush=True)
+        return dict({"ok": False, "reason": reason}, **kw)
+
+    token = get_access_token_new(account)
+    if not token:
+        return fail("認証不可")
+    found = _inventory_find_offer_by_sku(token, sku)
+    offer_id = found.get("offer_id")
+    if found.get("kind") != "found" or not offer_id:
+        return fail(f"offer取得不可 {found.get('kind')}")
+
+    def offer_ok() -> bool:
+        data = _inventory_get_offer(token, offer_id) or {}
+        listing = data.get("listing") or {}
+        return (data.get("sku") == sku and str(data.get("offerId")) == str(offer_id)
+                and data.get("marketplaceId") == "EBAY_US" and data.get("status") == "PUBLISHED"
+                and listing.get("listingStatus") == "ACTIVE" and bool(listing_id)
+                and str(listing.get("listingId")) == str(listing_id))
+
+    item_url = "https://api.ebay.com/sell/inventory/v1/inventory_item/" + quote(sku, safe="")
+
+    def get_item():
+        r = requests.get(item_url, headers=_ebay_json_headers(token), timeout=30)
+        data = _safe_json(r)
+        return (data if r.status_code == 200 and data.get("sku") == sku else None), r.status_code
+
+    if not offer_ok():
+        return fail("公開状態・出品ID・SKU不一致")
+    before, status = get_item()
+    if before is None:
+        return fail(f"inventory_item取得不可 HTTP {status}")
+    old = list(((before.get("product") or {}).get("imageUrls")) or [])
+    if not old:
+        return fail("画像なし")
+    replaced_map: Dict[str, str] = {}
+    new, why = repair_image_urls(old, get=get, replaced_map=replaced_map)
+    if new is None:
+        return fail(why, old=old)
+
+    body = {k: v for k, v in before.items() if k not in _INVENTORY_ITEM_READ_ONLY}
+    body["product"] = dict(before["product"], imageUrls=new)
+    # GET から PUT までの間に売れて終了していないことを直前に確かめる（数量を古い値で戻さない）
+    if not offer_ok():
+        return fail("PUT直前の公開状態確認NG", old=old)
+    r = requests.put(item_url, headers=_ebay_json_headers(token), json=body, timeout=45)
+    if r.status_code >= 400:
+        code, msg = _extract_error(_safe_json(r))
+        return fail(f"inventory_item PUT {r.status_code} {code} {msg[:150]}", old=old, new=new)
+
+    after, status = get_item()
+    if after is None:
+        return fail(f"PUT後のinventory_item取得不可 HTTP {status}", old=old, new=new)
+
+    def without_images(d):
+        d = {k: v for k, v in d.items() if k not in _INVENTORY_ITEM_READ_ONLY}
+        d["product"] = {k: v for k, v in (d.get("product") or {}).items() if k != "imageUrls"}
+        return json.dumps(d, sort_keys=True, ensure_ascii=False)
+
+    if ((after.get("product") or {}).get("imageUrls") or []) != new:
+        return fail("PUT後の画像が想定と違う", old=old, new=new)
+    if without_images(after) != without_images(before):
+        # 画像以外が変わった（途中で売れて数量が変わった等）。直さずに人の確認に回す
+        return fail("PUT前後で画像以外の項目が違う（要確認）", old=old, new=new)
+    print(f"[YS_IMAGE_REPAIR_OK] account={account} sku={sku} listing_id={listing_id} {why} "
+          f"old={old} new={new}", flush=True)
+    return {"ok": True, "reason": why, "old": old, "new": new, "replaced": replaced_map}
+
+
 def _inventory_publish_offer(token: str, offer_id: str) -> tuple[bool, dict]:
 
     url = f"https://api.ebay.com/sell/inventory/v1/offer/{offer_id}/publish/"

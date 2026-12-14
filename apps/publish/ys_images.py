@@ -114,3 +114,47 @@ def select_ys_images(srcs: List[str], limit: int, get: Optional[Callable] = None
         if len(tried) > 1:
             print(f"[YS IMAGE] 元の URL を使う {src} ({' / '.join(tried)})", flush=True)
     return out
+
+
+def repair_image_urls(urls: List[str], get: Optional[Callable] = None,
+                      clock: Callable[[], float] = time.monotonic,
+                      replaced_map: Optional[dict] = None) -> Tuple[Optional[List[str]], str]:
+    """
+    出品済みの画像 URL の並びを、価格更新の 25002（画像の解像度不足）後の修復用に作り直す（2026-12-15）。
+    戻り値: (新しい並び, 説明)。修復できない・変える必要がない時は (None, 理由)。
+    replaced_map を渡すと {元の URL: 置き換えた URL} を入れる（DB の画像 URL を同じく置き換えるため）。
+      - 並び順はそのまま。YS の画像（/i/<サイズ>/）だけを select_ys_images と同じ基準（/i/l/ 優先・実寸・
+        代替画像でない）で測り、使える URL に置き換える。使える URL が無い写真だけ外す（代わりの画像は入れない）。
+      - YS 以外の URL は測らずにそのまま残す。
+      - 確認が時間切れになったら何も変えない（時間切れで写真を外さない）。YS の写真が1枚も使えなければ修復しない。
+    """
+    get = get or requests.get
+    deadline = clock() + YS_IMAGE_TOTAL_SEC
+    out: List[str] = []
+    replaced = dropped = usable_ys = 0
+    for src in urls:
+        if not _SIZE_PATH_RE.match(src or ""):
+            out.append(src)
+            continue
+        if clock() > deadline:
+            return None, f"確認の時間切れ（{YS_IMAGE_TOTAL_SEC}秒）"
+        tried = []
+        for url in [u for u in (large_url(src), src) if u]:
+            ok, why = measure(url, get)
+            tried.append(f"{url.rsplit('/', 2)[-2]}:{why}")
+            if ok:
+                out.append(url)
+                usable_ys += 1
+                if url != src:
+                    replaced += 1
+                    if replaced_map is not None:
+                        replaced_map[src] = url
+                break
+        else:
+            dropped += 1
+            print(f"[YS IMAGE REPAIR] 外す {src} ({' / '.join(tried)})", flush=True)
+    if not usable_ys:
+        return None, "使える YS の画像なし"
+    if not replaced and not dropped:
+        return None, "置き換える画像なし"
+    return out, f"置換{replaced}枚・除外{dropped}枚"
