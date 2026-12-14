@@ -959,6 +959,22 @@ def run_requested_windows_worker(kind, shared_root):
             return
 
 
+def notify_windows_worker(shared_root, subject, body):
+    """Windows workerの異常通知。端末側にメール設定が無ければ共有.envの値だけを補う。"""
+    keys = ("GMAIL_SENDER_EMAIL", "GMAIL_APP_PASSWORD")
+    if any(not os.getenv(k) for k in keys):
+        try:
+            from dotenv import dotenv_values
+            shared = dotenv_values(Path(shared_root) / ".env")
+            for key in keys:
+                if not os.getenv(key) and shared.get(key):
+                    os.environ[key] = shared[key]
+        except OSError:
+            pass
+    if not send_mail(subject, body):
+        raise SystemExit(1)
+
+
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
