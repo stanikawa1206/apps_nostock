@@ -82,6 +82,7 @@ from apps.adapters import yahoo_fleamarket as yahoo
 from apps.common import yahoo_shopping as ys
 from apps.publish import listing_class
 from apps.publish.listing_images import select_listing_images, upload_upscaled_image
+from apps.publish.ys_images import select_ys_images
 from apps.publish.material_check import (
     adjust_title_materials, check_material_with_cache, description_material_note, ensure_title_labels, material_labels,
 )
@@ -1696,7 +1697,10 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
             f"購入できない isOnSale={it.get('isOnSale')} isAvailable={stock.get('isAvailable')} quantity={qty}: {url}",
             state="売り切れ")
 
-    images = []
+    # ページの width/height は実際の画像と違うことがある（/i/n/ は 600 と書かれて実際は 410px。2026-12-15）。
+    # ページの値は従来の除外条件として絞り込みにだけ使い、使う画像は ys_images で /i/l/ を優先して
+    # 実際に渡す URL の画像を取得し、実寸で決める（取れない・壊れた・小さい・代替画像は使わない）。
+    candidates = []
     for im in ((it.get("images") or {}).get("displayItemImageList") or []):
         src = (im or {}).get("src") or ""
         try:
@@ -1704,9 +1708,8 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
         except (TypeError, ValueError):
             w = h = 0
         if src.startswith("http") and w >= YS_IMAGE_MIN_PX and h >= YS_IMAGE_MIN_PX:
-            images.append(src)
-        if len(images) >= PIC_LIMIT:
-            break
+            candidates.append(src)
+    images = select_ys_images(candidates, PIC_LIMIT)
     if not images:
         raise Exception("no valid images (all <500px or error)")
 
