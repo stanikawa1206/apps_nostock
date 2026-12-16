@@ -233,11 +233,12 @@ SCHEMA_SQL = [
         close_reason NVARCHAR(50), close_detail NVARCHAR(1000), is_excluded BIT,
         fulfillment_policy_id NVARCHAR(100), payment_policy_id NVARCHAR(100), return_policy_id NVARCHAR(100),
         listing_left INT, listing_left_collectibles INT, post_target_collectibles INT,
-        close_reason_collectibles NVARCHAR(50))""",
+        close_reason_collectibles NVARCHAR(50),
+        ys_lt10_policy_id NVARCHAR(50))""",  # 2026-12-11 main() が読む（本番と同じ列）
     "CREATE TABLE mst.execute_pcs (execute_pc NVARCHAR(100) NOT NULL PRIMARY KEY, account NVARCHAR(100), is_active BIT)",
     """CREATE TABLE trx.listings (id INT IDENTITY PRIMARY KEY, listing_id NVARCHAR(50), account NVARCHAR(100),
         start_time DATETIME, vendor_name NVARCHAR(100), vendor_item_id NVARCHAR(200), start_price DECIMAL(12, 2),
-        is_deleted BIT, delete_reason NVARCHAR(100), deleted_at DATETIME)""",
+        is_deleted BIT, delete_reason NVARCHAR(100), deleted_at DATETIME, ys_handling_days TINYINT)""",
     # 区分（Collectibles／非Collectibles）ごとの当日件数は、出品 → 商品 → preset → カテゴリーの is_collectibles で数える
     # （本番と同じ結合。test_take_one_order の列も含める）
     """CREATE TABLE trx.vendor_item (

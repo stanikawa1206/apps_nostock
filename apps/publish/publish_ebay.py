@@ -3812,11 +3812,17 @@ SELECT @lock_execute_pcs = COUNT(*) FROM mst.execute_pcs WITH (TABLOCKX, HOLDLOC
 """
 
 
-def fetch_next_account_and_lock(conn, current_pc):
+def fetch_next_account_and_lock(conn, current_pc, prefer=None, avoid=()):
     """
     並行数が少ないアカウントから優先的に、かつアカウント順に1つ確保する。
     対象は、Collectibles／非Collectibles のどちらかの区分が、終了理由なし（NULL）かつ当日の出品数が目標未満のアカウント。
+    2026-12-16 prefer: {アカウント: 順位}（小さいほど先。指定の無いアカウントは 1）。YS を処理できる端末が、
+    YS の候補のあるアカウントを 0 にして先に取る。順位が同じなら従来どおり（稼働中の台数 → アカウント名）。
+    avoid: この端末が取り直さないアカウント（区分に YS しか残っておらず、当日 YS を出品できないため解放した担当）。
+    どちらも省略時は従来と同じ。8台の上限・未達の条件・ロックの順番は変えない。
     """
+    prefer_json = json.dumps([[a, int(t)] for a, t in (prefer or {}).items()], ensure_ascii=False)
+    avoid_json = json.dumps(list(avoid or ()), ensure_ascii=False)
     sql = SQL_LOCK_EXECUTE_PCS + f"""
     UPDATE TOP (1) mst.execute_pcs
     SET account = Target.account
@@ -3835,6 +3841,8 @@ def fetch_next_account_and_lock(conn, current_pc):
               AND execute_pc <> ?
             GROUP BY account
         ) W ON A.account = W.account
+        LEFT JOIN OPENJSON(?) WITH (account NVARCHAR(100) '$[0]', tier INT '$[1]') PF
+            ON PF.account COLLATE DATABASE_DEFAULT = A.account
         WHERE A.is_excluded = 0
           AND (
                 (A.close_reason IS NULL
@@ -3843,14 +3851,17 @@ def fetch_next_account_and_lock(conn, current_pc):
                  AND {listing_class.today_count_sql('A.account', listing_class.COLLECTIBLES)} < ISNULL(A.post_target_collectibles, 0))
           )
           AND ISNULL(W.active_workers, 0) < ?  -- MAX_PARALLEL_PC
-        ORDER BY 
+          AND NOT EXISTS (SELECT 1 FROM OPENJSON(?) WITH (account NVARCHAR(100) '$') AV
+                           WHERE AV.account COLLATE DATABASE_DEFAULT = A.account)
+        ORDER BY
+            ISNULL(PF.tier, 1) ASC,          -- 0. 端末ごとの順位（YS を処理できる端末は YS の候補のあるアカウント。2026-12-16）
             ISNULL(W.active_workers, 0) ASC, -- 1. 稼働中のWorkerが少ないアカウントを優先(分散)
             A.account ASC                    -- 2. アカウント名順(順繰り)
     ) AS Target
     WHERE P.execute_pc = ? AND P.is_active = 1;
     """
     with conn.cursor() as cur:
-        cur.execute(sql, (current_pc, MAX_PARALLEL_PC, current_pc))
+        cur.execute(sql, (current_pc, prefer_json, MAX_PARALLEL_PC, avoid_json, current_pc))
         row = cur.fetchone()
         conn.commit()
         # OUTER APPLY化により、候補が無い場合も1行返るが account 等は NULL になる
@@ -4092,6 +4103,18 @@ BEGIN
       );
 END
 
+-- ①''' YS の順番（2026-12-16 端末ごとの YS の割当）。@ys_pref = 1: YS を先（YS を処理できる mouse・hp-pc）、
+-- 2: YS を最後（VPS・YS 停止中の端末は R/Y 等を先）、0: 仕入先の publish_priority のまま。YS 以外の順番は変えない。
+-- 確保する前の残りの件数（YS／YS 以外。商品単位）を返し、担当の切り替えの判断に使う。
+DECLARE @ys_pref INT = 0;
+IF @ys_pref = 1
+    UPDATE @all SET prio = -2147483647 WHERE vendor_name = N'Yahoo!ショッピング';
+ELSE IF @ys_pref = 2
+    UPDATE @all SET prio = 2147483647 WHERE vendor_name = N'Yahoo!ショッピング';
+DECLARE @ys_left INT = (SELECT COUNT(DISTINCT vendor_item_id) FROM @all WHERE vendor_name = N'Yahoo!ショッピング');
+DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, vendor_item_id FROM @all
+                                                 WHERE vendor_name <> N'Yahoo!ショッピング') o);
+
 -- 最小優先度の候補を、仕入先での出品日時が新しい順に先頭N件。base関数は同一商品を複数行返し得るため1商品1行に絞る。
 -- 出品日時は vendor_created_at。ラクマ・Yahoo!フリマは検索結果に出品日時が無く NULL なので、
 -- この仕組みで最初に取り込んだ日時（created_at）で代える。同じ日時は仕入先・商品IDの順。
@@ -4163,6 +4186,8 @@ SELECT
     @cand_count AS cand_count,
     @rakuma_paused AS rakuma_paused_count,
     @ys_paused AS ys_paused_count,
+    @ys_left AS ys_left_count,
+    @other_left AS other_left_count,
     r.vendor_item_id, r.vendor_name, r.price, r.shipping_region, r.shipping_days,
     r.preset, r.mode, r.default_brand_en, r.category_id_ebay, r.department, r.type_ebay,
     r.category_group, r.low_jpy_target, r.high_jpy_target, r.item_condition_id,
@@ -4202,6 +4227,154 @@ TAKE_ONE_NO_YS_SQL = TAKE_ONE_SQL.replace("DECLARE @skip_ys BIT = 0;", "DECLARE 
 TAKE_YS_PAUSED = "YS_PAUSED"
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
 
+# ===== 2026-12-16 端末ごとの YS の割当 =====
+# 12/16 は川島の残りの候補（非Collectibles 3,459件）が YS だけで、川島の担当の VPS 3台は 489 でその日の YS を止めていたため、
+# ログを出さずに 60秒待ちを繰り返して数時間ほぼ出品しなかった。一方 YS を処理できる mouse・hp-pc は BUZZ から離れなかった。
+#   ・YS を処理できる端末（VPS 以外で YS を止めていない。mouse・hp-pc）: YS を先に取る。担当を選ぶときは、
+#     出品できる YS の候補が未達の区分にあるアカウントを先にする。担当の YS が尽き、他のアカウントに YS があれば移る。
+#     どこにも YS が無ければ従来の順番（R/Y 等）。
+#   ・VPS・YS を止めている端末: R/Y 等を先に取る（YS は最後）。489 によるその端末の当日の YS 停止は従来どおり。
+#     停止が当日中続く（VPS の 489・hp-pc の復旧後の再 489）ときに区分に YS しか残っていなければ、EMPTY を書かずに
+#     担当を解放して他のアカウントへ移る（YS は mouse・hp-pc が出品する）。hp-pc の一時停止（5分・1時間後の復旧確認）は従来どおり待つ。
+TAKE_ONE_YS_FIRST_SQL = TAKE_ONE_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 1;")
+TAKE_ONE_YS_LAST_SQL = TAKE_ONE_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 2;")
+TAKE_ONE_NO_YS_SQL = TAKE_ONE_NO_YS_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 2;")
+
+# アカウントの区分ごとの、出品できる YS／YS 以外の候補の件数（読み取りだけ。確保しない）。TAKE_ONE_SQL の ① 〜 ①'' と
+# 同じ条件で両区分を1回で数える。引数: @account, preset_group, ラクマ障害の判定のワーカー名, スマートウォッチの4つ。
+_TAKE_ONE_HEAD = TAKE_ONE_SQL.split("-- 最小優先度の候補を、")[0]
+_CLASS_FILTER = "WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?\n"
+assert _TAKE_ONE_HEAD.count(_CLASS_FILTER) == 1
+YS_PROBE_SQL = _TAKE_ONE_HEAD.replace(_CLASS_FILTER, "WHERE 1 = 1\n") + """
+SELECT ISNULL(CAST(is_collectibles AS int), 0) AS cls,
+       COUNT(DISTINCT CASE WHEN vendor_name = N'Yahoo!ショッピング' THEN vendor_item_id END) AS ys_n,
+       COUNT(DISTINCT CASE WHEN vendor_name <> N'Yahoo!ショッピング' THEN vendor_name + N'|' + vendor_item_id END) AS other_n
+FROM @all
+GROUP BY ISNULL(CAST(is_collectibles AS int), 0);
+"""
+
+# 担当の選び直し・切り替えのための YS の候補の確認結果を使い回す秒数（アカウントごとに base 関数を1回評価する。数秒/件）
+YS_PROBE_TTL_SEC = 300
+# 区分に YS しか残っておらず当日中 YS を出品できない端末が担当を解放したとき、そのアカウントを取り直さない秒数
+ACCOUNT_AVOID_SEC = 600
+# {account: (確認した time.time(), {区分: YS の件数})}。取った結果（YS が0件）でも更新する
+_ys_probe_cache: Dict[str, Tuple[float, Dict[str, int]]] = {}
+
+
+def ys_worker_mode() -> str:
+    """'ys': YS を先に取る（VPS 以外で、この端末が YS を止めていない）。'other': R/Y 等を先に取る（VPS・YS 停止中）。"""
+    if os.environ.get("YS_PUBLISH_VPS") == "1" or ys_publish_paused():
+        return "other"
+    return "ys"
+
+
+def ys_pause_is_final() -> bool:
+    """この端末の YS の停止が当日中続くか（VPS の 489、hp-pc の復旧後の再 489。mouse は止めない）。
+    hp-pc の 5分・1時間後の復旧確認を待つ間や、YS の Retry-After による短い停止は False（従来どおり待つ）。"""
+    path = _ys_pause_path(ys.jst_today())
+    if os.environ.get("YS_PUBLISH_VPS") == "1":
+        return path.exists()
+    if socket.gethostname().casefold() == "mouse":
+        return False
+    return path.with_suffix(".stop").exists()
+
+
+SQL_SELECT_YS_ELIGIBLE_ACCOUNTS = f"""
+SELECT A.account, A.preset_group,
+       CASE WHEN A.close_reason IS NULL
+             AND {listing_class.today_count_sql('A.account', listing_class.NON_COLLECTIBLES)} < ISNULL(A.post_target, 0)
+            THEN 1 ELSE 0 END AS nc_open,
+       CASE WHEN A.close_reason_collectibles IS NULL
+             AND {listing_class.today_count_sql('A.account', listing_class.COLLECTIBLES)} < ISNULL(A.post_target_collectibles, 0)
+            THEN 1 ELSE 0 END AS c_open
+FROM mst.ebay_accounts A
+LEFT JOIN (
+    SELECT account, COUNT(*) AS active_workers FROM mst.execute_pcs
+    WHERE account IS NOT NULL AND execute_pc <> ? GROUP BY account
+) W ON A.account = W.account
+WHERE A.is_excluded = 0
+  AND ISNULL(W.active_workers, 0) < ?
+  AND EXISTS (SELECT 1 FROM mst.presets_price_ranges r
+               WHERE r.preset_group = A.preset_group AND r.vendor_code = 'YS' AND r.delete_flag = 0)
+"""
+
+
+def ys_note_left(account, cls, ys_left):
+    """取った結果の YS の残り件数で、確認結果のキャッシュを直す（古い確認で同じアカウントへ戻らない）。"""
+    if ys_left is None:
+        return
+    # 未確認のアカウントは確認時刻0（もう一方の区分は未確認なので、次の確認で数え直す）
+    at, counts = _ys_probe_cache.get(account, (0.0, {}))
+    counts = dict(counts)
+    counts[cls] = ys_left
+    _ys_probe_cache[account] = (at, counts)
+
+
+def ys_accounts_with_candidates(current_pc, exclude=()) -> Optional[Dict[str, int]]:
+    """
+    YS の価格帯を持ち、この端末が担当できる（未達の区分があり8台未満）アカウントの、未達の区分の YS の候補の件数。
+    {account: 件数}（0件のアカウントも含む）。確認は別の接続の読み取りだけで、execute_pcs のロックの外で行う。
+    確認できなかったときは None（呼び出し側は従来の順番にする）。
+    """
+    pconn = None
+    try:
+        pconn = get_sql_server_connection()
+        cur = pconn.cursor()
+        cur.execute(SQL_SELECT_YS_ELIGIBLE_ACCOUNTS, (current_pc, MAX_PARALLEL_PC))
+        eligible = [(r[0].strip(), r[1].strip(),
+                     [c for c, o in ((listing_class.NON_COLLECTIBLES, r[2]), (listing_class.COLLECTIBLES, r[3])) if o])
+                    for r in cur.fetchall()]
+        pconn.commit()
+        # 確認用の接続にも、確保時と同じ一時表（この接続では空）を作る（TAKE_ONE_SQL の ① が参照する）
+        cur.execute("CREATE TABLE #ys_publish_attempted (vendor_item_id NVARCHAR(200) COLLATE DATABASE_DEFAULT PRIMARY KEY)")
+        pconn.commit()
+        result = {}
+        for account, group, open_classes in eligible:
+            if account in exclude or not open_classes:
+                continue
+            cached = _ys_probe_cache.get(account)
+            if not cached or time.time() - cached[0] >= YS_PROBE_TTL_SEC:
+                t0 = time.time()
+                cur.execute(YS_PROBE_SQL, (account, group, get_processing_by(), *smartwatch_take_params(account)))
+                counts = {listing_class.COLLECTIBLES if r[0] else listing_class.NON_COLLECTIBLES: int(r[1] or 0)
+                          for r in cur.fetchall()}
+                pconn.commit()
+                cached = (time.time(), counts)
+                _ys_probe_cache[account] = cached
+                print(f"[YS_PROBE] account={account} 区分ごとのYS候補={counts} ({time.time() - t0:.1f}s)", flush=True)
+            result[account] = sum(cached[1].get(c, 0) for c in open_classes)
+        return result
+    except Exception as e:  # 確認できないだけで出品は止めない（従来の順番で選ぶ）
+        print(f"[YS_PROBE][WARN] YS の候補を確認できませんでした（従来の順番で選びます）: {e!r}", flush=True)
+        return None
+    finally:
+        if pconn is not None:
+            try:
+                pconn.close()
+            except Exception:
+                pass
+
+
+def account_route(current_pc, avoid_until, now=None):
+    """
+    担当を選ぶ前に、この端末の (mode, prefer, avoid) を決める（fetch_next_account_and_lock の引数。2026-12-16）。
+      mode  : ys_worker_mode()（'ys' = YS を処理できる / 'other' = VPS・YS 停止中）
+      prefer: mode='ys' のとき、未達の区分に出品できる YS の候補があるアカウントを順位0に（どこにも無い・確認できない
+              ときは None = 従来の順番）。mode='other' は None（従来の順番。候補の中で R/Y 等を先に取る）。
+      avoid : 期限内の取り直さないアカウント（RELEASE で解放した担当）。期限切れは消す。
+    """
+    now = time.time() if now is None else now
+    for a in [a for a, t in avoid_until.items() if t <= now]:
+        del avoid_until[a]
+    avoid = sorted(avoid_until)
+    mode = ys_worker_mode()
+    prefer = None
+    if mode == "ys":
+        counts = ys_accounts_with_candidates(current_pc, exclude=set(avoid))
+        if counts:
+            prefer = {a: 0 for a, n in counts.items() if n > 0} or None
+    return mode, prefer, avoid
+
 
 def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_collectibles=False):
     """
@@ -4225,7 +4398,13 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         t_start = time.time()
         try:
             with conn.cursor() as cur:
-                sql = TAKE_ONE_NO_YS_SQL if ys_publish_paused() else TAKE_ONE_SQL
+                # YS 停止中は YS を外す。それ以外は端末ごとの YS の順番（2026-12-16。ys_worker_mode 参照）
+                if ys_publish_paused():
+                    sql = TAKE_ONE_NO_YS_SQL
+                elif os.environ.get("YS_PUBLISH_VPS") == "1":
+                    sql = TAKE_ONE_YS_LAST_SQL
+                else:
+                    sql = TAKE_ONE_YS_FIRST_SQL
                 cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                                            *smartwatch_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))
@@ -4249,6 +4428,9 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         rakuma_paused_count = result.pop("rakuma_paused_count")
 
         ys_paused_count = result.pop("ys_paused_count", 0)
+        # 区分に残っている YS／YS 以外の候補の件数（担当の切り替えの判断用。取った行に _ys_left・_other_left で付ける）
+        ys_left = result.pop("ys_left_count", None)
+        other_left = result.pop("other_left_count", None)
         if cand_count == 0 and ys_paused_count > 0:
             return TAKE_YS_PAUSED
         if cand_count == 0 and rakuma_paused_count > 0:
@@ -4280,6 +4462,8 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         high_target = result.get('high_jpy_target', 0)
 
         print(f"[〇価格OK] account={account_name} SKU={sku} 価格={price} 価格range {low_target}～{high_target} {preset_group}-{category_grp} (Time: {elapsed:.3f}s)")
+        result["_ys_left"] = ys_left
+        result["_other_left"] = other_left
         return result
 
 
@@ -4288,16 +4472,22 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
 CLASS_SLOT_WAIT_SEC = 2
 
 
-def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None):
+def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None, state=None):
     """
     アカウントの区分（Collectibles／非Collectibles）のうち、まだ終わっていない区分から出品候補を1件取る（2026-11-17）。
     picks は、この worker がこのアカウントで区分ごとに候補を取った回数（呼び出し側がアカウントごとに持ち、ここで増やす）。
+    state は、この worker のこのアカウントでの YS の状況（呼び出し側がアカウントごとに持つ。2026-12-16）。
+    state["avoid"] は担当を選んだときの取り直さないアカウント（SWITCH の移り先にしない）。
 
     戻り値 (kind, row, x):
       ("ROW", 候補, 処理枠の名前) … 処理が終わったら listing_class.release_class_slot(conn, 処理枠) で返す
       ("BLOCKED", None, None)     … 別workerが新規出品制限を検知済み
       ("FINISHED", None, None)    … 両区分とも終了（DONE・EMPTY・LIMIT など）
       ("WAIT", None, 秒数)        … 他workerの処理中で枠が空いていない／ラクマの障害中。待って取り直す
+      ("RELEASE", None, 理由)     … 未達の区分に YS しか残っておらず、この端末は当日 YS を出品できない。
+                                    EMPTY を書かずに担当を解放する（YS は mouse・hp-pc が出品する。2026-12-16）
+      ("SWITCH", None, 理由)      … YS を処理できる端末で、担当の未達の区分の YS が尽き、他のアカウントに YS がある。
+                                    取った YS 以外の候補は手放し済み。担当を解放して YS のあるアカウントへ移る（2026-12-16）
 
     当日の出品数が目標に達した（目標0件を含む）区分は DONE、候補が無い区分は EMPTY を、その場で書く。
     どちらの区分から取るかは Collectibles 優先（2026-11-18。listing_class.class_pick_order）:
@@ -4325,6 +4515,20 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
 
     now = time.time() if now is None else now
     picks = {} if picks is None else picks
+    state = {} if state is None else state
+    ys_only = state.setdefault("ys_only", set())  # YS しか残っておらず、この端末は当日 YS を出品できない区分
+
+    def _release_reason():
+        if open_classes and all(c in ys_only and paused_until.get(c, 0) > now for c in open_classes):
+            labels = "・".join(listing_class.LABEL[c] for c in open_classes)
+            return (f"未達の区分（{labels}）の候補は YS だけで、この端末は当日 YS を出品できない"
+                    f"（489 による停止）ため、在庫切れにせず担当を解放します")
+        return None
+
+    reason = _release_reason()
+    if reason:
+        return "RELEASE", None, reason
+
     ready = listing_class.class_pick_order([c for c in open_classes if paused_until.get(c, 0) <= now], picks)
     closed_now = False
     for c in ready:
@@ -4337,6 +4541,15 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
         except BaseException:
             listing_class.release_class_slot(conn, slot)
             raise
+        if row is TAKE_YS_PAUSED and ys_pause_is_final():
+            # 区分の候補は YS だけで、この端末は当日中 YS を出品できない。待たずにこの区分をこの担当では諦める
+            # （EMPTY は書かない。他の区分が残っていればそちらを続け、無ければ RELEASE で担当を解放する）
+            listing_class.release_class_slot(conn, slot)
+            ys_only.add(c)
+            paused_until[c] = now + ACCOUNT_AVOID_SEC
+            print(f"[YS_ROUTE] account={acct.account} {listing_class.LABEL[c]}の候補は YS だけで、"
+                  f"この端末は当日 YS を止めています（他の端末に任せます）", flush=True)
+            continue
         if row is TAKE_RAKUMA_PAUSED or row is TAKE_YS_PAUSED:
             listing_class.release_class_slot(conn, slot)
             paused_until[c] = now + RAKUMA_PAUSED_WAIT_SEC
@@ -4349,9 +4562,34 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
                 print(f"[INFO] {acct.account} {listing_class.LABEL[c]}の在庫枯渇")
             closed_now = True
             continue
+        ys_left = row.get("_ys_left")
+        if ys_left is not None and ys_worker_mode() == "ys":
+            # YS を処理できる端末: 担当の未達の区分の YS が全部尽きたら、YS のある他のアカウントへ移る
+            # （_ys_left は取る前の件数。取った行が YS ならその分を引いた残り）
+            ys_left = max(0, ys_left - (1 if row.get("vendor_name") == YS_VENDOR_NAME else 0))
+            ys_note_left(acct.account, c, ys_left)
+            ys_empty = state.setdefault("ys_empty", set())
+            if ys_left > 0:
+                ys_empty.discard(c)
+            else:
+                ys_empty.add(c)
+            if row.get("vendor_name") != YS_VENDOR_NAME and all(oc in ys_empty for oc in open_classes):
+                # 取り直さないアカウント（state["avoid"]。fetch_next_account_and_lock でも取らない）へは移らない
+                # （YS 停止中に解放した担当が、日付が替わって YS を処理できるようになった後も期限まで残る。2026-12-16）
+                others = ys_accounts_with_candidates(socket.gethostname().strip(),
+                                                     exclude={acct.account} | set(state.get("avoid", ())))
+                found = {a: n for a, n in (others or {}).items() if n > 0}
+                if found:
+                    release_vendor_item(conn, row["vendor_name"], row["vendor_item_id"])
+                    listing_class.release_class_slot(conn, slot)
+                    return "SWITCH", None, (f"担当の未達の区分の YS 候補が尽きたため、YS 候補のあるアカウント {found} へ移ります"
+                                            f"（取った {row['vendor_name']} の {row['vendor_item_id']} は手放しました）")
         picks[c] = picks.get(c, 0) + 1
         return "ROW", row, slot
 
+    reason = _release_reason()
+    if reason:
+        return "RELEASE", None, reason
     if closed_now:
         return "WAIT", None, 0  # 区分を終えたので、すぐに状態を読み直す
     waits = [paused_until[c] - now for c in open_classes if paused_until.get(c, 0) > now]
@@ -4428,6 +4666,8 @@ def main():
         cur.execute("CREATE TABLE #ys_publish_attempted (vendor_item_id NVARCHAR(200) COLLATE DATABASE_DEFAULT PRIMARY KEY)")
     conn.commit()
     summary_success = {}
+    # この端末が取り直さないアカウントと期限（time.time()）。区分に YS しか残っておらず当日 YS を出品できずに解放した担当（2026-12-16）
+    avoid_until = {}
     driver = None
 
     try:
@@ -4470,7 +4710,13 @@ def main():
                 # どちらかの区分が終了理由なし（NULL）かつ当日の出品数が目標未満のアカウントを1件確保する。
                 # DONE/EMPTY/LIMIT/BLOCKEDいずれも区分の終了理由が非NULLになるため、
                 # ここで None が返るのは「今すぐ処理できるアカウントが無い」状態。
-                acct = fetch_next_account_and_lock(conn, current_pc)
+                # 2026-12-16 端末ごとの YS の割当（account_route 参照）。順位・取り直さないアカウントの確認は
+                # execute_pcs のロックの外（読み取りだけ）で行い、割当自体は従来の SQL（8台上限・未達の条件）で行う。
+                route_mode, prefer, avoid = account_route(current_pc, avoid_until)
+                acct = fetch_next_account_and_lock(conn, current_pc, prefer=prefer, avoid=avoid)
+                print(f"[ACCT_ROUTE] pc={current_pc} mode={route_mode} "
+                      f"YS候補のあるアカウントを優先={sorted(prefer) if prefer else 'なし（従来の順番）'} "
+                      f"取り直さない={avoid or 'なし'} → 割当={acct.account if acct else 'なし'}", flush=True)
 
                 if not acct:
                     # ===== LIMIT待機 =====
@@ -4487,7 +4733,9 @@ def main():
                     # 処理できるアカウントが無く、かつLIMIT中のアカウントも1件も無い。
                     # これでようやく「全アカウントの処理が終わった」と言えるため、
                     # ここで初めてプロセス全体を終了させる。
-                    print("[INFO] 実行可能なアカウントがなく、LIMIT中のアカウントもありません。終了します。")
+                    print("[INFO] 実行可能なアカウントがなく、LIMIT中のアカウントもありません。終了します。"
+                          + (f"（YS しか残っておらず当日 YS を出品できないため解放した担当: {avoid}。"
+                             f"在庫切れにはしていないので YS は他の端末が出品します）" if avoid else ""))
                     break
 
                 print(f"🚀 アカウント開始: {acct.account} (Target: 非Collectibles {acct.post_target} / "
@@ -4531,6 +4779,9 @@ def main():
                 paused_until = {}
                 # 区分ごとの、このアカウントで候補を取った回数（Collectibles 優先の比を数える）
                 class_picks = {}
+                # このアカウントでの YS の状況（pick_next_item の state）と、担当を手放す理由（2026-12-16）
+                ys_state = {"avoid": set(avoid)}
+                route_reason = None
                 while not stop_all:
                     # UNPUBLISHED再公開待ち（保留）の再処理。当日の目標達成（DONE）の判定より前に行う
                     retry_pending_orphan_republishes(conn, acct.account)
@@ -4542,7 +4793,19 @@ def main():
                         cdn_mode_until = None
 
                     # Collectibles／非Collectibles のうち、まだ終わっていない区分から1件を取る（区分の DONE・EMPTY は中で書く）
-                    kind, row, slot = pick_next_item(conn, acct, processing_by, paused_until, picks=class_picks)
+                    kind, row, slot = pick_next_item(conn, acct, processing_by, paused_until, picks=class_picks,
+                                                     state=ys_state)
+
+                    # [担当の解放（区分は終了しない）] 2026-12-16。RELEASE: 未達の区分に YS しか残っておらず、
+                    # この端末は当日 YS を出品できない → しばらくこのアカウントを取り直さない。
+                    # SWITCH: YS を処理できる端末で担当の YS が尽き、他のアカウントに YS がある → YS のあるアカウントへ。
+                    # どちらも EMPTY・DONE は書かない（他の端末はこのアカウントを続ける）。
+                    if kind in ("RELEASE", "SWITCH"):
+                        route_reason = f"{kind}: {slot}"
+                        if kind == "RELEASE":
+                            avoid_until[acct.account] = time.time() + ACCOUNT_AVOID_SEC
+                        print(f"[ACCT_ROUTE] pc={current_pc} account={acct.account} {route_reason}", flush=True)
+                        break
 
                     # [アカウント終了⓪: BLOCKED] 同じアカウントを処理中の別workerが新規出品制限を検知済み。
                     # 制限中は出品が全件失敗するため、このworkerも次の商品へ進まずに終える
@@ -4773,7 +5036,7 @@ def main():
                 # 外側 while はここでは終わらず、次のアカウントを取りに戻る。
                 release_pc_and_close_account(conn, current_pc, acct.account, close_reason, close_detail)
                 summary_success[acct.account] = summary_success.get(acct.account, 0) + acct_success.get(acct.account, 0)
-                print(f"🏁 アカウント終了: {acct.account} (Reason: {close_reason or '区分ごとに記録'})")
+                print(f"🏁 アカウント終了: {acct.account} (Reason: {close_reason or route_reason or '区分ごとに記録'})")
 
 
         # [publish_ebay 全体の終了②] 外側 while を抜けた＝

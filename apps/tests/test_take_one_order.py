@@ -54,6 +54,15 @@ OBJECTS = [
 ]
 
 
+def take_conn():
+    """main() と同じく、候補を取る接続に YS の確保済み一時表（#ys_publish_attempted）を作る。"""
+    conn = pe.get_sql_server_connection()
+    conn.cursor().execute(
+        "CREATE TABLE #ys_publish_attempted (vendor_item_id NVARCHAR(200) COLLATE DATABASE_DEFAULT PRIMARY KEY)")
+    conn.commit()
+    return conn
+
+
 class TakeOneOrderTest(DbTestBase):
     @classmethod
     def setUpClass(cls):
@@ -89,7 +98,7 @@ class TakeOneOrderTest(DbTestBase):
         self.conn.commit()
 
     def take_all(self, group="g", worker="w1", collectibles=False):
-        conn = pe.get_sql_server_connection()
+        conn = take_conn()
         try:
             got = []
             while True:
@@ -138,7 +147,7 @@ class TakeOneOrderTest(DbTestBase):
         try:
             hc = holder.cursor()
             hc.execute("UPDATE trx.vendor_item SET processing_by = N'other' WHERE vendor_item_id = N'n1'")  # 未 commit
-            conn = pe.get_sql_server_connection()
+            conn = take_conn()
             try:
                 t0 = time.time()
                 row = pe.take_one_vendor_item(conn, "g", "w2", "acct")
@@ -160,7 +169,7 @@ class TakeOneOrderTest(DbTestBase):
         # 全台の停止（ラクマ障害_停止期限 = 今から10分後）
         self.sql("INSERT INTO mst.control VALUES (N'ラクマ障害_停止期限', DATEDIFF(SECOND, '20000101', SYSDATETIME()) + 600)")
         self.conn.commit()
-        conn = pe.get_sql_server_connection()
+        conn = take_conn()
         try:
             got = [pe.take_one_vendor_item(conn, "g", "w1", "acct")["vendor_item_id"] for _ in range(2)]
         finally:
@@ -286,7 +295,7 @@ class SmartwatchTakeOneTest(DbTestBase):
         self.conn.commit()
 
     def take_all_acct(self, account):
-        conn = pe.get_sql_server_connection()
+        conn = take_conn()
         try:
             got = []
             while True:
