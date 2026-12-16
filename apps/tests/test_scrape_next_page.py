@@ -780,5 +780,99 @@ class YsVariationLtTest(unittest.TestCase):
             publish.assert_not_called()
 
 
+def ys_zero_html(code="zeroMatchCategory", results="null", error=True):
+    """検索0件の応答（2026-12-16 実測の形）。results="null"/"missing"、error=False で searchError なし。"""
+    import json
+    bff = {"searchHeader": {}}
+    if results == "null":
+        bff["searchResults"] = None
+    if error:
+        bff["searchError"] = {"queryMessage": "", "errorCode": code, "reSearchInfo": {"conditions": []}}
+    data = {"props": {"initialState": {"bff": bff}}}
+    return f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+
+
+class YsZeroMatchTest(unittest.TestCase):
+    """カテゴリー一覧の検索0件（searchResults=null + zeroMatchCategory）だけを正常0件にする。"""
+
+    def setUp(self):
+        for target, value in (("write_status", None), ("print", None)):
+            patch = mock.patch.object(sw, target) if target != "print" else mock.patch("builtins.print")
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_parse_zero_match_only_when_allowed(self):
+        self.assertEqual(sw.ys_parse_search_page(ys_zero_html(), allow_zero_match=True), ([], 0))
+        with self.assertRaises(TypeError):
+            sw.ys_parse_search_page(ys_zero_html())  # 既定（2ページ目以降）は従来どおり例外
+
+    def test_parse_unknown_null_missing_or_other_code_stays_error(self):
+        for html, exc in ((ys_zero_html(error=False), TypeError),
+                          (ys_zero_html(code="zeroMatchKeyword"), TypeError),
+                          (ys_zero_html(code=None), TypeError),
+                          (ys_zero_html(results="missing"), KeyError)):
+            with self.assertRaises(exc):
+                sw.ys_parse_search_page(html, allow_zero_match=True)
+
+    def test_parse_normal_page_unchanged(self):
+        html = ys_html([ys_item("s", 1), ys_item("s", 2)], 2)
+        self.assertEqual(sw.ys_parse_search_page(html, allow_zero_match=True), sw.ys_parse_search_page(html))
+        self.assertEqual(len(sw.ys_parse_search_page(html)[0]), 2)
+
+    def test_distributed_zero_range_finishes_with_zero(self):
+        fetch = mock.Mock(return_value=ys_zero_html())
+        pages, total, seen, leaves, incomplete = sw.ys_collect_category(1647, 7261, 7261, fetch=fetch, distributed=True)
+        self.assertEqual((pages, total, seen, leaves, incomplete), (1, 0, {}, [(7261, 7261, 0)], []))
+        fetch.assert_called_once()
+
+    def test_zero_match_on_later_page_is_error_not_truncation(self):
+        first = ys_html([ys_item("s", i) for i in range(30)], 41)
+        for distributed in (True, False):
+            fetch = mock.Mock(side_effect=[first, ys_zero_html()])
+            with self.assertRaises(TypeError):
+                sw.ys_collect_category(1, 1, 10000, fetch=fetch, distributed=distributed)
+
+    def test_split_keeps_items_of_other_ranges(self):
+        from urllib.parse import urlparse, parse_qs
+
+        def fetch(url):
+            q = parse_qs(urlparse(url).query)
+            lo, hi = int(q["pf"][0]), int(q["pt"][0])
+            if (lo, hi) == (100, 103):
+                return ys_html([ys_item("s", "root")], 2000)
+            if (lo, hi) == (100, 101):
+                return ys_zero_html()
+            return ys_html([ys_item("s", f"{lo}-{hi}")], 1)
+        pages, total, seen, leaves, incomplete = sw.ys_collect_category(22701, 100, 103, fetch=fetch)
+        self.assertEqual(total, 2000)
+        self.assertIn("s_102-103", seen)
+        self.assertIn((100, 101, 0), leaves)
+        self.assertEqual(incomplete, [])
+
+    def test_store_search_zero_first_page(self):
+        with mock.patch.object(sw, "ys_get", return_value=mock.Mock(text=ys_zero_html())):
+            self.assertEqual(sw.ys_collect("s", 1, 100, 200), (1, 0, 0, [], {}))
+
+    def test_zero_job_finishes_done_without_marking_anything(self):
+        payload = dict(PAYLOAD, vendor_name=sw.YS_VENDOR_NAME, preset="腕時計menYS", category_id=1647,
+                       ys_search="category", ys_distributed=1, ys_min_price=7261, ys_max_price=7261)
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = ("created",)
+        with mock.patch.object(sw, "get_sql_server_connection", return_value=conn), \
+             mock.patch.object(sw, "ys_get", return_value=mock.Mock(text=ys_zero_html())), \
+             mock.patch.object(sw, "ys_mark_excluded") as excluded, \
+             mock.patch.object(sw, "handle_price_change_side_effects", side_effect=AssertionError), \
+             mock.patch.object(sw, "upsert_vendor_items") as save:
+            result = sw.run_fetch_active_yahoo_shopping(payload, 17)
+        self.assertEqual(result, (1, 0))
+        excluded.assert_called_once_with(conn, {})
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[1], [])  # 0件: 販売中・売切とも書かない
+        cur.execute.assert_not_called()  # listings 照会・YS 追加 UPDATE なし
+        sw.ys_finish_job(conn, 17, "lock", payload, *result, None, None)
+        self.assertEqual(cur.execute.call_args.args[1], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

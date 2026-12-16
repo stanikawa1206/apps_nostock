@@ -1769,9 +1769,27 @@ def ys_search_url(seller_id: str, category_id: int, min_price: int, max_price: i
     return f"{YS_STORE_BASE}/{seller_id}/search.html?{urlencode(q)}"
 
 
-def ys_parse_search_page(html: str) -> Tuple[List[dict], Optional[int]]:
-    """(商品の一覧, 総件数)。総件数は PAGER の total（結果0件でブロックが無ければ None）。"""
-    pages = ys_next_data(html)["props"]["initialState"]["bff"]["searchResults"]["items"]
+# 検索0件の応答: bff.searchResults が null、bff.searchError.errorCode が zeroMatchCategory、画面は
+# 「検索条件に一致する商品が見つかりませんでした」（2026-12-16 カテゴリー一覧で実測。HTTP 200）。
+YS_ZERO_MATCH_CODE = "zeroMatchCategory"
+
+
+def ys_is_zero_match(bff) -> bool:
+    """searchResults が明示的に null で、searchError.errorCode が zeroMatchCategory の時だけ True。"""
+    if not isinstance(bff, dict) or "searchResults" not in bff or bff["searchResults"] is not None:
+        return False
+    error = bff.get("searchError")
+    return isinstance(error, dict) and error.get("errorCode") == YS_ZERO_MATCH_CODE
+
+
+def ys_parse_search_page(html: str, allow_zero_match: bool = False) -> Tuple[List[dict], Optional[int]]:
+    """(商品の一覧, 総件数)。総件数は PAGER の total（結果0件でブロックが無ければ None）。
+    allow_zero_match（各価格範囲の1ページ目だけ True）: 検索0件の応答（ys_is_zero_match）を ([], 0) にする。
+    それ以外の null・キー欠落・別の errorCode、2ページ目以降の0件の応答は従来どおり例外。"""
+    bff = ys_next_data(html)["props"]["initialState"]["bff"]
+    if allow_zero_match and ys_is_zero_match(bff):
+        return [], 0
+    pages = bff["searchResults"]["items"]
     items, total = [], None
     for blocks in pages.values():
         for b in blocks or []:
@@ -1919,7 +1937,7 @@ def ys_collect(seller_id: str, category_id: int, min_price: int, max_price: int,
     while True:
         write_status(job_id, pages + 1)
         url = ys_search_url(seller_id, category_id, min_price, max_price, start)
-        items, page_total = ys_parse_search_page(ys_get(url).text)
+        items, page_total = ys_parse_search_page(ys_get(url).text, allow_zero_match=(start == 1))
         pages += 1
         print(f"[YS PAGE {pages}] start={start} items={len(items)} total={page_total} {url}", flush=True)
         if total is None:
@@ -2000,7 +2018,7 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
         while True:
             write_status(job_id, pages + 1)
             url = ys_category_search_url(category_id, lo, hi, start)
-            items, page_total = ys_parse_search_page(fetch(url))
+            items, page_total = ys_parse_search_page(fetch(url), allow_zero_match=(start == 1))
             pages += 1
             print(f"[YS PAGE {pages}] 価格 {lo}〜{hi} start={start} items={len(items)} total={page_total} {url}", flush=True)
             if distributed and page_total is None and (items or start > 1):
