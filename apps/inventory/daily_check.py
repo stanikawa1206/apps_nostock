@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import os
 import re
 import html as html_lib
+from urllib.parse import quote
 
 if os.name == "nt":
     try:
@@ -911,13 +912,7 @@ UNDETERMINED_RENOTIFY_HOURS = 24
 
 SQL_UNDETERMINED_THIS_ROUND = """
 SELECT i.issue_id, i.vendor_name, i.vendor_item_id, i.account, i.listing_id, i.cause,
-       i.first_at, i.last_at, i.occurrences, i.notified_at,
-       CASE i.vendor_name
-           WHEN N'ラクマ'        THEN N'https://item.fril.jp/' + i.vendor_item_id
-           WHEN N'ＰａｙＰａｙフリマ' THEN N'https://paypayfleamarket.yahoo.co.jp/item/' + i.vendor_item_id
-           WHEN N'メルカリshops' THEN N'https://jp.mercari.com/shops/product/' + i.vendor_item_id
-           ELSE N'https://jp.mercari.com/item/' + i.vendor_item_id
-       END AS vendor_url
+       i.first_at, i.last_at, i.occurrences, i.notified_at
   FROM trx.inventory_ops_issue AS i
  WHERE i.issue_kind = N'判定不可'
    AND i.resolved_at IS NULL
@@ -926,6 +921,33 @@ SELECT i.issue_id, i.vendor_name, i.vendor_item_id, i.account, i.listing_id, i.c
                 WHERE l.vendor_name = i.vendor_name AND l.vendor_item_id = i.vendor_item_id AND l.is_deleted = 0)
  ORDER BY i.vendor_name, i.account, i.last_at
 """
+
+
+def undetermined_vendor_url(vendor_name, vendor_item_id):
+    """
+    判定不可メールの仕入元商品 URL（vendor_name で切り替え）。
+    2026-12-16: 以前は SQL の CASE に Yahoo!ショッピングが無く、メルカリの URL になっていた
+    （例: j-field_263n8200-bk-f → https://jp.mercari.com/item/j-field_263n8200-bk-f）。
+    Yahoo!ショッピングは fetch_orders_ebay._build_vendor_url と同じ規則（SKU は「ストアID_商品コード」。
+    最初の _ だけで分け、商品コード内の _ は残す）。仕入先が分からない時はメルカリの URL にしない。
+    """
+    sku = (vendor_item_id or "").strip()
+    if not sku:
+        return "（商品IDなし）"
+    if vendor_name == "Yahoo!ショッピング":
+        store, _, code = sku.partition("_")
+        if not store or not code or store in (".", "..") or "/" in store or "/" in code:
+            return f"（URLを作れない商品ID: {sku}）"
+        return f"https://store.shopping.yahoo.co.jp/{quote(store, safe='')}/{quote(code, safe='')}.html"
+    if vendor_name == "ラクマ":
+        return f"https://item.fril.jp/{sku}"
+    if vendor_name == "ＰａｙＰａｙフリマ":
+        return f"https://paypayfleamarket.yahoo.co.jp/item/{sku}"
+    if vendor_name == "メルカリshops":
+        return f"https://jp.mercari.com/shops/product/{sku}"
+    if vendor_name == "メルカリ":
+        return f"https://jp.mercari.com/item/{sku}"
+    return f"（仕入先 {vendor_name} の URL 不明: {sku}）"
 
 
 def undetermined_due(rows, now):
@@ -963,7 +985,8 @@ def notify_undetermined_remaining(conn, rem_start):
         return total
 
     lines = [
-        f"{r.vendor_name} | {r.account} | eBay https://www.ebay.com/itm/{r.listing_id} | 仕入元 {r.vendor_url} | "
+        f"{r.vendor_name} | {r.account} | eBay https://www.ebay.com/itm/{r.listing_id} | "
+        f"仕入元 {undetermined_vendor_url(r.vendor_name, r.vendor_item_id)} | "
         f"連続 {r.occurrences}回（初回 {r.first_at:%m/%d %H:%M}・今回 {r.last_at:%m/%d %H:%M}） | 原因 {(r.cause or '')[:100]}"
         for r in due
     ]

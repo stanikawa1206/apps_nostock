@@ -198,6 +198,76 @@ class UndeterminedMailTest(unittest.TestCase):
         sql = dc.SQL_UNDETERMINED_THIS_ROUND
         for part in ("i.issue_kind = N'判定不可'", "i.resolved_at IS NULL", "i.last_at >= ?", "l.is_deleted = 0"):
             self.assertIn(part, sql)
+        self.assertNotIn("mercari.com", sql)   # URL は Python 側（undetermined_vendor_url）で作る
+
+
+class UndeterminedVendorUrlTest(unittest.TestCase):
+    """2026-12-16: Yahoo!ショッピングの判定不可がメルカリの URL になっていた不具合。"""
+
+    YS = "Yahoo!ショッピング"
+
+    def test_yahoo_shopping_real_cases(self):
+        self.assertEqual(dc.undetermined_vendor_url(self.YS, "j-field_263n8200-bk-f"),
+                         "https://store.shopping.yahoo.co.jp/j-field/263n8200-bk-f.html")
+        self.assertEqual(dc.undetermined_vendor_url(self.YS, "premium-pony_bst-61"),
+                         "https://store.shopping.yahoo.co.jp/premium-pony/bst-61.html")
+
+    def test_yahoo_shopping_keeps_underscore_in_item_code(self):
+        self.assertEqual(dc.undetermined_vendor_url(self.YS, "turuya783_ab_12_c"),
+                         "https://store.shopping.yahoo.co.jp/turuya783/ab_12_c.html")
+        self.assertEqual(dc.undetermined_vendor_url(self.YS, " 1pia_396308-bty0n-1000 "),
+                         "https://store.shopping.yahoo.co.jp/1pia/396308-bty0n-1000.html")
+
+    def test_yahoo_shopping_invalid_ids_are_not_mercari(self):
+        for sku in ("noseparator", "_code", "store_", "a/b_c", "s_c/d", "..__x"):
+            with self.subTest(sku):
+                url = dc.undetermined_vendor_url(self.YS, sku)
+                self.assertNotIn("http", url)
+                self.assertIn(sku.strip(), url)
+
+    def test_other_vendors_unchanged(self):
+        cases = {
+            ("メルカリ", "m59411904484"): "https://jp.mercari.com/item/m59411904484",
+            ("メルカリshops", "26hsBuudui7KsCURhPaRze"): "https://jp.mercari.com/shops/product/26hsBuudui7KsCURhPaRze",
+            ("ラクマ", "0008627378341c96ee6477572a1626fa"): "https://item.fril.jp/0008627378341c96ee6477572a1626fa",
+            ("ＰａｙＰａｙフリマ", "z93092748"): "https://paypayfleamarket.yahoo.co.jp/item/z93092748",
+        }
+        for (vendor, sku), url in cases.items():
+            with self.subTest(vendor):
+                self.assertEqual(dc.undetermined_vendor_url(vendor, sku), url)
+
+    def test_unknown_vendor_or_empty_id_is_not_mercari(self):
+        self.assertNotIn("mercari", dc.undetermined_vendor_url("不明な仕入先", "x1"))
+        self.assertNotIn("http", dc.undetermined_vendor_url("メルカリ", ""))
+        self.assertNotIn("http", dc.undetermined_vendor_url(self.YS, None))
+
+    def test_same_rule_as_order_mail(self):
+        _o, _e = sys.stdout, sys.stderr
+        from apps.inventory import fetch_orders_ebay as fo
+        sys.stdout, sys.stderr = _o, _e
+        for sku in ("j-field_263n8200-bk-f", "premium-pony_bst-61", "turuya783_ab_12_c", "zumi_201205220205"):
+            with self.subTest(sku):
+                self.assertEqual(dc.undetermined_vendor_url(self.YS, sku),
+                                 fo._build_vendor_url(self.YS, sku, "https://unused/"))
+
+    def test_mail_body_uses_store_url(self):
+        rows = [SimpleNamespace(issue_id=21, vendor_name=self.YS, vendor_item_id="j-field_263n8200-bk-f",
+                                account="川島", listing_id="237240436602", cause="YS 404×2 だが同じストアの対照商品が無い",
+                                first_at=NOW - timedelta(hours=8), last_at=NOW, occurrences=3, notified_at=None),
+                SimpleNamespace(issue_id=22, vendor_name=self.YS, vendor_item_id="premium-pony_bst-61",
+                                account="川島", listing_id="237243072676", cause="YS 在庫品か確定できない",
+                                first_at=NOW - timedelta(hours=8), last_at=NOW, occurrences=2, notified_at=None),
+                issue_row(2, issue_id=23)]
+        conn = mock.MagicMock()
+        conn.cursor.return_value.execute.return_value.fetchall.return_value = rows
+        with mock.patch.object(dc, "send_mail", return_value=False) as sm, mock.patch("builtins.print"):
+            dc.notify_undetermined_remaining(conn, NOW - timedelta(minutes=40))
+        body = sm.call_args.args[1]
+        self.assertIn("仕入元 https://store.shopping.yahoo.co.jp/j-field/263n8200-bk-f.html |", body)
+        self.assertIn("仕入元 https://store.shopping.yahoo.co.jp/premium-pony/bst-61.html |", body)
+        self.assertIn("仕入元 https://jp.mercari.com/item/m59411904484 |", body)
+        self.assertNotIn("jp.mercari.com/item/j-field", body)
+        self.assertNotIn("jp.mercari.com/item/premium-pony", body)
 
 
 class ResolveRuleTest(unittest.TestCase):
