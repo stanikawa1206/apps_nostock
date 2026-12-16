@@ -215,6 +215,9 @@ _ys_last_access = 0.0
 # 削除された実在商品の応答はまだ実測していない。そのため 404 だけでは削除にせず、
 #   ① 同じ回の中で 404（notfound）が2回続く（YS_WEB_INTERVAL_SEC 以上あける）
 #   ② 同じストアの既知の別商品（trx.vendor_item の販売中）が正常（200・item あり・同じ商品コード・営業中）
+#      2026-12-16 追加: その別商品が DB に1件も無い時だけ、代わりに同じストアのトップページが正規の営業ページ
+#      （_ys_store_top_ok: 200・転送なし・Next.js の page がストアトップ・sellerid/seller.id が同じ・営業中）でも可。
+#      単なる 200・エラー/制限（489 等）・他店や notfound への転送は不可。対照商品があって正常でない時は従来どおり不可。
 # の両方を満たした時だけ「削除」とする。さらに process_status_and_sync で、後回しの再取得（2回目の取得）で
 # もう一度 ①② を満たすまでは判定不可（出品維持）にする（初回の 404 では終了しない）。
 # リダイレクト（3xx）・404 で notfound でない・5xx・429・通信エラー・解析できない・対照が正常でない は 判定不可。
@@ -330,6 +333,46 @@ def _ys_control_url(seller_id: str, exclude_code: str) -> Optional[str]:
     return f"https://{YS_STORE_HOST}/{seller_id}/{code}.html" if code else None
 
 
+YS_STORE_TOP_PAGE = "/storefront/[sellerid]/top"   # ストアトップの Next.js の page（2026-12-16 実測）
+
+
+def _ys_store_top_ok(seller_id: str) -> tuple[bool, str]:
+    """
+    同じストアのトップページ（https://store.shopping.yahoo.co.jp/<ストアID>/）が正規の営業ページか。(可否, 説明)。
+    2026-12-16 実測: 営業中のストア（j-field）は HTTP 200・page=/storefront/[sellerid]/top・query.sellerid と
+    seller.id がストアID・isOpen=true・isSuspend/isClose=false・error/redirect なし。存在しないストアは
+    302 で https://shopping.yahoo.co.jp/err/notfound.html へ転送。リダイレクトは追わず、全条件を満たす時だけ True。
+    """
+    url = f"https://{YS_STORE_HOST}/{seller_id}/"
+    try:
+        resp = _ys_get(url)
+    except requests.RequestException as e:
+        return False, f"ストアトップ取得失敗 {type(e).__name__}"
+    if resp.status_code != 200 or resp.is_redirect:
+        return False, f"ストアトップ HTTP {resp.status_code} Location={resp.headers.get('Location')}"
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.S)
+    if not m:
+        return False, "ストアトップ __NEXT_DATA__ なし"
+    import json
+    try:
+        nd = json.loads(m.group(1))
+    except ValueError:
+        return False, "ストアトップ __NEXT_DATA__ 解析失敗"
+    pp = (nd.get("props") or {}).get("pageProps") or {}
+    seller = pp.get("seller") or {}
+    query = nd.get("query") or {}
+    if nd.get("page") != YS_STORE_TOP_PAGE or str(query.get("sellerid") or "") != seller_id:
+        return False, f"ストアトップでない page={nd.get('page')} sellerid={query.get('sellerid')}"
+    if pp.get("error") or pp.get("redirect"):
+        return False, f"ストアトップ error={str(pp.get('error'))[:60]} redirect={str(pp.get('redirect'))[:60]}"
+    if str(seller.get("id") or "") != seller_id:
+        return False, f"ストアトップの seller が違う {seller.get('id')}"
+    if seller.get("isOpen") is not True or seller.get("isSuspend") is not False or seller.get("isClose") is not False:
+        return False, (f"ストアが営業中でない isOpen={seller.get('isOpen')} isSuspend={seller.get('isSuspend')} "
+                       f"isClose={seller.get('isClose')}")
+    return True, f"ストアトップ {url} は営業中"
+
+
 def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
     print(f"[YS] {url} {cause} → 判定不可（出品維持）", flush=True)
     ops_stats.note_cause(f"YS {cause[:80]}")
@@ -341,8 +384,10 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     (status, price_jpy)。
     商品全体の stock.isAvailable が false なら売り切れ。在庫数量は使わない。
     販売中は 在庫品（delivery.shippingType=InStock・isBackOrder=false）・在庫あり・価格あり の時だけ。
-    削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（上のコメント）。
-    それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・取り寄せ/予約・
+    削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（別商品が DB に無い時だけ
+    ストアトップが正規の営業ページでも可。上のコメント）。
+    明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（2026-12-16）。
+    それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・予約・
     購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
     delivery.inventoryMessage（在庫ありでも「入荷待ち」が入る）は見ない。
     """
@@ -360,7 +405,12 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         except Exception as e:
             return _ys_hold(url, f"404×2 だが対照商品を DB から取れない {type(e).__name__}")
         if not control:
-            return _ys_hold(url, "404×2 だが同じストアの対照商品が無い")
+            # 2026-12-16: 対照商品が DB に無い時だけ、ストアトップが正規の営業ページなら削除にする
+            top_ok, top_why = _ys_store_top_ok(seller_id)
+            if not top_ok:
+                return _ys_hold(url, f"404×2 だが同じストアの対照商品が無く、{top_why}")
+            print(f"[YS_NOTFOUND] {url} 404(notfound)×2・対照商品なし・{top_why} → 削除", flush=True)
+            return "削除", None
         ckind, cpp, cwhy = _ys_classify(control)
         cseller = cpp.get("seller") or {}
         if ckind != YS_OK or not cseller.get("isOpen") or cseller.get("isSuspend") or cseller.get("isClose"):
@@ -401,6 +451,14 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             if days <= ys.MAX_DAYS and ys.variant_reason(it, check_sku_stock=False):
                 return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
+    # 2026-12-16: 明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true・販売中の表示）は仕入対象外。
+    # 長納期と同じ「納期超過」として、process_status_and_sync の後回しの再取得でも同じ時だけ出品終了する。
+    # 数量0だけ・片方だけ・内容不明は従来どおり判定不可（出品維持）。
+    if (it.get("isOnSale") is True and delivery.get("shippingType") == "BackOrder"
+            and delivery.get("isBackOrder") is True):
+        print(f"[YS BACKORDER] {url} 取り寄せ（shippingType=BackOrder・isBackOrder=true）→ 納期超過（仕入対象外）",
+              flush=True)
+        return "納期超過", None
     ops_stats.note_cause("YS 在庫品か確定できない")
     return "判定不可", None
 

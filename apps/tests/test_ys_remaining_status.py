@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""
+Yahoo!ショッピングの在庫判定（check_ys_item_status）の 2026-12-16 追加分のテスト。通信・DB・eBay はモック。
+  ① 404×2 で同じストアの対照商品が DB に無い時だけ、ストアトップが正規の営業ページなら削除
+  ② 明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（後回しの再取得でも同じ時だけ終了）
+実行: python -m unittest apps.tests.test_ys_remaining_status
+"""
+import json
+import sys
+import unittest
+from unittest import mock
+
+import requests
+
+_o, _e = sys.stdout, sys.stderr
+from apps.inventory import check_remaining_ebay as cr  # noqa: E402  import 時に stdout をログへ差し替えるので戻す
+sys.stdout, sys.stderr = _o, _e
+
+HOST = "https://store.shopping.yahoo.co.jp"
+J_URL = f"{HOST}/j-field/263n8200-bk-f.html"
+J_TOP = f"{HOST}/j-field/"
+P_URL = f"{HOST}/premium-pony/bst-61.html"
+
+
+class Resp:
+    def __init__(self, status, next_data=None, location=None):
+        self.status_code = status
+        self.headers = {"Location": location} if location else {}
+        self.is_redirect = 300 <= status < 400 and bool(location)
+        body = "" if next_data is None else json.dumps(next_data)
+        self.text = f'<html><script id="__NEXT_DATA__" type="application/json">{body}</script></html>' \
+            if next_data is not None else "<html></html>"
+
+
+def notfound():
+    return Resp(404, {"page": "/storefront/[sellerid]/item/[srid]", "props": {"pageProps": {"error": {"errorType": "notfound"}}}})
+
+
+def store_top(seller="j-field", page=cr.YS_STORE_TOP_PAGE, sellerid=None, is_open=True, suspend=False, close=False,
+              error=None, redirect=None):
+    return Resp(200, {"page": page, "query": {"sellerid": sellerid or seller},
+                      "props": {"pageProps": {"error": error, "redirect": redirect,
+                                              "seller": {"id": seller, "isOpen": is_open, "isSuspend": suspend,
+                                                         "isClose": close}}}})
+
+
+def item_page(seller="premium-pony", code="bst-61", shipping="InStock", back=False, available=True, qty=1,
+              on_sale=True, price=11000, is_open=True):
+    it = {"srid": code, "isOnSale": on_sale, "applicablePrice": price, "isNormalPurchaseDisable": False,
+          "stock": {"isAvailable": available, "quantity": qty},
+          "delivery": {"shippingType": shipping, "isBackOrder": back}}
+    return Resp(200, {"page": "/storefront/[sellerid]/item/[srid]",
+                      "props": {"pageProps": {"item": it, "seller": {"id": seller, "isOpen": is_open,
+                                                                    "isSuspend": False, "isClose": False}}}})
+
+
+class Base(unittest.TestCase):
+    def run_check(self, responses, control=None, detail=None):
+        """responses: URL → 応答（または例外）のリスト（呼ばれた順に返す）"""
+        calls = []
+        queue = {k: list(v) for k, v in responses.items()}
+
+        def fake_get(url):
+            calls.append(url)
+            r = queue[url].pop(0)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+
+        with mock.patch.object(cr, "_ys_get", side_effect=fake_get), \
+                mock.patch.object(cr, "_ys_control_url", return_value=control) as cu, \
+                mock.patch("builtins.print"):
+            url = next(iter(responses))
+            result = cr.check_ys_item_status(url, detail=detail)
+        return result, calls, cu
+
+
+class StoreTopFallbackTest(Base):
+    def test_real_case_no_control_and_open_store_top_is_deleted(self):
+        result, calls, _ = self.run_check({J_URL: [notfound(), notfound()], J_TOP: [store_top()]})
+        self.assertEqual(result, ("削除", None))
+        self.assertEqual(calls, [J_URL, J_URL, J_TOP])
+
+    def test_store_top_must_be_legitimate_open_page(self):
+        bad = {
+            "notfound への転送": Resp(302, location="https://shopping.yahoo.co.jp/err/notfound.html"),
+            "他店への転送": Resp(301, location=f"{HOST}/other-store/"),
+            "単なる 200（__NEXT_DATA__ なし）": Resp(200),
+            "200 だが別ページ": store_top(page="/storefront/[sellerid]/item/[srid]"),
+            "200 だが sellerid 違い": store_top(sellerid="other-store"),
+            "200 だが seller 違い（他店）": store_top(seller="other-store", sellerid="j-field"),
+            "休業": store_top(is_open=False),
+            "isOpen 不明": store_top(is_open=None),
+            "停止": store_top(suspend=True),
+            "閉店": store_top(close=True),
+            "エラー": store_top(error={"errorType": "x"}),
+            "redirect": store_top(redirect={"destination": "/x"}),
+            "制限 489": Resp(489),
+            "5xx": Resp(503),
+            "429": Resp(429),
+            "通信エラー": requests.ConnectionError("down"),
+        }
+        for name, resp in bad.items():
+            with self.subTest(name):
+                result, calls, _ = self.run_check({J_URL: [notfound(), notfound()], J_TOP: [resp]})
+                self.assertEqual(result, ("判定不可", None))
+                self.assertEqual(calls[-1], J_TOP)
+
+    def test_pause_still_propagates(self):
+        with self.assertRaises(cr.YsRemainingPaused):
+            self.run_check({J_URL: [notfound(), notfound()], J_TOP: [cr.YsRemainingPaused(J_TOP)]})
+
+    def test_existing_control_path_unchanged_and_no_store_top(self):
+        ctrl = f"{HOST}/j-field/other1.html"
+        ok_ctrl = item_page(seller="j-field", code="other1")
+        result, calls, _ = self.run_check({J_URL: [notfound(), notfound()], ctrl: [ok_ctrl]}, control=ctrl)
+        self.assertEqual(result, ("削除", None))
+        self.assertNotIn(J_TOP, calls)
+        # 対照商品があって正常でない時は、ストアトップが正常でも削除しない（従来どおり）
+        result, calls, _ = self.run_check({J_URL: [notfound(), notfound()], ctrl: [Resp(503)], J_TOP: [store_top()]},
+                                          control=ctrl)
+        self.assertEqual(result, ("判定不可", None))
+        self.assertNotIn(J_TOP, calls)
+
+    def test_single_404_or_non_notfound_is_not_deleted(self):
+        result, calls, cu = self.run_check({J_URL: [notfound(), Resp(503)], J_TOP: [store_top()]})
+        self.assertEqual(result, ("判定不可", None))
+        cu.assert_not_called()
+        self.assertNotIn(J_TOP, calls)
+        result, calls, _ = self.run_check({J_URL: [Resp(404, {"props": {"pageProps": {"error": {"errorType": "other"}}}})],
+                                           J_TOP: [store_top()]})
+        self.assertEqual(result, ("判定不可", None))
+        self.assertNotIn(J_TOP, calls)
+
+    def test_control_db_error_still_holds(self):
+        with mock.patch.object(cr, "_ys_get", side_effect=[notfound(), notfound(), store_top()]), \
+                mock.patch.object(cr, "_ys_control_url", side_effect=RuntimeError("db")), \
+                mock.patch("builtins.print"):
+            self.assertEqual(cr.check_ys_item_status(J_URL), ("判定不可", None))
+
+
+class BackOrderTest(Base):
+    def test_real_case_explicit_back_order_is_lead_time_over(self):
+        # 12/16 実測: isOnSale=True isAvailable=True quantity=0 shippingType=BackOrder isBackOrder=True
+        result, _, _ = self.run_check({P_URL: [item_page(shipping="BackOrder", back=True, qty=0)]}, detail={})
+        self.assertEqual(result, ("納期超過", None))
+
+    def test_not_explicit_back_order_is_not_ended(self):
+        cases = {
+            "BackOrder だが isBackOrder=false": dict(shipping="BackOrder", back=False, qty=0),
+            "BackOrder だが isBackOrder 不明": dict(shipping="BackOrder", back=None, qty=0),
+            "isBackOrder=true だが shippingType 不明": dict(shipping=None, back=True, qty=0),
+            "isBackOrder=true だが別の shippingType": dict(shipping="Waiting", back=True, qty=0),
+            "取り寄せでも販売中の表示でない": dict(shipping="BackOrder", back=True, on_sale=False),
+            "取り寄せでも isOnSale 不明": dict(shipping="BackOrder", back=True, on_sale=None),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                result, _, _ = self.run_check({P_URL: [item_page(**kw)]})
+                self.assertEqual(result, ("判定不可", None))
+
+    def test_quantity_zero_alone_does_not_end(self):
+        result, _, _ = self.run_check({P_URL: [item_page(qty=0)]})
+        self.assertNotIn(result[0], ("納期超過", "削除", "売り切れ"))
+
+    def test_existing_results_unchanged(self):
+        self.assertEqual(self.run_check({P_URL: [item_page()]})[0], ("販売中", 11000))
+        self.assertEqual(self.run_check({P_URL: [item_page(available=False, shipping="BackOrder", back=True)]})[0],
+                         ("売り切れ", None))
+        self.assertEqual(self.run_check({P_URL: [item_page(shipping="BackOrder", back=True, is_open=False)]})[0],
+                         ("判定不可", None))   # ストア休止は従来どおり判定不可
+        self.assertEqual(self.run_check({P_URL: [Resp(503)]})[0], ("判定不可", None))
+        self.assertEqual(self.run_check({P_URL: [requests.Timeout("t")]})[0], ("判定不可", None))
+
+    def test_unknown_lead_time_still_holds(self):
+        with mock.patch.object(cr.ys, "detail_days", return_value=(None, "")):
+            result, _, _ = self.run_check({P_URL: [item_page()]}, detail={})
+        self.assertEqual(result, ("判定不可", None))
+
+
+class SyncFlowTest(unittest.TestCase):
+    """process_status_and_sync: 初回は後回し、後回しの再取得でも同じ時だけ既存の終了処理（handle_listing_delete）。"""
+
+    def run_sync(self, status, retry_reason=None, sku="premium-pony_bst-61"):
+        row = {"vendor_name": cr.YS_VENDOR_NAME, "vendor_item_id": sku, "account": "川島",
+               "listing_id": "237243072676", "preset": "p", "mode": "DDP", "low_usd_target": 100.0,
+               "high_usd_target": 2000.0, "has_preset": True, "retry_pass": retry_reason is not None,
+               "retry_reason": retry_reason}
+        calls = mock.MagicMock()
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        with mock.patch.object(cr, "check_ys_item_status", return_value=(status, None)), \
+                mock.patch.object(cr, "get_vendor_item_price", return_value=11000), \
+                mock.patch.object(cr, "update_vendor_item_price_and_status", calls.update), \
+                mock.patch.object(cr, "handle_listing_delete", calls.delete), \
+                mock.patch.object(cr.ops_stats, "issue"), mock.patch.object(cr.ops_stats, "count"), \
+                mock.patch.object(cr.ops_stats, "resolve_undetermined_if_rechecked"), \
+                mock.patch("builtins.print"):
+            cr.process_status_and_sync(conn, mock.MagicMock(), None, row, "w")
+        return calls, cur
+
+    def test_back_order_first_pass_is_deferred(self):
+        calls, cur = self.run_sync("納期超過")
+        calls.delete.assert_not_called()
+        calls.update.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_LT)
+
+    def test_back_order_confirmed_on_recheck_ends_with_existing_path(self):
+        calls, _ = self.run_sync("納期超過", retry_reason=cr.YS_WAIT_LT)
+        calls.delete.assert_called_once()
+        self.assertEqual(calls.delete.call_args.args[1:], ("premium-pony_bst-61", cr.YS_VENDOR_NAME, "納期超過"))
+
+    def test_notfound_first_pass_is_deferred_and_recheck_deletes(self):
+        calls, cur = self.run_sync("削除", sku="j-field_263n8200-bk-f")
+        calls.delete.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_404)
+        calls, _ = self.run_sync("削除", retry_reason=cr.YS_WAIT_404, sku="j-field_263n8200-bk-f")
+        self.assertEqual(calls.delete.call_args.args[1:], ("j-field_263n8200-bk-f", cr.YS_VENDOR_NAME, "削除"))
+
+    def test_other_retry_reason_does_not_end(self):
+        calls, _ = self.run_sync("納期超過", retry_reason=cr.YS_WAIT_404)
+        calls.delete.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
