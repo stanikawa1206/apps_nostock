@@ -387,6 +387,7 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（別商品が DB に無い時だけ
     ストアトップが正規の営業ページでも可。上のコメント）。
     明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（2026-12-16）。
+    明示的な予約商品（ys.preorder_release_date: 配送方法が予約商品だけ・未来の発売予定日）も 納期超過（2026-12-17）。
     それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・予約・
     購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
     delivery.inventoryMessage（在庫ありでも「入荷待ち」が入る）は見ない。
@@ -439,6 +440,13 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         return "判定不可", None
     if available is False:
         return "売り切れ", None
+    # 2026-12-17: 明示的な予約商品（配送方法が「予約商品」だけ・未来の発売予定日。InStock 表示でも）は仕入対象外。
+    # 取り寄せと同じく「納期超過」とし、process_status_and_sync の後回しの再取得でも同じ時だけ出品終了する。
+    release = ys.preorder_release_date(it)
+    if it.get("isOnSale") is True and release is not None:
+        print(f"[YS PREORDER] {url} 予約商品（配送方法=予約商品・発売予定日 {release}）→ 納期超過（仕入対象外）",
+              flush=True)
+        return "納期超過", None
     if (it.get("isOnSale") is True and available is True
             and not it.get("isNormalPurchaseDisable")
             and delivery.get("shippingType") == "InStock" and delivery.get("isBackOrder") is False

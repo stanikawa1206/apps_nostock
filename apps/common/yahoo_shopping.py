@@ -204,6 +204,43 @@ def detail_days(item, today=None):
     return days, text[:64]
 
 
+PREORDER_METHOD_NAME = "予約商品"
+_RELEASE_DATE_RE = re.compile(r"発売予定日\s*:\s*(\d{4})/(\d{1,2})/(\d{1,2})")
+
+
+def preorder_release_date(item, today=None):
+    """
+    明示的な予約商品なら、未来の発売予定日（date）を返す。そうでなければ None（2026-12-17）。
+    実例（a-little/2027fo・2027ft、2026-12-16 実測）: shippingType=InStock・isBackOrder=false でも
+      delivery.methodList = [{deliveryMethodName: "予約商品", shortestDate: null}]
+      delivery.additionalText = "発売予定日：2026/12/28"（inventoryMessage=入荷待ち・messageText=発売して0〜2日後に発送予定）
+    条件はすべて構造化された項目で、全部を満たす時だけ予約とする:
+      配送方法の一覧が空でなく、どれも「予約商品」で最短到着日が無い／additionalText に暦として正しい発売予定日があり、
+      今日より後（1年以内）。過去・今日の発売日、入荷待ちだけ、本文・説明のキーワード、納期の文言は見ない。
+    """
+    today = today or jst_today()
+    delivery = item.get("delivery") if isinstance(item, dict) else None
+    if not isinstance(delivery, dict):
+        return None
+    methods = delivery.get("methodList")
+    if not isinstance(methods, list) or not methods:
+        return None
+    for method in methods:
+        if (not isinstance(method, dict) or method.get("deliveryMethodName") != PREORDER_METHOD_NAME
+                or method.get("shortestDate")):
+            return None
+    m = _RELEASE_DATE_RE.search(unicodedata.normalize("NFKC", str(delivery.get("additionalText") or "")))
+    if not m:
+        return None
+    try:
+        release = date(*map(int, m.groups()))
+    except ValueError:
+        return None
+    if not today < release <= today + timedelta(days=366):
+        return None
+    return release
+
+
 def policy_id(policies, lt):
     if lt not in (5, 10):
         raise ValueError("YSの納期が未確定")

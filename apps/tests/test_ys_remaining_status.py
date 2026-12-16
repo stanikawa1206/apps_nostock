@@ -178,6 +178,90 @@ class BackOrderTest(Base):
         self.assertEqual(result, ("判定不可", None))
 
 
+A_URL = f"{HOST}/a-little/2027fo.html"
+TODAY = __import__("datetime").date(2026, 12, 16)
+
+
+def preorder_delivery(**over):
+    """a-little/2027fo の 2026-12-16 実測の delivery（holidayList 等は省略）。"""
+    d = {"additionalText": "発売予定日：2026/12/28", "shippingType": "InStock", "isBackOrder": False,
+         "messageText": "発売して0〜2日後に発送予定", "inventoryMessage": "入荷待ち", "hasDeliveryDate": False,
+         "methodList": [{"messageText": "ー", "deliveryMethodNo": 2, "deliveryMethodName": "予約商品",
+                         "shortestDate": None, "deadlineTime": None, "canSpecifyDate": False}]}
+    d.update(over)
+    return d
+
+
+def preorder_page(on_sale=True, available=True, is_open=True, **over):
+    it = {"srid": "2027fo", "isOnSale": on_sale, "applicablePrice": 6000, "isNormalPurchaseDisable": False,
+          "stock": {"isAvailable": available, "quantity": 4}, "delivery": preorder_delivery(**over)}
+    return Resp(200, {"page": "/storefront/[sellerid]/item/[srid]",
+                      "props": {"pageProps": {"item": it, "seller": {"id": "a-little", "isOpen": is_open,
+                                                                    "isSuspend": False, "isClose": False}}}})
+
+
+class PreorderRuleTest(unittest.TestCase):
+    def date(self, **over):
+        return cr.ys.preorder_release_date({"delivery": preorder_delivery(**over)}, today=TODAY)
+
+    def test_real_case(self):
+        self.assertEqual(self.date(), __import__("datetime").date(2026, 12, 28))
+        self.assertEqual(self.date(additionalText="発売予定日:2027/1/5"), __import__("datetime").date(2027, 1, 5))
+
+    def test_not_explicit_preorder(self):
+        later = {"deliveryMethodName": "通常配送", "shortestDate": "20261218"}
+        cases = {
+            "発売日が過去": dict(additionalText="発売予定日：2026/12/01"),
+            "発売日が今日": dict(additionalText="発売予定日：2026/12/16"),
+            "発売日が1年超先": dict(additionalText="発売予定日：2028/01/05"),
+            "暦にない日付": dict(additionalText="発売予定日：2026/13/40"),
+            "発売予定日なし": dict(additionalText=""),
+            "発売日が曖昧": dict(additionalText="発売予定日：12月下旬"),
+            "本文キーワードだけ": dict(additionalText="予約受付中 発売予定 2026/12/28"),
+            "配送方法が通常": dict(methodList=[later]),
+            "予約と通常の混在": dict(methodList=[preorder_delivery()["methodList"][0], later]),
+            "予約でも最短到着日あり": dict(methodList=[{"deliveryMethodName": "予約商品", "shortestDate": "20261229"}]),
+            "配送方法なし": dict(methodList=[]),
+            "配送方法が不明な形": dict(methodList=None),
+        }
+        for name, over in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.date(**over))
+        self.assertIsNone(cr.ys.preorder_release_date({}, today=TODAY))
+        self.assertIsNone(cr.ys.preorder_release_date({"delivery": "x"}, today=TODAY))
+
+    def test_inventory_message_alone_is_not_preorder(self):
+        d = {"delivery": {"shippingType": "InStock", "inventoryMessage": "入荷待ち", "messageText": "予約 入荷待ち",
+                          "methodList": [{"deliveryMethodName": "通常配送", "shortestDate": None}]}}
+        self.assertIsNone(cr.ys.preorder_release_date(d, today=TODAY))
+
+
+class PreorderCheckTest(Base):
+    def run_pre(self, page, detail=None):
+        with mock.patch.object(cr.ys, "jst_today", return_value=TODAY):
+            return self.run_check({A_URL: [page]}, detail=detail)[0]
+
+    def test_real_case_is_lead_time_over(self):
+        self.assertEqual(self.run_pre(preorder_page(), detail={}), ("納期超過", None))
+
+    def test_ambiguous_cases_are_not_ended(self):
+        self.assertEqual(self.run_pre(preorder_page(additionalText="発売予定日：2026/12/01"), detail={}),
+                         ("判定不可", None))    # 過去の発売日 → 従来どおり納期不明
+        self.assertEqual(self.run_pre(preorder_page(on_sale=False)), ("判定不可", None))
+        self.assertEqual(self.run_pre(preorder_page(is_open=False)), ("判定不可", None))   # ストア休止は従来どおり
+        self.assertEqual(self.run_pre(preorder_page(available=False)), ("売り切れ", None))  # 従来どおり
+
+    def test_network_or_redirect_is_not_ended(self):
+        with mock.patch.object(cr.ys, "jst_today", return_value=TODAY):
+            self.assertEqual(self.run_check({A_URL: [Resp(302, location="/a-little/suspend.html")]})[0],
+                             ("判定不可", None))
+            self.assertEqual(self.run_check({A_URL: [requests.Timeout("t")]})[0], ("判定不可", None))
+
+    def test_publish_side_does_not_list_preorder(self):
+        # 新規・再出品の防止（既存）: 予約商品は到着日数が決まらず、出品前の確認で 保留(納期不明) になる
+        self.assertEqual(cr.ys.detail_days({"delivery": preorder_delivery()}, today=TODAY)[0], None)
+
+
 class SyncFlowTest(unittest.TestCase):
     """process_status_and_sync: 初回は後回し、後回しの再取得でも同じ時だけ既存の終了処理（handle_listing_delete）。"""
 
