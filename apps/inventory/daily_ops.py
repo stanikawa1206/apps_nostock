@@ -11,6 +11,15 @@ daily_ops.py — 毎朝8:00の在庫管理 日次実績メール（inventory_dai
   - trx.listings（価格更新の再試行待ち・重複出品や規約違反などの終了理由）
   - logs/ops_alerts_state.json（続いている広範囲の障害）、logs/inventory_monitor_heartbeat.json（監視の最終実行）
 記録が始まる前の日・記録の無い日は 0 件ではなく「集計不可」にする。
+
+2026-12-17: Yahoo!ショッピング（YS）を仕入先に追加（在庫チェック・検索ジョブの表と全体の状態に出ていなかった）。
+  - 在庫チェックの「納期超過」（YS の長納期・取り寄せ・予約）と「オークション」（メルカリ）は「納期超過・オークション等」の列に出す
+    （以前は件数にだけ入り、どの列にも出ていなかった）。表の最後に合計の行を出す。
+  - 検索ジョブ: YS は総件数が上限（1,500件）を超えると、親を done（0件）で閉じて価格範囲を分けた子を登録する
+    （scrape_worker.ys_finish_job。子の job_payload.parent_job_id = 親）。親は「分割」として別に数え、ジョブ数・成功率に入れない
+    （以前は親も「成功」に数えていた。12/16 は成功 4,732 のうち 2,355 が親）。同一価格で上限を超えて全件を取れなかった
+    ジョブ（error_message が [YS INCOMPLETE]）は「失敗」でなく「上限未完了」として数える。
+    JOB_SPLIT_SINCE より前に保存した日の行は親を成功に・上限未完了を失敗に含むため、YS の前日・7日平均の比較に使わない。
 """
 from __future__ import annotations
 
@@ -19,10 +28,18 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-VENDORS = ("メルカリ", "メルカリshops", "ラクマ", "ＰａｙＰａｙフリマ")
-SHORT = {"メルカリ": "M", "メルカリshops": "MS", "ラクマ": "R", "ＰａｙＰａｙフリマ": "Y"}
-CHECK_RESULTS = ("販売中", "売り切れ", "削除", "判定不可", "例外")
+YS = "Yahoo!ショッピング"
+VENDORS = ("メルカリ", "メルカリshops", "ラクマ", "ＰａｙＰａｙフリマ", YS)
+SHORT = {"メルカリ": "M", "メルカリshops": "MS", "ラクマ": "R", "ＰａｙＰａｙフリマ": "Y", YS: "YS"}
+CHECK_RESULTS = ("販売中", "売り切れ", "削除", "判定不可", "例外")   # ほかに 納期超過（YS）・オークション（メルカリ）がある
 NA = "集計不可"
+# 検索ジョブの結果（save_job_day が保存する result）。「分割」はジョブ数に入れない
+JOB_RESULTS = ("成功", "失敗", "上限未完了", "未完了")
+JOB_SPLIT = "分割"
+# この日以降に保存した検索ジョブの行は「分割」「上限未完了」を分けている（2026-12-17 の日次メールから。前の日は旧集計）
+JOB_SPLIT_SINCE = date(2026, 12, 17)
+# 旧集計で値が変わる仕入先（親子のジョブ・上限未完了があるのは YS だけ）
+JOB_SPLIT_VENDORS = (YS,)
 LONG_UNDETERMINED_HOURS = 24
 # 価格更新・出品終了以外の理由で「正常に」終了した出品（日次で件数だけ見る）
 # "IP違反" は 2026-12-01 から "eBayポリシー削除(25097)"（過去の行のため残す）
@@ -37,14 +54,27 @@ SELECT CAST(bucket_at AS date) AS d, kind, vendor_name, result, cause,
 """
 SQL_STATS_FIRST = "SELECT MIN(bucket_at) FROM trx.inventory_ops_stats WHERE kind <> N'検索ジョブ'"
 
+# 子の created_at は親と同じ（ys_finish_job が親の created_at で登録する）ので、親子は同じ日の範囲に入る。
+# 子を持つジョブ（分割した親）は状態にかかわらず「分割」。
 SQL_JOB_DAY = """
-SELECT JSON_VALUE(job_payload, '$.vendor_name'),
-       SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END),
-       SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END),
-       COUNT(*)
-  FROM trx.scrape_job
- WHERE created_at >= ? AND created_at < ?
- GROUP BY JSON_VALUE(job_payload, '$.vendor_name')
+WITH j AS (
+    SELECT job_id, status, error_message,
+           JSON_VALUE(job_payload, '$.vendor_name') AS vn,
+           TRY_CAST(JSON_VALUE(job_payload, '$.parent_job_id') AS bigint) AS parent_id
+      FROM trx.scrape_job
+     WHERE created_at >= ? AND created_at < ?
+), p AS (
+    SELECT DISTINCT parent_id FROM j WHERE parent_id IS NOT NULL
+)
+SELECT j.vn,
+       SUM(CASE WHEN p.parent_id IS NULL AND j.status = 'done' THEN 1 ELSE 0 END),
+       SUM(CASE WHEN p.parent_id IS NULL AND j.status = 'error'
+                 AND (j.error_message IS NULL OR j.error_message NOT LIKE N'[[]YS INCOMPLETE]%') THEN 1 ELSE 0 END),
+       SUM(CASE WHEN p.parent_id IS NULL AND j.status = 'error' AND j.error_message LIKE N'[[]YS INCOMPLETE]%' THEN 1 ELSE 0 END),
+       SUM(CASE WHEN p.parent_id IS NULL AND j.status NOT IN ('done', 'error') THEN 1 ELSE 0 END),
+       SUM(CASE WHEN p.parent_id IS NOT NULL THEN 1 ELSE 0 END)
+  FROM j LEFT JOIN p ON p.parent_id = j.job_id
+ GROUP BY j.vn
 """
 SQL_JOB_SAVED = "SELECT COUNT(*) FROM trx.inventory_ops_stats WHERE kind = N'検索ジョブ' AND bucket_at = ?"
 SQL_JOB_SAVE = """
@@ -75,17 +105,26 @@ def _dt(d: date) -> datetime:
     return datetime.combine(d, datetime.min.time())
 
 
+def job_day_counts(conn, day: date) -> list:
+    """対象日の検索ジョブを仕入先・結果ごとに数える（読み取りのみ）。[(仕入先, 結果, 件数)]（0件は除く）"""
+    cur = conn.cursor()
+    rows = cur.execute(SQL_JOB_DAY, _dt(day), _dt(day + timedelta(days=1))).fetchall()
+    out = []
+    for vn, ok, ng, incomplete, pending, split in rows:
+        for result, n in zip((*JOB_RESULTS, JOB_SPLIT), (ok, ng, incomplete, pending, split)):
+            if n:
+                out.append((vn, result, int(n)))
+    return out
+
+
 def save_job_day(conn, day: date) -> None:
     """対象日の検索ジョブの件数を inventory_ops_stats に1日分残す（scrape_job は3日で消えるため）。二重には入れない。"""
     cur = conn.cursor()
     first = cur.execute(SQL_JOB_FIRST).fetchone()[0]
     if first is None or first > _dt(day) or cur.execute(SQL_JOB_SAVED, _dt(day)).fetchone()[0]:
         return
-    rows = cur.execute(SQL_JOB_DAY, _dt(day), _dt(day + timedelta(days=1))).fetchall()
-    for vn, done, error, total in rows:
-        for result, n in (("成功", done or 0), ("失敗", error or 0), ("未完了", (total or 0) - (done or 0) - (error or 0))):
-            if n:
-                cur.execute(SQL_JOB_SAVE, _dt(day), vn, result, n, n)
+    for vn, result, n in job_day_counts(conn, day):
+        cur.execute(SQL_JOB_SAVE, _dt(day), vn, result, n, n)
     conn.commit()
 
 
@@ -120,9 +159,12 @@ def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) 
     hb_path = root / "logs" / "inventory_monitor_heartbeat.json"
     heartbeat = (datetime.fromisoformat(json.loads(hb_path.read_text(encoding="utf-8"))["at"])
                  if hb_path.exists() else None)
-    return {"target": target, "days": [target - timedelta(days=i) for i in range(compare_days, -1, -1)],
+    days = [target - timedelta(days=i) for i in range(compare_days, -1, -1)]
+    return {"target": target, "days": days,
             "stats": stats, "covered": covered, "issues": issues, "price_pending": price_pending,
-            "normal_ends": normal_ends, "outages": outages, "heartbeat": heartbeat, "now": now}
+            "normal_ends": normal_ends, "outages": outages, "heartbeat": heartbeat, "now": now,
+            # 検索ジョブを旧集計（分割した親を成功に・上限未完了を失敗に含む）で保存した日
+            "job_old_days": {d for d in days if d < JOB_SPLIT_SINCE}}
 
 
 # ---------- 集計 ----------
@@ -141,6 +183,22 @@ def check_by_vendor(day_rows):
             o["retried_ng"] += r["retried"]
         else:
             o["retried_ok"] += r["retried"]
+    return out
+
+
+def check_other(c) -> int:
+    """在庫チェックの 販売中・売り切れ・削除・判定不可・例外 以外（納期超過・オークション・公開停止など）の件数。"""
+    return c["items"] - sum(c["results"][r] for r in CHECK_RESULTS)
+
+
+def job_by_vendor(day_rows):
+    """検索ジョブ: {仕入先: {"成功", "失敗", "上限未完了", "未完了", "分割", "jobs"}}。jobs は分割した親を除いたジョブ数。"""
+    out = {v: defaultdict(int) for v in VENDORS}
+    for r in day_rows:
+        o = out.setdefault(r["vendor"] or "（不明）", defaultdict(int))
+        o[r["result"]] += r["items"]
+    for o in out.values():
+        o["jobs"] = sum(o[k] for k in JOB_RESULTS)
     return out
 
 
@@ -225,19 +283,35 @@ def sections(ops) -> list:
         cur = check_by_vendor(ops["stats"][t]["在庫チェック"])
         prv = check_by_vendor(ops["stats"][prev]["在庫チェック"]) if covered_p else None
         rows = []
+        tot = defaultdict(int)
         for v in VENDORS:
             c = cur[v]
             und = c["results"]["判定不可"] + c["results"]["例外"]
             avg = _avg(week_values(ops, lambda d, v=v: check_by_vendor(ops["stats"][d]["在庫チェック"])[v]["items"]))
-            rows.append([SHORT[v], f"{c['items']:,}", f"{c['results']['販売中']:,}", f"{c['results']['売り切れ']:,}",
-                         f"{c['results']['削除']:,}", f"{und:,}", _rate(c["items"] - und, c["items"]),
+            vals = {"items": c["items"], "販売中": c["results"]["販売中"], "売り切れ": c["results"]["売り切れ"],
+                    "削除": c["results"]["削除"], "other": check_other(c), "und": und,
+                    "retried_ok": c["retried_ok"], "retried_ng": c["retried_ng"]}
+            for k, n in vals.items():
+                tot[k] += n
+            if prv:
+                tot["prev"] += prv[v]["items"]
+            if avg is not None:
+                tot["avg"] += avg
+                tot["avg_n"] += 1
+            rows.append([SHORT[v], f"{c['items']:,}", f"{vals['販売中']:,}", f"{vals['売り切れ']:,}",
+                         f"{vals['削除']:,}", f"{vals['other']:,}", f"{und:,}", _rate(c["items"] - und, c["items"]),
                          f"{c['retried_ok']:,}", f"{c['retried_ng']:,}",
                          f"{prv[v]['items']:,}" if prv else NA, f"{avg:,.0f}" if avg is not None else NA])
+        rows.append(["合計", f"{tot['items']:,}", f"{tot['販売中']:,}", f"{tot['売り切れ']:,}", f"{tot['削除']:,}",
+                     f"{tot['other']:,}", f"{tot['und']:,}", _rate(tot["items"] - tot["und"], tot["items"]),
+                     f"{tot['retried_ok']:,}", f"{tot['retried_ng']:,}", f"{tot['prev']:,}" if prv else NA,
+                     f"{tot['avg']:,.0f}" if tot["avg_n"] else NA])
         out.append(("在庫チェック（仕入先別）",
                     "件数は判定した延べ件数（同じ商品を1日に複数回確認すれば回数分）。成功率 = 判定不可・例外以外の割合。"
+                    "納期超過・オークション等 = YS の長納期・取り寄せ・予約（出品終了）、メルカリのオークションなど。"
                     "retry回復 = retry のあと判定できた件数、retry未解決 = retry しても判定不可・例外だった件数。",
-                    ["仕入先", "件数", "販売中", "売り切れ", "削除", "判定不可・例外", "成功率", "retry回復", "retry未解決",
-                     "前日の件数", "7日平均"], rows))
+                    ["仕入先", "件数", "販売中", "売り切れ", "削除", "納期超過・オークション等", "判定不可・例外", "成功率",
+                     "retry回復", "retry未解決", "前日の件数", "7日平均"], rows))
         causes = [[SHORT[v], cause, f"{n:,}"] for v in VENDORS for cause, n in sorted(cur[v]["causes"].items(), key=lambda x: -x[1])]
         if causes:
             out.append(("判定不可・例外の原因", None, ["仕入先", "原因", "件数"], causes))
@@ -255,18 +329,42 @@ def sections(ops) -> list:
     # 検索ジョブ
     def job_rows(d):
         return ops["stats"][d]["検索ジョブ"]
+
+    old_days = ops.get("job_old_days", set())
+
+    def comparable(d, v):
+        """比べてよい日か（旧集計の日の YS は、分割した親・上限未完了が分かれていないので比べない）"""
+        return bool(job_rows(d)) and not (d in old_days and v in JOB_SPLIT_VENDORS)
+
+    def success_rate(d, v):
+        o = job_by_vendor(job_rows(d)).get(v)
+        return o["成功"] / o["jobs"] if o and o["jobs"] else None
+
     if job_rows(t):
-        cur, _ = ok_fail(job_rows(t))
-        prv, _ = ok_fail(job_rows(prev)) if job_rows(prev) else (None, None)
+        cur = job_by_vendor(job_rows(t))
         rows = []
+        tot = defaultdict(int)
         for v in VENDORS:
-            s, f, n = cur.get(v, [0, 0, 0])
-            avg = _avg([ (lambda x: (x[0] / x[2]) if x[2] else None)(ok_fail(job_rows(d))[0].get(v, [0, 0, 0]))
-                         for d in ops["days"] if d != t and job_rows(d)])
-            rows.append([SHORT[v], f"{n:,}", f"{f:,}", _rate(s, n),
-                         _rate(prv[v][0], prv[v][2]) if prv else NA, f"{avg:.2%}" if avg is not None else NA])
-        out.append(("検索ジョブ（仕入先別）", "失敗 = retry しても取得できなかったジョブ。",
-                    ["仕入先", "ジョブ数", "失敗", "成功率", "前日の成功率", "7日平均"], rows))
+            o = cur[v]
+            for k in (*JOB_RESULTS, JOB_SPLIT, "jobs"):
+                tot[k] += o[k]
+            avg = _avg([success_rate(d, v) for d in ops["days"] if d != t and comparable(d, v)])
+            prev_rate = success_rate(prev, v) if comparable(prev, v) else None
+            label = SHORT[v] + ("（旧集計）" if t in old_days and v in JOB_SPLIT_VENDORS else "")
+            rows.append([label, f"{o['jobs']:,}", f"{o['成功']:,}", f"{o['失敗']:,}", f"{o['上限未完了']:,}",
+                         f"{o['未完了']:,}", _rate(o["成功"], o["jobs"]),
+                         f"{prev_rate:.1%}" if prev_rate is not None else NA,
+                         f"{avg:.2%}" if avg is not None else NA, f"{o[JOB_SPLIT]:,}"])
+        rows.append(["合計", f"{tot['jobs']:,}", f"{tot['成功']:,}", f"{tot['失敗']:,}", f"{tot['上限未完了']:,}",
+                     f"{tot['未完了']:,}", _rate(tot["成功"], tot["jobs"]), "", "", f"{tot[JOB_SPLIT]:,}"])
+        out.append(("検索ジョブ（仕入先別）",
+                    "ジョブ数 = 成功＋失敗＋上限未完了＋未完了（YS で件数上限を超えて価格範囲を子に分けた親は「分割」に別掲し、"
+                    "ジョブ数・成功率に入れない）。成功率 = 成功 ÷ ジョブ数。失敗 = retry しても取得できなかったジョブ。"
+                    "上限未完了 = 同じ価格で件数上限（1,500件）を超え、上限まで取得したが全件ではないジョブ。"
+                    "未完了 = 送信時点で待ち・処理中。"
+                    f"YS の {JOB_SPLIT_SINCE:%m/%d} より前の日は分割の親を成功に含む旧集計のため、前日・7日平均に使いません。",
+                    ["仕入先", "ジョブ数", "成功", "失敗", "上限未完了", "未完了", "成功率", "前日の成功率", "7日平均",
+                     "分割（親）"], rows))
     else:
         out.append(("検索ジョブ（仕入先別）", None, ["項目", "内容"], [["検索ジョブの実績", NA]]))
 
