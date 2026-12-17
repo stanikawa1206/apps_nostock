@@ -950,6 +950,18 @@ def undetermined_vendor_url(vendor_name, vendor_item_id):
     return f"（仕入先 {vendor_name} の URL 不明: {sku}）"
 
 
+# 2026-12-17: Yahoo!ショッピングの納期不明と同じストアの休止は、check_remaining が後回しの再取得（同じサイクルの
+# RETRY_WAIT_SEC 秒以上あと）でも同じ原因の時に既存の終了処理へ渡すので、判定不可のメールは送らない。
+# 過去の未解決の明細（原因「YS 納期不明」「YS HTTP 302 リダイレクト Location=/<店>/suspend.html」）も送らない。
+# 納期を確認できない（表示を解析できない等）・通信失敗・489・5xx・その他の転送は従来どおり送る。
+UNDETERMINED_NO_MAIL_YS_RE = re.compile(
+    r"^YS (?:納期不明|ストア休止)|^YS HTTP 30[12378] リダイレクト Location=\S*/suspend\.html(?:$|\s)")
+
+
+def undetermined_mail_excluded(vendor_name, cause):
+    return vendor_name == "Yahoo!ショッピング" and bool(UNDETERMINED_NO_MAIL_YS_RE.match(cause or ""))
+
+
 def undetermined_due(rows, now):
     """(通知する行, 1回目のため通知しない行, 再通知の間隔内のため通知しない行)"""
     due, first, waiting = [], [], []
@@ -975,10 +987,15 @@ def notify_undetermined_remaining(conn, rem_start):
     cur = conn.cursor()
     rows = cur.execute(SQL_UNDETERMINED_THIS_ROUND, rem_start).fetchall()
     conn.commit()
-    due, first, waiting = undetermined_due(rows, datetime.now())
     total = len(rows)
+    no_mail = [r for r in rows if undetermined_mail_excluded(r.vendor_name, r.cause)]
+    rows = [r for r in rows if not undetermined_mail_excluded(r.vendor_name, r.cause)]
+    due, first, waiting = undetermined_due(rows, datetime.now())
     print(f"🔎 在庫チェックの判定不可（出品維持）: {total} 件（連続で通知 {len(due)} / 1回目のため通知しない {len(first)}"
-          f" / {UNDETERMINED_RENOTIFY_HOURS}時間以内に通知済み {len(waiting)}）")
+          f" / {UNDETERMINED_RENOTIFY_HOURS}時間以内に通知済み {len(waiting)}"
+          f" / YS 納期不明・ストア休止のため通知しない {len(no_mail)}）")
+    for r in no_mail:
+        print(f"   通知しない（YS 納期不明・ストア休止）: {r.account} | eBay {r.listing_id} | {r.vendor_item_id} | {r.cause}")
     for r in first:
         print(f"   1回目（通知しない）: {r.vendor_name} | {r.account} | eBay {r.listing_id} | {r.vendor_item_id} | {r.cause}")
     if not due:

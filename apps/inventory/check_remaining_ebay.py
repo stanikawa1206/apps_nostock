@@ -58,6 +58,8 @@ import re
 import socket
 import sys
 import time
+import unicodedata
+from urllib.parse import urljoin
 from datetime import datetime
 
 import pyodbc
@@ -109,7 +111,12 @@ CHECK_ITEM_WATCHDOG_TIMEOUT_SEC = 10 * 60
 RETRY_WAIT_MARK = "retry_wait"
 YS_WAIT_LT = "retry_ys_lt"
 YS_WAIT_404 = "retry_ys_404"
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404)
+# 2026-12-17: YS の納期不明・同じストアの休止も、後回しの再取得で同じ原因の時だけ終了する（下の YS_CONFIRM_STATUSES）
+YS_WAIT_NOLT = "retry_ys_nolt"
+YS_WAIT_SUSPEND = "retry_ys_susp"
+YS_NOLT_STATUS, YS_SUSPEND_STATUS = "納期不明", "ストア休止"
+YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND}
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND)
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -222,6 +229,7 @@ _ys_last_access = 0.0
 # もう一度 ①② を満たすまでは判定不可（出品維持）にする（初回の 404 では終了しない）。
 # リダイレクト（3xx）・404 で notfound でない・5xx・429・通信エラー・解析できない・対照が正常でない は 判定不可。
 YS_OK, YS_NOTFOUND, YS_UNKNOWN = "ok", "notfound", "unknown"
+YS_SUSPENDED = "suspended"   # 同じストアの休止ページへの転送（2026-12-17）
 
 
 YS_REMAINING_COOLDOWN_SEC = 3600
@@ -287,7 +295,13 @@ def _ys_classify(url: str) -> tuple[str, dict, str]:
     except requests.RequestException as e:
         return YS_UNKNOWN, {}, f"{type(e).__name__}: {str(e)[:100]}"
     if resp.is_redirect or 300 <= resp.status_code < 400:
-        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} リダイレクト Location={resp.headers.get('Location')}"
+        loc = resp.headers.get("Location")
+        # 2026-12-17: 同じストアの休止ページ（https://store.shopping.yahoo.co.jp/<同じストアID>/suspend.html。
+        # 12/17 a-little は Location=/a-little/suspend.html）への転送だけをストア休止とする。転送は追わない。
+        if resp.status_code in (301, 302, 303, 307, 308) and loc and \
+                urljoin(url, loc) == f"https://{YS_STORE_HOST}/{seller_id}/suspend.html":
+            return YS_SUSPENDED, {}, f"HTTP {resp.status_code} リダイレクト Location={loc}"
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} リダイレクト Location={loc}"
     if resp.status_code not in (200, 404):
         return YS_UNKNOWN, {}, f"HTTP {resp.status_code}"
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.S)
@@ -373,6 +387,33 @@ def _ys_store_top_ok(seller_id: str) -> tuple[bool, str]:
     return True, f"ストアトップ {url} は営業中"
 
 
+# 納期不明として終了してよい納期の表示（ys.estimate_days が到着日を決めない明示の語と同じ。2026-12-17）
+YS_NOLT_EXPLICIT_WORDS = ("入荷", "取り寄せ", "予約", "受注", "発送日情報なし")
+
+
+def _ys_nolt_reason(it: dict, text: str) -> Optional[str]:
+    """
+    ys.detail_days が到着日を返さなかった商品について、明示的な納期未定なら None（納期不明として終了してよい）、
+    終了してはいけない（データの形式の異常・不完全・解析できない）なら、その説明を返す。
+    """
+    if text in ("到着日形式不明", "到着日不正", "到着日要再確認"):
+        return f"到着日の形式が不正 {text}"
+    delivery = it.get("delivery") if isinstance(it.get("delivery"), dict) else {}
+    methods = delivery.get("methodList")
+    if methods is not None and not isinstance(methods, list):
+        return "配送方法の形式が不正"
+    if any(isinstance(m, dict) and m.get("shortestDate") for m in methods or []):
+        return "最短到着日があるのに決められない"
+    msg = unicodedata.normalize("NFKC", str(delivery.get("messageText") or "")).strip()
+    if not msg:
+        return "配送の表示なし"
+    if any(k in msg for k in YS_NOLT_EXPLICIT_WORDS):
+        return None
+    if ("休業日を除く" in msg or "営業日" in msg) and not isinstance(delivery.get("holidayList"), list):
+        return "休業日カレンダーなし"
+    return f"納期の表示を解析できない {msg[:40]}"
+
+
 def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
     print(f"[YS] {url} {cause} → 判定不可（出品維持）", flush=True)
     ops_stats.note_cause(f"YS {cause[:80]}")
@@ -418,6 +459,9 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             return _ys_hold(url, f"404×2 だが対照 {control} が正常でない（{ckind} {cwhy}）")
         print(f"[YS_NOTFOUND] {url} 404(notfound)×2・対照 {control} は正常 → 削除", flush=True)
         return "削除", None
+    if kind == YS_SUSPENDED:
+        print(f"[YS_SUSPEND] {url} 同じストアの休止ページへの転送（{why}）→ ストア休止", flush=True)
+        return YS_SUSPEND_STATUS, None
     if kind != YS_OK:
         return _ys_hold(url, why)
     it = pp.get("item") or {}
@@ -436,7 +480,13 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         ops_stats.note_cause("YS 商品情報なし")
         return "判定不可", None
     if not seller.get("isOpen") or seller.get("isSuspend") or seller.get("isClose"):
-        ops_stats.note_cause("YS ストア休止")
+        # 2026-12-17: 同じ商品・同じストアのページで isSuspend=true（営業中でも閉店でもない）だけをストア休止とする。
+        # 休業・閉店・値が不明は従来どおり判定不可（原因名を分けて、判定不可のメールで知らせる）。
+        if seller.get("isSuspend") is True and seller.get("isOpen") is not True and seller.get("isClose") is not True:
+            print(f"[YS_SUSPEND] {url} 商品ページのストアが休止（isSuspend=true）→ ストア休止", flush=True)
+            return YS_SUSPEND_STATUS, None
+        ops_stats.note_cause(f"YS ストア営業中でない isOpen={seller.get('isOpen')} isSuspend={seller.get('isSuspend')} "
+                             f"isClose={seller.get('isClose')}")
         return "判定不可", None
     if available is False:
         return "売り切れ", None
@@ -455,7 +505,13 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             days, text = ys.detail_days(it)
             detail.update(days=days, text=text, lt=ys.handling_days(days))
             if days is None:
-                return _ys_hold(url, "納期不明")
+                # 2026-12-17: 納期の表示が明示的に未定（入荷・取り寄せ・予約・受注・発送日情報なし）の時だけ 納期不明
+                # （後回しの再取得でも同じ時に終了）。到着日の形式が不正・表示なし・解析できない等は終了しない。
+                nolt_why = _ys_nolt_reason(it, text)
+                if nolt_why is None:
+                    print(f"[YS_NOLT] {url} 納期の表示が未定（{text}）→ 納期不明", flush=True)
+                    return YS_NOLT_STATUS, None
+                return _ys_hold(url, f"納期を確認できない（{nolt_why}）")
             if days <= ys.MAX_DAYS and ys.variant_reason(it, check_sku_stock=False):
                 return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
@@ -951,6 +1007,19 @@ def process_status_and_sync(
             retry_mark = YS_WAIT_404
             print(f"[YS_NOTFOUND] 初回のため保留（後回しの再取得で確定） sku={sku}", flush=True)
             status, cause = "判定不可", "YS 404 初回（再取得で確認）"
+        # 2026-12-17: YS の納期不明（正常に取得した同じ商品で、納期の表示が明示的に未定）・同じストアの休止も、初回は
+        # 終了せず後回しにし、後回しの再取得（同じサイクルの RETRY_WAIT_SEC 秒以上あと）でも同じ原因の時だけ下の 5. の
+        # 既存の終了処理へ渡す（2サイクルは待たない）。再取得で回復・別の原因なら終了しない（判定不可・次回再確認）。
+        if vendor_name == YS_VENDOR_NAME and status in YS_CONFIRM_STATUSES:
+            mark = YS_CONFIRM_STATUSES[status]
+            if row.get("retry_reason") != mark:
+                retry_mark = mark
+                how = "後回しの前と原因が違う・次回再確認" if retry_pass else "再取得で確認"
+                print(f"[YS_CONFIRM] {status} {'→ 原因が変わったため終了しない' if retry_pass else '初回のため保留'}"
+                      f"（前回の印={row.get('retry_reason')}） sku={sku}", flush=True)
+                status, cause = "判定不可", f"YS {status}（{how}）{(' ' + cause) if cause else ''}"[:200]
+            else:
+                print(f"[YS_CONFIRM] {status} 後回しの再取得でも同じ → 終了処理へ sku={sku}", flush=True)
         if status == "判定不可":
             cause = cause or "原因不明"
 
@@ -1103,7 +1172,7 @@ def process_status_and_sync(
         # =====================
         # 5. 終了系ステータス → eBay削除
         # =====================
-        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過"}:
+        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)
@@ -1201,9 +1270,10 @@ class _NoPage:
         pass
 
 
-def dry_run_one(sku: str, retry_pass: bool = False) -> int:
+def dry_run_one(sku: str, retry_pass: bool = False, retry_reason: Optional[str] = None,
+                log_out: Optional[list] = None) -> int:
     os.environ["OPS_STATS_DISABLED"] = "1"
-    log: list = []
+    log: list = [] if log_out is None else log_out
     real = get_sql_server_connection()
     try:
         with real.cursor() as cur:
@@ -1231,7 +1301,8 @@ def dry_run_one(sku: str, retry_pass: bool = False) -> int:
             "mode": r[5],
             "low_usd_target": float(r[6]) if has_preset else None,
             "high_usd_target": float(r[7]) if has_preset else None,
-            "has_preset": has_preset, "retry_pass": retry_pass,
+            "has_preset": has_preset, "retry_pass": retry_pass or retry_reason is not None,
+            "retry_reason": retry_reason if retry_reason is not None else (RETRY_WAIT_MARK if retry_pass else None),
         }
         print(f"[DRY_RUN] 対象 {row} / DB: status={r[9]!r} price={r[10]} remaining_check_at={r[11]}")
 
@@ -1254,7 +1325,95 @@ def dry_run_one(sku: str, retry_pass: bool = False) -> int:
         real.close()
 
 
+def _dry_run_targets(arg: str) -> list:
+    """SKU のカンマ区切り、または store:<ストアID>（そのストアの出品中の YS 全件。SELECT のみ）。"""
+    if not arg.startswith("store:"):
+        return [s.strip() for s in arg.split(",") if s.strip()]
+    seller = arg[len("store:"):].strip()
+    conn = get_sql_server_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT vendor_item_id FROM trx.listings WHERE is_deleted = 0 AND vendor_name = ?
+                         AND vendor_item_id LIKE ? ESCAPE '\\' ORDER BY vendor_item_id""",
+                    YS_VENDOR_NAME, seller.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "\\_%")
+        return [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def _dry_run_open_undetermined_ys() -> None:
+    """未解決の YS の判定不可の明細（出品中）を原因ごとに数え、メールの対象かを表示する（SELECT のみ）。"""
+    from apps.inventory.daily_check import undetermined_mail_excluded
+    conn = get_sql_server_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT i.cause, COUNT(*), MAX(i.occurrences), MAX(i.notified_at), MAX(i.last_at)
+              FROM trx.inventory_ops_issue AS i
+             WHERE i.issue_kind = N'判定不可' AND i.resolved_at IS NULL AND i.vendor_name = ?
+               AND EXISTS (SELECT 1 FROM trx.listings AS l WHERE l.vendor_name = i.vendor_name
+                              AND l.vendor_item_id = i.vendor_item_id AND l.is_deleted = 0)
+             GROUP BY i.cause ORDER BY COUNT(*) DESC""", YS_VENDOR_NAME)
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    print("[DRY_RUN] ===== 未解決の YS の判定不可の明細（出品中）: 原因 | 件数 | 最大連続 | 最後の通知 | 最後 | 今後のメール =====")
+    for cause, n, occ, notified, last in rows:
+        mail = "送らない" if undetermined_mail_excluded(YS_VENDOR_NAME, cause) else "従来どおり"
+        print(f"  {cause} | {n} | {occ} | {notified} | {last} | {mail}")
+    if not rows:
+        print("  なし")
+
+
+def dry_run_two_pass(arg: str) -> int:
+    """
+    書き込みなしの試験（2026-12-17）: 対象を dry_run_one で1回目として判定し、後回しの印が付く商品は、最後の1回目から
+    RETRY_WAIT_SEC 秒以上待って、その印の後回しの再取得（2回目）として判定する（本番の同じサイクルの再取得と同じ順序）。
+    DB の書き込み・eBay の終了/価格改定/LT変更はどれも実行しない（dry_run_one と同じ）。
+    """
+    skus = _dry_run_targets(arg)
+    print(f"[DRY_RUN2] 対象 {len(skus)}件")
+    first, marks = {}, {}
+    for sku in skus:
+        log: list = []
+        dry_run_one(sku, log_out=log)
+        first[sku] = log
+        for x in log:
+            if x[0] == "DB書き込み(実行しない)" and "remaining_check_by = ?" in x[1] and x[2]:
+                p = x[2][0] if isinstance(x[2][0], (tuple, list)) else x[2]
+                if p and p[0] in RETRY_MARKS:
+                    marks[sku] = p[0]
+    last_first = time.time()
+    second = {}
+    if marks:
+        wait = RETRY_WAIT_SEC + 2 - (time.time() - last_first)
+        print(f"[DRY_RUN2] 後回し {len(marks)}件 → {max(wait, 0):.0f}秒待って再取得として判定", flush=True)
+        if wait > 0:
+            time.sleep(wait)
+        for sku, mark in marks.items():
+            log = []
+            dry_run_one(sku, retry_reason=mark, log_out=log)
+            second[sku] = log
+
+    def summary(log):
+        ends = [x for x in log if x[0] == "eBay終了(実行しない)"]
+        if ends:
+            return f"eBay終了（{ends[0][2]}）"
+        statuses = [x for x in log if x[0] == "DB書き込み(実行しない)" and "SET status" in x[1].replace("[", "")]
+        return "終了なし" + (f"（status 更新 {statuses[-1][2]}）" if statuses else "")
+
+    print("[DRY_RUN2] ===== 結果（どれも実行していない）: SKU | 1回目 | 2回目 =====")
+    for sku in skus:
+        one = f"後回し（印 {marks[sku]}）" if sku in marks else summary(first[sku])
+        two = summary(second[sku]) if sku in second else "-"
+        print(f"  {sku} | {one} | {two}")
+    _dry_run_open_undetermined_ys()
+    return 0
+
+
 if __name__ == "__main__":
+    if "--dry-run-two-pass" in sys.argv[1:]:
+        sys.exit(dry_run_two_pass(sys.argv[sys.argv.index("--dry-run-two-pass") + 1].strip()))
     if "--dry-run-one" in sys.argv[1:]:
         # --retry-pass: 後回しの再取得（2回目）として判定する
         sys.exit(dry_run_one(sys.argv[sys.argv.index("--dry-run-one") + 1].strip(),

@@ -91,7 +91,12 @@ RAKUMA = "ラクマ"
 #   - 納期不明: 商品ページの記載の問題（商品ごと。判定不可のメールで知らせる）
 #   - HTTP 302 → suspend.html: 1ストアの休止（12/17 a-little 23件。判定不可のメールで知らせる）
 #   - LT更新保留: eBay の offer 更新の失敗（YS は取得できている。12/11 offer設定不足 385件）
-YS_NOT_OUTAGE_CAUSES = ("YS 納期超過の再確認%", "YS 404 初回%", "YS 納期不明%", "YS HTTP 302 %suspend%", "YS LT更新保留%")
+# 2026-12-17 納期不明と同じストアの休止は、後回しの再取得でも同じ時に出品終了する（判定不可のメールは送らない）。
+#   その1回目の「YS 納期不明（再取得で確認）」「YS ストア休止（再取得で確認）…」も障害に数えない。
+#   納期の表示を解析できない・到着日の形式が不正などは「YS 納期を確認できない…」（終了しない・判定不可のメールで知らせる）。
+#   以前の「YS 納期不明」と同じく障害には数えない。
+YS_NOT_OUTAGE_CAUSES = ("YS 納期超過の再確認%", "YS 404 初回%", "YS 納期不明%", "YS HTTP 302 %suspend%", "YS LT更新保留%",
+                        "YS ストア休止%", "YS 納期を確認できない%")
 _YS_NOT_OUTAGE_SQL = (f"(ISNULL(vendor_name, N'') = N'{YS}' AND ("
                       + " OR ".join(f"ISNULL(cause, N'') LIKE N'{p}'" for p in YS_NOT_OUTAGE_CAUSES) + "))")
 # YS の検索ジョブのうち、仕入先ごとの集計（失敗・検索の0件・成功0件）に数えないもの（台ごとは従来どおり）:
@@ -121,7 +126,8 @@ _YS_JOB_SKIP_SQL = (f"(ISNULL(w.vendor_name, N'') = N'{YS}' AND ("
 # 通知した障害が解消した後も、このキーの履歴（state["history"]）をこの時間残す。在庫管理のサイクル終了時の
 # 「取得できなかったジョブ」のメールが、同じ障害を重ねて通知しないために見る（inventory_loop.notify_error_jobs）
 HISTORY_KEEP_HOURS = 48
-ENDED_VENDOR_STATUSES = ("売り切れ", "削除", "公開停止", "オークション")
+# 納期不明・ストア休止（YS。2026-12-17）も、終了処理に失敗して出品中のまま残れば知らせる
+ENDED_VENDOR_STATUSES = ("売り切れ", "削除", "公開停止", "オークション", "納期不明", "ストア休止")
 AVAILABLE_VENDOR_STATUS = "販売中"
 
 

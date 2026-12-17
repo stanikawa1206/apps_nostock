@@ -253,7 +253,11 @@ class PreorderCheckTest(Base):
 
     def test_network_or_redirect_is_not_ended(self):
         with mock.patch.object(cr.ys, "jst_today", return_value=TODAY):
+            # 2026-12-17: 同じストアの suspend.html への転送はストア休止（後回しの再取得でも同じ時だけ終了。
+            # test_ys_end_nolt_suspend）。他の転送・通信失敗は従来どおり判定不可
             self.assertEqual(self.run_check({A_URL: [Resp(302, location="/a-little/suspend.html")]})[0],
+                             ("ストア休止", None))
+            self.assertEqual(self.run_check({A_URL: [Resp(302, location="/other/suspend.html")]})[0],
                              ("判定不可", None))
             self.assertEqual(self.run_check({A_URL: [requests.Timeout("t")]})[0], ("判定不可", None))
 
