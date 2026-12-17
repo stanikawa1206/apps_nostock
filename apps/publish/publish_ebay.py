@@ -93,6 +93,7 @@ from apps.publish.novelty_check import novelty_reason
 from apps.publish import ivory_check
 from apps.common import listing_block
 from apps.common import watch_check
+from apps.common import external_contact
 from datetime import datetime
 
 # ========= 固定値／運用設定 =========
@@ -1529,6 +1530,20 @@ def _precheck_ng(conn, rec, vendor_name, sku, preset, account, head, reason, cod
     return None, debug_unavailable_dump, 0, 1, 0
 
 
+def _external_contact_hold(conn, rec, sku, reason, debug_unavailable_dump, writes_since_commit):
+    """
+    説明文の外部誘導の文に状態等の記載がある・除くと空になる商品は出品しない（2026-12-17）。
+    出品状況=保留(外部誘導確認) にして記録するだけで、出品不可flg は立てない（手動で確認して直す）。
+    """
+    print(f"  └─ [HOLD] {external_contact.HOLD_HEAD} SKU={sku}: {reason[:200]}", flush=True)
+    rec["listing_head"] = external_contact.HOLD_HEAD
+    rec["listing_detail"] = reason
+    upsert_vendor_item(conn, rec)
+    writes_since_commit += 1
+    writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
+    return None, debug_unavailable_dump, writes_since_commit, 1, 0
+
+
 # =====================================================================
 # Yahoo!ショッピング（YS）: 商品ページの詳細（2026-12-07。川島×スカーフメンズ×turuya783 の試験）
 # 公開の商品ページ（__NEXT_DATA__）を requests で1回読む（Yahoo! の API は使わない。アクセスは3秒以上あける）。
@@ -2438,6 +2453,18 @@ def heavy_check_detail(
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
+    # === 4.95) eBay 外への誘導（2026-12-17 apps/common/external_contact.py。全アカウント・全仕入先・初回/再出品） ===
+    # 英訳に渡す日本語の説明文から、SNS のアカウント・URL・フォロー等の案内・インスタライブ等での紹介・電話/店頭など
+    # eBay の外での連絡の案内の文だけを除く（rec["description"] は元のまま保存する）。英語の説明文も 6.7) で同じく除く。
+    # 消す文に状態・欠陥・サイズ等の記載がある・消すと説明文が空になる → 保留(外部誘導確認)（出品不可flg は立てない）。
+    ext_jp = external_contact.review_text(desc_jp)
+    if ext_jp.hold_reason:
+        return _external_contact_hold(conn, rec, sku, ext_jp.hold_reason, debug_unavailable_dump, writes_since_commit)
+    if ext_jp.removed:
+        print(f"  └─ [EXTERNAL] 説明文(日本語)から外部誘導の文を除外 {len(ext_jp.removed)}件: "
+              f"{' / '.join(ext_jp.removed)[:200]}", flush=True)
+    desc_jp_for_en = ext_jp.text
+
     # === 5) ジャンク品・動作未確認判定（デジカメ・腕時計） ===
     if category_group in ("デジカメ", "腕時計", "ビデオカメラ","レンズ"):
         is_junk, junk_reason = has_junk_or_defective_condition(
@@ -2664,7 +2691,7 @@ def heavy_check_detail(
     _model_jp_desc = (camera_models or {}).get("model_jp", "")
     _model_us_desc = (camera_models or {}).get("model_us", "")
 
-    desc_jp = rec.get("description") or ""
+    desc_jp = desc_jp_for_en   # 4.95) で外部誘導の文を除いた日本語の説明文
     desc_en = ""
     if desc_jp:
         try:
@@ -2681,6 +2708,17 @@ def heavy_check_detail(
             desc_en = ivory_check.fix_marmont(desc_en, jp_title, desc_jp)  # GG Mammoth → GG Marmont（誤訳）
         except Exception as e:
             print(f"[WARN] description_gen_failed SKU={sku}: {e}")
+
+    # === 6.7) 英語の説明文の eBay 外への誘導（2026-12-17 external_contact。<br> と HTML のタグは残して文だけ除く） ===
+    if desc_en:
+        ext_en = external_contact.review_text(desc_en, english=True)
+        if ext_en.hold_reason:
+            return _external_contact_hold(conn, rec, sku, ext_en.hold_reason, debug_unavailable_dump,
+                                          writes_since_commit)
+        if ext_en.removed:
+            print(f"  └─ [EXTERNAL] 説明文(英語)から外部誘導の文を除外 {len(ext_en.removed)}件: "
+                  f"{' / '.join(ext_en.removed)[:200]}", flush=True)
+            desc_en = ext_en.text
 
     if not desc_en:
         desc_en = (
