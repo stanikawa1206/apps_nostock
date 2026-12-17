@@ -1,0 +1,12 @@
+brand,model,fcc_id,source_url,evidence
+APPLE,A2722,BCG-A2722,https://fccid.io/BCG-A2722,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2722 / Date of Grant 09/07/2022（2026-12-17 確認）
+APPLE,A2723,BCG-A2723,https://fccid.io/BCG-A2723,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2723 / Date of Grant 09/07/2022（2026-12-17 確認）
+APPLE,A2978,BCG-A2978,https://fccid.io/BCG-A2978,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2978 / Date of Grant 09/12/2023（2026-12-17 確認）
+APPLE,A2980,BCG-A2980,https://fccid.io/BCG-A2980,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2980 / Date of Grant 09/12/2023（2026-12-17 確認）
+APPLE,A2986,BCG-A2986,https://fccid.io/BCG-A2986,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2986 / Date of Grant 09/12/2023（2026-12-17 確認）
+APPLE,A2997,BCG-A2997,https://fccid.io/BCG-A2997,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2997 / Date of Grant 09/09/2024（2026-12-17 確認）
+APPLE,A2999,BCG-A2999,https://fccid.io/BCG-A2999,FCC Grant: Grantee Apple Inc. / Device Description Apple Watch / Model A2999 / Date of Grant 09/09/2024（2026-12-17 確認）
+GARMIN,A04452,IPH-04452,https://static.garmin.com/pumac/Forerunner%20265.pdf,Garmin 公式の認証資料 Forerunner 265 p.1「Modelo (Model) A04452」・試験報告 R20220901-21-E2B「EUT A04452 / FCC ID IPH-04452」
+GARMIN,A04453,IPH-04453,https://static.garmin.com/pumac/Forerunner%20265S.pdf,Garmin 公式の認証資料 Forerunner 265S p.1「Modelo (Model) A04453」・試験報告「EUT A04453 / IC 1792A-04453 / FCC ID IPH-04453」
+GARMIN,A04578,IPH-04578,https://static.garmin.com/pumac/Forerunner%20965.pdf,Garmin 公式の認証資料 Forerunner 965「The A04578,  FCC ID: IPH-04578, is a wrist-worn transceiver」
+GARMIN,A04714,IPH-04714,https://static.garmin.com/pumac/Forerunner%20165.pdf,Garmin 公式の認証資料 Forerunner 165 p.1「Modelo (Model) A04714」・p.2 試験報告「Model Identifier: A04714 / FCC ID: IPH-04714 / IC ID: 1792A-04714」

@@ -461,11 +461,11 @@ class TakeOneRakumaPausedTest(unittest.TestCase):
             self.assertIsNone(pe.take_one_vendor_item(conn, "貴文③", "mouse", "貴文③", is_collectibles=True))
         sleep.assert_not_called()
         # 先頭はアカウント（2026-11-19 初回出品・再出品の判定用）
-        # 2026-12-07 スマートウォッチの ①''（谷川④ 以外は @sw_hold = 0 で何もしない）の4つ
+        # 2026-12-17 無線対応の腕時計の ①''（全アカウント。保留の表記と再確認の日数）の2つ
         self.assertEqual(cur.execute.call_args.args[1], ("貴文③", "貴文③", 1, "mouse",
-                                                         0, "[]", "[]", "保留(FCC ID未確認)",
+                                                         "保留(FCC ID未確認)", 7,
                                                          pe.TAKE_ONE_CANDIDATE_LIMIT, "mouse"))
-        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 10)
+        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 8)
         self.assertNotIn("{PAUSED_EXISTS}", pe.TAKE_ONE_SQL)
         self.assertIn("mst.control", pe.TAKE_ONE_SQL)
         self.assertNotIn("rakuma_outage", pe.TAKE_ONE_SQL.replace("rakuma_outage.py", ""))

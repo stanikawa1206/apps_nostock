@@ -94,6 +94,8 @@ from apps.publish import ivory_check
 from apps.common import listing_block
 from apps.common import watch_check
 from apps.common import external_contact
+from apps.common import fcc_id as fcc
+from apps.common import fcc_lookup
 from datetime import datetime
 
 # ========= 固定値／運用設定 =========
@@ -2075,29 +2077,48 @@ def heavy_check_detail(
             print(f"  └─ [POCKET] 懐中時計: {category_id_ebay}/{type_ebay}/{department} → {'/'.join(pocket)}", flush=True)
             category_id_ebay, type_ebay, department = pocket
 
-    # === 腕時計グループ: スマートウォッチ（2026-12-07 apps/common/watch_check.py。谷川④ の米国向け新規出品だけ） ===
-    # スマートウォッチは通常の腕時計（31387）で出品しない。SKU の機種（型番・地域版）と FCC ID が確認済みとして
-    # 登録されている時だけ eBay Smart Watches（178893）で出品し、Item Specifics に FCC ID と必須項目を入れる。
-    # 登録が無ければ「保留(FCC ID未確認)」にして出品しない（出品不可flg は立てない。確保を外し、谷川④ の候補の取得
-    # （TAKE_ONE_SQL）で外す。他のアカウントは従来どおり）。仕入先ページの型番・FCC ID の記載は使わない。
+    # === 腕時計グループ: 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント） ===
+    # 無線対応（スマートウォッチ・Bluetooth 等）と分かる腕時計は、商品名・説明文の型番を mst.fcc_id に完全一致で引き、
+    # FCC ID が1つに決まる時だけ出品する（Item Specifics の「FCC ID」に入れる）。スマートウォッチは eBay Smart Watches
+    # （178893）、それ以外は従来のカテゴリーのまま。決まらなければ「保留(FCC ID未確認)」にして出品しない
+    # （出品不可flg は立てない。確保を外し、TAKE_ONE_SQL で再確認の期間まで候補から外す）。
+    # マスターを照合できない（DB の障害等）時は保留も書かずに見送る（確保は残すので当日は取り直さない。fail closed）。
+    # 機能フラグ FCC_AUTO_LOOKUP=1 の時だけ（既定 OFF。OFF ならマスターに無い型番は保留で、通信・登録をしない）、
+    # マスターに無い型番は fcc_lookup.research で FCC の認証記録を1回だけ引いて自動確認する（Apple・Garmin の認証型番は
+    # マスターに登録、他はこの商品だけに使う）。仕入先の説明文の「FCC ID: …」・画像の読み取り（FCC_VISION=1）は
+    # 記録を引く候補にだけ使い、記録に型番と ID が明示されていなければ保留。
     smartwatch_specifics = None
-    if category_group == watch_check.WATCH_CATEGORY_GROUP and watch_check.smartwatch_applies(account):
+    fcc_value = None
+    if category_group == watch_check.WATCH_CATEGORY_GROUP:
         sw_why = watch_check.smartwatch_reason(vendor_name, preset_category_id(conn, preset),
                                                rec.get("yahoo_category_id"), rec.get("title_jp"))
-        if sw_why:
-            smartwatch_specifics, sw_hold = watch_check.resolve_smartwatch(vendor_name, sku, default_brand_en)
-            if not smartwatch_specifics:
-                print(f"  └─ [SMARTWATCH] {watch_check.SMARTWATCH_HOLD_HEAD}: {sw_why} / {sw_hold}", flush=True)
-                rec["listing_head"] = watch_check.SMARTWATCH_HOLD_HEAD
-                rec["listing_detail"] = _truncate_for_db2(f"{sw_why} / {sw_hold}", 200)
-                upsert_vendor_item(conn, rec)
-                conn.commit()
-                release_vendor_item(conn, vendor_name, sku)
-                return None, debug_unavailable_dump, 0, 1, 0
-            print(f"  └─ [SMARTWATCH] {sw_why} → eBay {watch_check.SMARTWATCH_EBAY_CATEGORY_ID} "
-                  f"FCC ID={smartwatch_specifics['fcc_id']} Model={smartwatch_specifics['model']} "
-                  f"({smartwatch_specifics['model_number']}/{smartwatch_specifics['region']})", flush=True)
-            category_id_ebay, type_ebay, department = watch_check.SMARTWATCH_EBAY_CATEGORY_ID, "", ""
+        fr = fcc.resolve(conn, default_brand_en, rec.get("title_jp"), rec.get("description"), sw_why,
+                         images=rec.get("images") or [],
+                         researcher=fcc_lookup.research if fcc_lookup.enabled() else None)
+        hold_why = None
+        if fr.status == fcc.CHECK_FAILED:
+            print(f"  └─ [SKIP] {fr.reason}（次回以降に再照合）", flush=True)
+            return None, debug_unavailable_dump, writes_since_commit, 0, 0
+        if fr.status == fcc.HOLD:
+            hold_why = fr.reason
+        elif fr.status == fcc.OK and sw_why:
+            smartwatch_specifics, hold_why = fcc.smartwatch_specifics(default_brand_en, rec.get("title_jp"), fr)
+        if hold_why:
+            print(f"  └─ [FCC] {fcc.HOLD_HEAD}: {fr.wireless} / {hold_why}", flush=True)
+            rec["listing_head"] = fcc.HOLD_HEAD
+            rec["listing_detail"] = _truncate_for_db2(f"{fr.wireless} / {hold_why}", 200)
+            upsert_vendor_item(conn, rec)
+            conn.commit()
+            release_vendor_item(conn, vendor_name, sku)
+            return None, debug_unavailable_dump, 0, 1, 0
+        if fr.status == fcc.OK:
+            fcc_value = fr.fcc_id
+            print(f"  └─ [FCC] {fr.wireless} → FCC ID={fr.fcc_id}（{fr.reason}）", flush=True)
+            if smartwatch_specifics:
+                print(f"  └─ [SMARTWATCH] → eBay {watch_check.SMARTWATCH_EBAY_CATEGORY_ID} "
+                      f"Model={smartwatch_specifics['model']} Case Size={smartwatch_specifics['case_size']} "
+                      f"Band={smartwatch_specifics['band_material']}", flush=True)
+                category_id_ebay, type_ebay, department = watch_check.SMARTWATCH_EBAY_CATEGORY_ID, "", ""
 
     # === トレカ: 単品以外（BOX・パック・まとめ等）と、グレードを正しく渡せない鑑定品の NG（2026-11-24） ===
     # 183454（単品カード）への誤出品と、鑑定品を未鑑定の Condition で出すのを防ぐ。
@@ -2768,7 +2789,10 @@ def heavy_check_detail(
         "category_group": category_group,
         "camera_models": camera_models,
         "lens_specifics": lens_specifics,
-        "smartwatch_specifics": smartwatch_specifics,   # 2026-12-07 スマートウォッチ（178893）の確認済みの値
+        "smartwatch_specifics": smartwatch_specifics,   # スマートウォッチ（178893）の必須項目と FCC ID
+        "fcc_id": fcc_value,                            # 2026-12-17 無線対応の腕時計の FCC ID（mst.fcc_id）
+        "fcc_required": category_group == watch_check.WATCH_CATEGORY_GROUP and (
+            fcc_value is not None or smartwatch_specifics is not None),
     }
 
     return heavy, debug_unavailable_dump, writes_since_commit, 0, 0
@@ -3428,12 +3452,16 @@ def post_to_ebay(
     _camera_models = heavy.get("camera_models")
     _lens_specifics = heavy.get("lens_specifics")
     _smartwatch = heavy.get("smartwatch_specifics")
+    _fcc_id = fcc.normalize_fcc_id(heavy.get("fcc_id"))
 
     def _attempt_post(use_mode: str, model_name: str = None) -> str:
         if str(category_id_ebay) == watch_check.SMARTWATCH_EBAY_CATEGORY_ID and not (
-                _smartwatch and _smartwatch.get("fcc_id") and watch_check.smartwatch_applies(acct)):
-            # 確認済みの FCC ID 無しで 178893 に出品しない（eBay を呼ばずに「出品失敗(未分類)」として記録される）
-            raise ValueError(f"178893 に確認済みの FCC ID が無い（出品しない）: acct={acct} SKU={sku}")
+                _smartwatch and fcc.normalize_fcc_id(_smartwatch.get("fcc_id"))):
+            # FCC ID 無しで 178893 に出品しない（eBay を呼ばずに「出品失敗(未分類)」として記録される）
+            raise ValueError(f"178893 に FCC ID が無い（出品しない）: acct={acct} SKU={sku}")
+        if heavy.get("fcc_required") and not _fcc_id:
+            # 無線対応の腕時計で FCC ID が無い・書式の誤り（2026-12-17）。eBay を呼ばない
+            raise ValueError(f"無線対応の腕時計に FCC ID が無い（出品しない）: acct={acct} SKU={sku}")
         policies = acct_policies_map[acct]
         if vendor_name == YS_VENDOR_NAME:
             # 共通の辞書を書き換えると、次の他仕入先にもLT10が適用されてしまう。
@@ -3477,14 +3505,19 @@ def post_to_ebay(
         if category_group in ("デジカメ", "ビデオカメラ","レンズ") and model_name:
             payload["C:Model"] = model_name
 
-        # スマートウォッチ（178893。2026-12-07 谷川④）: 確認済みの FCC ID・機種と 178893 の必須項目。
+        # 無線対応の腕時計（2026-12-17）: mst.fcc_id で決まった FCC ID を Item Specifics「FCC ID」に入れる
+        # （eBay の FCC ID の専用項目。説明文への記載では代えない）
+        if _fcc_id:
+            payload["C:FCC ID"] = _fcc_id
+
+        # スマートウォッチ（178893）: FCC ID・型番と 178893 の必須項目。
         # Type・Department・Color（腕時計の値）は入れない
         if _smartwatch and str(category_id_ebay) == watch_check.SMARTWATCH_EBAY_CATEGORY_ID:
             payload["C:Type"] = ""
             payload["department"] = ""
             payload["C:Color"] = ""
             payload["C:Model"] = _smartwatch["model"]
-            payload["C:FCC ID"] = _smartwatch["fcc_id"]
+            payload["C:FCC ID"] = fcc.normalize_fcc_id(_smartwatch["fcc_id"])
             payload["C:Case Size"] = _smartwatch["case_size"]
             payload["C:Band Material"] = _smartwatch["band_material"]
             payload["C:Compatible Operating System"] = list(_smartwatch["compatible_os"])
@@ -4124,35 +4157,22 @@ BEGIN
     SET @rakuma_paused = @@ROWCOUNT;
 END
 
--- ①'' スマートウォッチ（2026-12-07 apps/common/watch_check.py。@sw_hold = 1 は谷川④ だけ。他のアカウントは何もしない）。
--- 仕入先のスマートウォッチのプリセット（@sw_cats: [[仕入先, カテゴリーID], ...]）の商品と「保留(FCC ID未確認)」の商品は、
--- 確認済みとして登録された SKU（@sw_ok: [[仕入先, 商品ID], ...]）でなければ候補にしない（保留の商品で候補が詰まらない）。
+-- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
+-- 「保留(FCC ID未確認)」の商品は、最後の確認（last_checked_at）から @fcc_days 日の間は候補にしない（保留の商品で
+-- 候補が詰まらない）。ただし最後の確認の後に mst.fcc_id に登録（checked_at）があれば、すぐ候補に戻して再確認する。
 -- 外した結果候補が0件なら、その区分は在庫枯渇（EMPTY）と同じ扱い。
-DECLARE @sw_hold BIT = ?;
-DECLARE @sw_cats NVARCHAR(MAX) = ?;
-DECLARE @sw_ok NVARCHAR(MAX) = ?;
-DECLARE @sw_head NVARCHAR(100) = ?;
-IF @sw_hold = 1
-BEGIN
-    DELETE a FROM @all a
-    WHERE (
-            EXISTS (
-                SELECT 1 FROM mst.presets_lookup pl
-                INNER JOIN OPENJSON(@sw_cats) WITH (vn NVARCHAR(100) '$[0]', cat INT '$[1]') c
-                    ON c.vn = pl.vendor_name AND c.cat = pl.category_id
-                WHERE pl.preset = a.preset
-            )
-            OR EXISTS (
-                SELECT 1 FROM trx.vendor_item v
-                WHERE v.vendor_name = a.vendor_name AND v.vendor_item_id = a.vendor_item_id
-                  AND v.[出品状況] = @sw_head
-            )
-          )
-      AND NOT EXISTS (
-            SELECT 1 FROM OPENJSON(@sw_ok) WITH (vn NVARCHAR(100) '$[0]', id NVARCHAR(200) '$[1]') k
-            WHERE k.vn = a.vendor_name AND k.id = a.vendor_item_id
-      );
-END
+-- 2026-12-07〜12-16 は谷川④ だけで、スマートウォッチのプリセットごと外していた（マスターで出品できる商品があるので外さない）。
+DECLARE @fcc_head NVARCHAR(100) = ?;
+DECLARE @fcc_days INT = ?;
+DECLARE @fcc_master_at DATETIME2 = ISNULL((SELECT MAX(checked_at) FROM mst.fcc_id), '19000101');
+DELETE a FROM @all a
+WHERE EXISTS (
+    SELECT 1 FROM trx.vendor_item v
+    WHERE v.vendor_name = a.vendor_name AND v.vendor_item_id = a.vendor_item_id
+      AND v.[出品状況] = @fcc_head
+      AND v.last_checked_at >= DATEADD(DAY, -@fcc_days, SYSDATETIME())
+      AND v.last_checked_at >= @fcc_master_at
+);
 
 -- ①''' YS の順番（2026-12-16 端末ごとの YS の割当）。@ys_pref = 1: YS を先（YS を処理できる mouse・hp-pc）、
 -- 2: YS を最後（VPS・YS 停止中の端末は R/Y 等を先）、0: 仕入先の publish_priority のまま。YS 以外の順番は変えない。
@@ -4261,15 +4281,9 @@ TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_MAX_SKU_LENGTH}", str(ys.MAX_SKU_LENGTH
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
 
 
-def smartwatch_take_params(account_name):
-    """TAKE_ONE_SQL の ①'' の引数 (@sw_hold, @sw_cats, @sw_ok, @sw_head)。谷川④ 以外は @sw_hold = 0（何もしない）。
-    @sw_ok は書式の誤りが無い確認済みの SKU だけ（watch_check.verified_smartwatch_errors の行は除く）。"""
-    if not watch_check.smartwatch_applies(account_name):
-        return 0, "[]", "[]", watch_check.SMARTWATCH_HOLD_HEAD
-    cats = [[vn, int(c)] for vn, cs in watch_check.SMARTWATCH_SOURCE_CATEGORIES.items() for c in cs]
-    bad = {k for t, k, _ in watch_check.verified_smartwatch_errors() if t == "skus"}
-    ok = [list(k) for k in watch_check.VERIFIED_SMARTWATCH_SKUS if k not in bad]
-    return 1, json.dumps(cats, ensure_ascii=False), json.dumps(ok, ensure_ascii=False), watch_check.SMARTWATCH_HOLD_HEAD
+def fcc_take_params(account_name=None):
+    """TAKE_ONE_SQL の ①'' の引数 (@fcc_head, @fcc_days)。全アカウント同じ（2026-12-17。account_name は使わない）。"""
+    return fcc.HOLD_HEAD, fcc.RECHECK_DAYS
 
 
 # 候補が区分の中でラクマだけで、ラクマの障害中のため外した（枯渇ではない）ことを表す take_one_vendor_item の戻り値
@@ -4292,7 +4306,7 @@ TAKE_ONE_YS_LAST_SQL = TAKE_ONE_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLAR
 TAKE_ONE_NO_YS_SQL = TAKE_ONE_NO_YS_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 2;")
 
 # アカウントの区分ごとの、出品できる YS／YS 以外の候補の件数（読み取りだけ。確保しない）。TAKE_ONE_SQL の ① 〜 ①'' と
-# 同じ条件で両区分を1回で数える。引数: @account, preset_group, ラクマ障害の判定のワーカー名, スマートウォッチの4つ。
+# 同じ条件で両区分を1回で数える。引数: @account, preset_group, ラクマ障害の判定のワーカー名, FCC ID の保留の2つ（fcc_take_params）。
 _TAKE_ONE_HEAD = TAKE_ONE_SQL.split("-- 最小優先度の候補を、")[0]
 _CLASS_FILTER = "WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?\n"
 assert _TAKE_ONE_HEAD.count(_CLASS_FILTER) == 1
@@ -4398,7 +4412,7 @@ def ys_accounts_with_candidates(current_pc, exclude=()) -> Optional[Dict[str, in
             if not cached or time.time() - cached[0] >= YS_PROBE_TTL_SEC:
                 t0 = time.time()
                 cur.execute(take_one_sql_for_group(YS_PROBE_SQL, group),
-                            (account, group, get_processing_by(), *smartwatch_take_params(account)))
+                            (account, group, get_processing_by(), *fcc_take_params(account)))
                 counts = {listing_class.COLLECTIBLES if r[0] else listing_class.NON_COLLECTIBLES: int(r[1] or 0)
                           for r in cur.fetchall()}
                 pconn.commit()
@@ -4470,7 +4484,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
                     sql = TAKE_ONE_YS_FIRST_SQL
                 sql = take_one_sql_for_group(sql, preset_group)
                 cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
-                                           *smartwatch_take_params(account_name),
+                                           *fcc_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))
                 row = cur.fetchone()
                 columns = [col[0] for col in cur.description]

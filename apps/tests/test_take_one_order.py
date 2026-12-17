@@ -51,6 +51,11 @@ OBJECTS = [
     # 2026-12-07 TAKE_ONE_SQL の ①''（スマートウォッチ）が読む本番の列（SQL Server は既存の表の列名をコンパイル時に確かめる）
     "IF COL_LENGTH('trx.vendor_item', N'出品状況') IS NULL ALTER TABLE trx.vendor_item ADD [出品状況] NVARCHAR(100) NULL",
     "IF COL_LENGTH('mst.presets_lookup', 'vendor_name') IS NULL ALTER TABLE mst.presets_lookup ADD vendor_name NVARCHAR(100) NULL",
+    # 2026-12-17 TAKE_ONE_SQL の ①''（無線対応の腕時計の FCC ID）が読む列と表
+    "IF COL_LENGTH('trx.vendor_item', 'last_checked_at') IS NULL ALTER TABLE trx.vendor_item ADD last_checked_at DATETIME2 NULL",
+    """IF OBJECT_ID('mst.fcc_id') IS NULL CREATE TABLE mst.fcc_id (brand NVARCHAR(50) NOT NULL, model NVARCHAR(50) NOT NULL,
+        fcc_id VARCHAR(30) NOT NULL, source_url NVARCHAR(500) NOT NULL, checked_at DATETIME2(0) NOT NULL,
+        CONSTRAINT PK_fcc_id PRIMARY KEY (brand, model))""",
 ]
 
 
@@ -241,13 +246,14 @@ class TakeOneOrderTest(DbTestBase):
         self.assertEqual(self.take_all(group="none"), [])
 
 
-class SmartwatchTakeOneTest(DbTestBase):
+class FccHoldTakeOneTest(DbTestBase):
     """
-    2026-12-07 スマートウォッチ（TAKE_ONE_SQL の ①''）。谷川④ はスマートウォッチのプリセット（Yahoo!フリマ 40976）と
-    「保留(FCC ID未確認)」の商品を、確認済みとして登録された SKU でなければ候補にしない（保留の商品で詰まらない）。
-    他のアカウントは従来どおり。テスト専用DB（最後に削除）で本物の TAKE_ONE_SQL を実行する。本番DBには触れない。
+    2026-12-17 無線対応の腕時計（TAKE_ONE_SQL の ①''。全アカウント）。「保留(FCC ID未確認)」の商品は最後の確認から
+    7日間は候補にしない。最後の確認の後に mst.fcc_id に登録があれば候補に戻す。スマートウォッチのプリセットは外さない。
+    テスト専用DB（最後に削除）で本物の TAKE_ONE_SQL を実行する。本番DBには触れない。
     """
     YF = "ＰａｙＰａｙフリマ"
+    HEAD = "保留(FCC ID未確認)"
 
     @classmethod
     def setUpClass(cls):
@@ -278,7 +284,7 @@ class SmartwatchTakeOneTest(DbTestBase):
 
     def setUp(self):
         super().setUp()
-        self.sql("DELETE FROM trx.vendor_item; DELETE FROM trx.test_cand; DELETE FROM trx.listings;")
+        self.sql("DELETE FROM trx.vendor_item; DELETE FROM trx.test_cand; DELETE FROM trx.listings; DELETE FROM mst.fcc_id;")
         for preset, vendor, cat in (("SW_Y", self.YF, 40976), ("MEN_Y", self.YF, 1647), ("R_W", "ラクマ", 40976)):
             self.sql("INSERT INTO mst.presets_lookup (preset, category_id, vendor_name) VALUES (?, ?, ?)", preset, cat, vendor)
         self.conn.commit()
@@ -286,10 +292,12 @@ class SmartwatchTakeOneTest(DbTestBase):
         p.start()
         self.addCleanup(p.stop)
 
-    def add_sw(self, iid, preset, created, head=None, vendor=None):
+    def add_sw(self, iid, preset, created, head=None, vendor=None, checked_days_ago=None):
         vendor = vendor or self.YF
         self.sql("INSERT INTO trx.vendor_item (vendor_name, vendor_item_id, price, vendor_created_at, created_at, num_likes, "
-                 "[出品状況]) VALUES (?, ?, 1000, ?, ?, 0, ?)", vendor, iid, created, created, head)
+                 "[出品状況], last_checked_at) VALUES (?, ?, 1000, ?, ?, 0, ?, "
+                 "CASE WHEN ? IS NULL THEN NULL ELSE DATEADD(DAY, -CAST(? AS INT), SYSDATETIME()) END)",
+                 vendor, iid, created, created, head, checked_days_ago, checked_days_ago)
         self.sql("INSERT INTO trx.test_cand (preset_group, vendor_name, vendor_item_id, publish_priority, is_collectibles, "
                  "preset) VALUES (N'g', ?, ?, 2, NULL, ?)", vendor, iid, preset)
         self.conn.commit()
@@ -307,33 +315,33 @@ class SmartwatchTakeOneTest(DbTestBase):
             conn.close()
 
     def seed(self):
-        # 新しい順: スマートウォッチのプリセット3件（1件は確認済み）が先頭、保留済みの通常プリセットの1件、通常の腕時計2件
+        # 新しい順: スマートウォッチのプリセット1件（未確認）、保留（確認から1日・8日）、通常の腕時計2件
         self.add_sw("sw_new1", "SW_Y", T0)
-        self.add_sw("sw_ok", "SW_Y", T0 - timedelta(hours=1))
-        self.add_sw("sw_new2", "SW_Y", T0 - timedelta(hours=2))
-        self.add_sw("held_title", "MEN_Y", T0 - timedelta(hours=3), head="保留(FCC ID未確認)")
-        self.add_sw("watch1", "MEN_Y", T0 - timedelta(hours=4), head="NG(ブランド不一致)")
-        self.add_sw("watch2", "MEN_Y", T0 - timedelta(hours=5))
-        self.add_sw("r_same_cat_id", "R_W", T0 - timedelta(hours=6), vendor="ラクマ")   # 他の仕入先の同じ番号のカテゴリー
+        self.add_sw("held_recent", "MEN_Y", T0 - timedelta(hours=1), head=self.HEAD, checked_days_ago=1)
+        self.add_sw("held_old", "MEN_Y", T0 - timedelta(hours=2), head=self.HEAD, checked_days_ago=8)
+        self.add_sw("watch1", "MEN_Y", T0 - timedelta(hours=3), head="NG(ブランド不一致)", checked_days_ago=1)
+        self.add_sw("watch2", "MEN_Y", T0 - timedelta(hours=4))
 
-    def test_tanikawa4_skips_unverified_smartwatches(self):
+    def test_all_accounts_skip_recent_holds(self):
+        # 全アカウント同じ: 確認から7日以内の保留だけ外す（スマートウォッチのプリセットは外さない。heavy で判定する）
+        for acct in ("谷川④", "谷川③", "新規アカウント"):
+            self.sql("DELETE FROM trx.vendor_item; DELETE FROM trx.test_cand;")
+            self.conn.commit()
+            self.seed()
+            self.assertEqual(self.take_all_acct(acct), ["sw_new1", "held_old", "watch1", "watch2"], acct)
+
+    def test_master_update_requeues_holds(self):
         self.seed()
-        verified = {(self.YF, "sw_ok"): {}}
-        with mock.patch.object(pe.watch_check, "VERIFIED_SMARTWATCH_SKUS", verified), \
-                mock.patch.object(pe.watch_check, "verified_smartwatch_errors", return_value=[]):
-            got = self.take_all_acct("谷川④")
-        # 保留の商品を取らずに通常の腕時計へ進み、候補が尽きれば枯渇（None）で終わる（無限に取り直さない）
-        self.assertEqual(got, ["sw_ok", "watch1", "watch2", "r_same_cat_id"])
+        # 保留の確認の後にマスターへ登録があれば、確認からの日数に関係なく再確認する
+        self.sql("INSERT INTO mst.fcc_id VALUES (N'CASIO', N'GBA-900', 'BBQS10W', N'https://example.test', "
+                 "DATEADD(MINUTE, 1, SYSDATETIME()))")
+        self.conn.commit()
+        self.assertEqual(self.take_all_acct("谷川③"), ["sw_new1", "held_recent", "held_old", "watch1", "watch2"])
 
-    def test_tanikawa4_only_smartwatches_is_empty(self):
-        self.add_sw("sw_a", "SW_Y", T0)
-        self.add_sw("held_b", "MEN_Y", T0, head="保留(FCC ID未確認)")
+    def test_only_recent_holds_is_empty(self):
+        # 候補が保留だけなら枯渇（None）で終わる（無限に取り直さない）
+        self.add_sw("held_a", "MEN_Y", T0, head=self.HEAD, checked_days_ago=0)
         self.assertEqual(self.take_all_acct("谷川④"), [])
-
-    def test_other_account_unchanged(self):
-        self.seed()
-        self.assertEqual(self.take_all_acct("谷川③"),
-                         ["sw_new1", "sw_ok", "sw_new2", "held_title", "watch1", "watch2", "r_same_cat_id"])
 
 
 if __name__ == "__main__":

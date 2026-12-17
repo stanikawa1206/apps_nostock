@@ -447,8 +447,8 @@ def register_inventory_item(row: Dict[str, Any], token: str) -> Dict[str, Any]:
         aspects["Mount"] = [mount]
     if focus_type:
         aspects["Focus Type"] = [focus_type]
-    # スマートウォッチ（178893。2026-12-07 谷川④）: 確認済みの FCC ID と必須項目（apps/common/watch_check.resolve_smartwatch）。
-    # 値がある時だけ入れる（他の出品には入らない）
+    # 無線対応の腕時計の FCC ID（2026-12-17 全アカウント。apps/common/fcc_id.py の mst.fcc_id）と
+    # スマートウォッチ（178893）の必須項目。値がある時だけ入れる（他の出品には入らない）
     for _name in ("FCC ID", "Case Size", "Band Material", "Compatible Operating System"):
         _v = row.get(f"C:{_name}")
         if _v:

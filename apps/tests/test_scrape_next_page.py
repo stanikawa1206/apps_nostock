@@ -540,7 +540,7 @@ class YsCategoryCollectTest(unittest.TestCase):
                 self.assertEqual(on.count(pe.YS_BRAND_ONLY_ON), 1)
                 # 引数の数・順番は変えない（? の数が同じ）
                 self.assertEqual(on.count("?"), sql.count("?"))
-        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 10)
+        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 8)   # 2026-12-17 スマートウォッチの4つ → FCC ID の保留の2つ
         block = pe.TAKE_ONE_SQL.split(pe.YS_BRAND_ONLY_OFF)[1].split("-- ①'")[0]
         self.assertIn("a.vendor_name = N'Yahoo!ショッピング'", block)
         self.assertIn("pl.brand_id <> 0", block)
