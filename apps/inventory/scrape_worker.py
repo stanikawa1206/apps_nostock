@@ -1990,18 +1990,21 @@ _YS_INVOICE_RE = re.compile(r"T\d{13}")
 YS_SHOP_OK, YS_SHOP_NG, YS_SHOP_HOLD = "OK", "対象外", "保留"
 
 
-def ys_category_search_url(category_id: int, min_price: int, max_price: int, start: int) -> str:
+def ys_category_search_url(category_id: int, min_price: int, max_price: int, start: int, brand_id: int = 0) -> str:
+    # brand_id > 0 はブランドで絞った一覧（2026-12-16 川島・貴文・谷川③・谷川④ のカテゴリー×ブランドの preset。
+    # brand_id は Yahoo!ショッピングのブランドID）。0 は従来のカテゴリー一覧。価格・並び順・ページの指定は同じ。
     q = {"pf": min_price, "pt": max_price, "X": YS_SORT_PRICE_ASC}
     if start > 1:
         q["b"] = start
-    return f"{YS_MALL_BASE}/category/{int(category_id)}/list/?{urlencode(q)}"
+    return ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
 
 
 class YsSplitRequired(Exception):
     """最初のページの総件数が上限を超えたため、親は保存せず子を登録する。"""
 
 
-def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id=None, fetch=None, *, distributed=False):
+def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id=None, fetch=None, *, distributed=False,
+                        brand_id: int = 0):
     """
     モール全体のカテゴリー一覧を全ページ読む（DB には書かない）。1つの価格範囲の総件数が上限（1,500件）を超えたら
     価格を [lo, mid]・[mid+1, hi] に分けて読み直す。1円の範囲でも超えるときは上限まで読み、その範囲を不完全として返す
@@ -2017,8 +2020,14 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
         start, total = 1, None
         while True:
             write_status(job_id, pages + 1)
-            url = ys_category_search_url(category_id, lo, hi, start)
-            items, page_total = ys_parse_search_page(fetch(url), allow_zero_match=(start == 1))
+            url = ys_category_search_url(category_id, lo, hi, start, brand_id)
+            html = fetch(url)
+            items, page_total = ys_parse_search_page(html, allow_zero_match=(start == 1))
+            if brand_id:
+                # ブランドの一覧には子ブランドの商品も入る。そのページの絞り込みに出た子ブランドの商品に印を付ける（照合で使う）
+                children = ys.child_brand_ids(html)
+                for it in items:
+                    it["ysChildBrand"] = it.get("brandId") in children
             pages += 1
             print(f"[YS PAGE {pages}] 価格 {lo}〜{hi} start={start} items={len(items)} total={page_total} {url}", flush=True)
             if distributed and page_total is None and (items or start > 1):
@@ -2166,14 +2175,16 @@ def ys_shared_shop_check(conn, seller_id, representative):
             cur.execute("EXEC sys.sp_releaseapplock @Resource=?, @LockOwner='Session'", resource)
 
 
-def ys_collect_category_items(conn, category_id: int, min_price: int, max_price: int, job_id=None, *, distributed=False):
+def ys_collect_category_items(conn, category_id: int, min_price: int, max_price: int, job_id=None, *, distributed=False,
+                              brand_id: int = 0):
     """
     カテゴリー横断で読み、商品ごとに既存の条件（ys_check_list_item）→ 店の判定 → 状態の照合をする。
+    brand_id > 0 はブランドで絞った一覧を読み、商品の brandId がそのブランドでなければ保存しない（取得ブランドの照合）。
     戻り値: (ページ数, 総件数, 一覧で見た商品数, 保存する行, {除外理由: 件数}, {店ID: 判定}, 不完全な範囲)
     行には seller_id（商品の storeId）が入る。
     """
     pages, total, seen, _leaves, incomplete = ys_collect_category(
-        category_id, min_price, max_price, job_id, distributed=distributed)
+        category_id, min_price, max_price, job_id, distributed=distributed, brand_id=brand_id)
     if conn is not None and not SIMULATE:
         ys_mark_excluded(conn, seen)
     check_shop = ys_shared_shop_check if distributed else ys_shop_check
@@ -2184,6 +2195,10 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
         sid = it.get("storeId") or ""
         row, reason, detail = (ys_check_list_item(it, sid, category_id, min_price, max_price)
                                if sid else (None, "店ID なし", iid))
+        if row is not None:
+            mismatch = ys.brand_mismatch(it, brand_id, {it.get("brandId")} if it.get("ysChildBrand") else ())
+            if mismatch:
+                row, reason, detail = None, "ブランド不一致", mismatch
         if row is None:
             excluded[reason] = excluded.get(reason, 0) + 1
             print(f"[YS SKIP] {iid} {reason} {detail} title={(it.get('name') or '')[:40]}", flush=True)
@@ -2208,6 +2223,34 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
     return pages, total, len(seen), rows, excluded, shops, incomplete
 
 
+SQL_YS_EXISTING_BRAND_PRESETS = """
+SELECT v.vendor_item_id, v.preset
+FROM trx.vendor_item v
+JOIN OPENJSON(?) j ON j.value = v.vendor_item_id
+JOIN mst.presets_lookup pl ON pl.preset = v.preset AND pl.vendor_name = v.vendor_name
+WHERE v.vendor_name = ? AND v.preset <> ? AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en, N'') <> N''
+  AND pl.category_group = (SELECT TOP (1) category_group FROM mst.presets_lookup WHERE preset = ?)
+"""
+
+
+def ys_existing_brand_presets(conn, vendor_name: str, job_preset: str, item_ids) -> Dict[str, str]:
+    """
+    ブランドなしのジョブ（従来のカテゴリー単位の preset）が保存する商品のうち、同じカテゴリーグループのブランド別の
+    preset（lookup の brand_id <> 0 かつ default_brand_en あり）が既に付いている商品の {商品ID: その preset}。2026-12-16 カテゴリー×ブランドの切替:
+    同じ商品が両方の一覧に出るため、ブランドなしのジョブがブランド別の preset を上書きしない（ys.preset_to_write）。
+    """
+    found: Dict[str, str] = {}
+    if not item_ids or SIMULATE:
+        return found
+    with conn.cursor() as cur:
+        for start in range(0, len(item_ids), 1500):
+            batch = item_ids[start:start + 1500]
+            cur.execute(SQL_YS_EXISTING_BRAND_PRESETS, json.dumps(batch, ensure_ascii=False),
+                        vendor_name, job_preset, job_preset)
+            found.update({r[0]: r[1] for r in cur.fetchall()})
+    return found
+
+
 def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, int]:
     print(f"[ENV] host={socket.gethostname()} pid={os.getpid()} SIMULATE={SIMULATE}", flush=True)
     preset = payload["preset"]
@@ -2217,6 +2260,10 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
     low_usd_target = float(payload["low_usd_target"])
     high_usd_target = float(payload["high_usd_target"])
     distributed = payload.get("ys_distributed") == 1
+    # ブランド別の preset のジョブだけ fetch_active_ebay が ys_brand_id（Yahoo!ショッピングのブランドID）を入れる。
+    # 無い（従来のブランドなしの preset・旧形式のジョブ）は 0 = カテゴリー一覧。
+    # 価格で分けた子ジョブも親の payload を写すので同じブランドで読む（ys_finish_job）。
+    brand_id = int(payload.get("ys_brand_id") or 0)
     if distributed and "ys_min_price" in payload:
         min_cost, max_cost = int(payload["ys_min_price"]), int(payload["ys_max_price"])
         if min_cost < 0 or min_cost > max_cost:
@@ -2233,9 +2280,10 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
         shops, incomplete = {}, []
         if payload.get("ys_search") == YS_SEARCH_CATEGORY:
             # 2026-12-08 から定期の fetch_active は店を指定しないカテゴリー横断の検索（店は商品ごとに判定）
-            print(f"[SCRAPE START][YS] preset={preset} 店指定なし category={category_id} price={min_cost}〜{max_cost}", flush=True)
+            print(f"[SCRAPE START][YS] preset={preset} 店指定なし category={category_id} brand={brand_id or 'なし'}"
+                  f" price={min_cost}〜{max_cost}", flush=True)
             pages, total, seen, kept, excluded, shops, incomplete = ys_collect_category_items(
-                conn, category_id, min_cost, max_cost, job_id, distributed=distributed)
+                conn, category_id, min_cost, max_cost, job_id, distributed=distributed, brand_id=brand_id)
         else:
             # 店を指定するジョブ（payload の ys_seller_id、無ければ旧形式の preset 名 カテゴリー名＋(men)＋ショップID＋YS）
             if payload.get("ys_seller_id"):
@@ -2288,6 +2336,9 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
                     print(f"[PRICE_RETRY_PENDING] sku={iid} {old_price} -> {r['price']} JPY: {e}", flush=True)
                     price_retry[iid] = old_price
 
+        brand_presets = ys_existing_brand_presets(conn, vendor_name, preset, item_ids) if brand_id <= 0 else {}
+        if brand_presets:
+            print(f"[YS PRESET] ブランド別の preset を残す {len(brand_presets)}件（このジョブはブランドなし）", flush=True)
         rows = []
         for r in kept:
             iid = r["vendor_item_id"]
@@ -2296,7 +2347,7 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
                 "vendor_name": vendor_name,
                 "vendor_item_id": iid,
                 "status": "販売中",
-                "preset": preset,
+                "preset": ys.preset_to_write(preset, brand_id > 0, brand_presets.get(iid), iid in brand_presets),
                 "title_jp": r["title_jp"],
                 "vendor_page": r["vendor_page"],
                 "price": price_retry.get(iid, r["price"]),

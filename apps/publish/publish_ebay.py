@@ -4057,6 +4057,19 @@ WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
   )
 OPTION (MAXDOP 1);
 
+-- ①⁰ YS のカテゴリー×ブランド（2026-12-16。@ys_brand_only = 1 は apps/common/yahoo_shopping.BRAND_PRESET_GROUPS の
+-- 川島・貴文・谷川③・谷川④ だけ。take_one_sql_for_group で置き換える）。YS は、ブランド別の preset（lookup の brand_id <> 0 かつ
+-- default_brand_en あり）の商品だけを新規の候補にする。従来のブランドなしの preset（スカーフmenYS 等）は既存出品の管理用で、
+-- 新規の候補にしない。他のアカウント（BUZZ 等）は従来どおり（同じカテゴリーグループのブランド別の preset の商品も候補になる）。
+DECLARE @ys_brand_only BIT = 0;
+IF @ys_brand_only = 1
+    DELETE a FROM @all a
+    WHERE a.vendor_name = N'Yahoo!ショッピング'
+      AND NOT EXISTS (
+          SELECT 1 FROM mst.presets_lookup pl
+          WHERE pl.preset = a.preset AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en, N'') <> N''
+      );
+
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
 DECLARE @skip_ys BIT = 0;
@@ -4253,6 +4266,17 @@ FROM @all
 GROUP BY ISNULL(CAST(is_collectibles AS int), 0);
 """
 
+YS_BRAND_ONLY_OFF = "DECLARE @ys_brand_only BIT = 0;"
+YS_BRAND_ONLY_ON = "DECLARE @ys_brand_only BIT = 1;"
+for _sql in (TAKE_ONE_SQL, TAKE_ONE_NO_YS_SQL, TAKE_ONE_YS_FIRST_SQL, TAKE_ONE_YS_LAST_SQL, YS_PROBE_SQL):
+    assert _sql.count(YS_BRAND_ONLY_OFF) == 1
+
+
+def take_one_sql_for_group(sql, preset_group):
+    """YS をカテゴリー×ブランドに切り替えたグループ（ys.BRAND_PRESET_GROUPS）は、ブランドなしの YS の preset を候補から外す版。"""
+    return sql.replace(YS_BRAND_ONLY_OFF, YS_BRAND_ONLY_ON) if ys.is_brand_preset_group(preset_group) else sql
+
+
 # 担当の選び直し・切り替えのための YS の候補の確認結果を使い回す秒数（アカウントごとに base 関数を1回評価する。数秒/件）
 YS_PROBE_TTL_SEC = 300
 # 区分に YS しか残っておらず当日中 YS を出品できない端末が担当を解放したとき、そのアカウントを取り直さない秒数
@@ -4335,7 +4359,8 @@ def ys_accounts_with_candidates(current_pc, exclude=()) -> Optional[Dict[str, in
             cached = _ys_probe_cache.get(account)
             if not cached or time.time() - cached[0] >= YS_PROBE_TTL_SEC:
                 t0 = time.time()
-                cur.execute(YS_PROBE_SQL, (account, group, get_processing_by(), *smartwatch_take_params(account)))
+                cur.execute(take_one_sql_for_group(YS_PROBE_SQL, group),
+                            (account, group, get_processing_by(), *smartwatch_take_params(account)))
                 counts = {listing_class.COLLECTIBLES if r[0] else listing_class.NON_COLLECTIBLES: int(r[1] or 0)
                           for r in cur.fetchall()}
                 pconn.commit()
@@ -4405,6 +4430,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
                     sql = TAKE_ONE_YS_LAST_SQL
                 else:
                     sql = TAKE_ONE_YS_FIRST_SQL
+                sql = take_one_sql_for_group(sql, preset_group)
                 cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                                            *smartwatch_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))

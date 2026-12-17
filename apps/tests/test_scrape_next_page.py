@@ -318,9 +318,150 @@ class YsDistributedTest(unittest.TestCase):
              mock.patch.object(sw, "upsert_vendor_items") as save, \
              self.assertRaises(sw.YsIncomplete):
             sw.run_fetch_active_yahoo_shopping(payload, 17)
-        collect.assert_called_once_with(self.conn, 22701, 10000, 10000, 17, distributed=True)
+        # ys_brand_id の無い（従来のブランドなしの）ジョブはカテゴリー一覧（brand_id=0）。payload の brand_id は使わない
+        collect.assert_called_once_with(self.conn, 22701, 10000, 10000, 17, distributed=True, brand_id=0)
         save.assert_called_once()
         self.conn.commit.assert_called_once()
+
+    # ===== 2026-12-16 カテゴリー×ブランド（川島・貴文・谷川③・谷川④） =====
+
+    def test_brand_url_and_plain_url(self):
+        self.assertEqual(sw.ys_category_search_url(68080, 5978, 5980, 31, 1058),
+                         "https://shopping.yahoo.co.jp/category/68080/1058/brand/?pf=5978&pt=5980&X=2&b=31")
+        self.assertEqual(sw.ys_category_search_url(68080, 5978, 5980, 1, 0),
+                         "https://shopping.yahoo.co.jp/category/68080/list/?pf=5978&pt=5980&X=2")
+        self.assertEqual(sw.ys_category_search_url(68080, 5978, 5980, 1),
+                         sw.ys_category_search_url(68080, 5978, 5980, 1, 0))
+
+    def test_split_reads_brand_url_on_every_page(self):
+        urls = []
+
+        def fetch(url):
+            urls.append(url)
+            return ys_html([ys_item("s", f"{len(urls)}_{i}") for i in range(30)], 45)
+        sw.ys_collect_category(68080, 100, 200, fetch=fetch, distributed=True, brand_id=1058)
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(all(u.startswith("https://shopping.yahoo.co.jp/category/68080/1058/brand/?") for u in urls))
+        with self.assertRaises(sw.YsSplitRequired):
+            sw.ys_collect_category(68080, 100, 200, fetch=mock.Mock(return_value=ys_html([ys_item("s", 1)], 1501)),
+                                   distributed=True, brand_id=1058)
+
+    def test_brand_job_children_keep_brand(self):
+        self.payload = dict(self.payload, preset="セイコー腕時計YS", brand_id=1058, ys_brand_id=1058)
+        self.finish()
+        _, left, right = self.cur.execute.call_args_list
+        for call in (left, right):
+            child = sw.json.loads(call.args[1])
+            self.assertEqual((child["ys_brand_id"], child["preset"], child["parent_job_id"]), (1058, "セイコー腕時計YS", 17))
+
+    def test_brand_job_passes_brand_and_mismatch_is_excluded(self):
+        payload = dict(self.payload, ys_min_price=10000, ys_max_price=10000, category_id=22701, ys_brand_id=1058,
+                       preset="セイコー腕時計YS")
+        collected = (1, 0, 0, [], {}, {}, [])
+        with mock.patch.object(sw, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(sw, "ys_collect_category_items", return_value=collected) as collect, \
+             mock.patch.object(sw, "upsert_vendor_items"):
+            sw.run_fetch_active_yahoo_shopping(payload, 17)
+        collect.assert_called_once_with(self.conn, 22701, 10000, 10000, 17, distributed=True, brand_id=1058)
+        # 一覧の商品の brandId を照合する
+        ok, other, none = (dict(ys_item("s", 1), brandId=1058), dict(ys_item("s", 2), brandId=883), ys_item("s", 3))
+        seen = {it["itemId"]: (it, 1) for it in (ok, other, none)}
+        with mock.patch.object(sw, "ys_collect_category", return_value=(1, 3, seen, [], [])), \
+             mock.patch.object(sw, "ys_shop_check", return_value=(sw.YS_SHOP_OK, "")), \
+             mock.patch("builtins.print"):
+            _, _, n_seen, rows, excluded, _, _ = sw.ys_collect_category_items(None, 22701, 1, 99999, brand_id=1058)
+        self.assertEqual((n_seen, [r["vendor_item_id"] for r in rows]), (3, ["s_1"]))
+        self.assertEqual(excluded, {"ブランド不一致": 2})
+        # ブランドなしの検索は照合しない（従来どおり）
+        with mock.patch.object(sw, "ys_collect_category", return_value=(1, 3, seen, [], [])), \
+             mock.patch.object(sw, "ys_shop_check", return_value=(sw.YS_SHOP_OK, "")), \
+             mock.patch("builtins.print"):
+            rows = sw.ys_collect_category_items(None, 22701, 1, 99999)[3]
+        self.assertEqual(len(rows), 3)
+
+    def test_child_brand_items_are_kept(self):
+        # 2026-12-16 公開ページ: CITIZEN（883）の一覧に REGUNO（CITIZEN）52874 の商品が入り、絞り込みに isChild=true で出る
+        facet = ('{"text":"CITIZEN","url":"https://shopping.yahoo.co.jp/category/1647/883/brand/?X=2","isSelected":true,'
+                 '"isSsr":true,"count":60,"rel":"","isChild":false},'
+                 '{"text":"REGUNO（CITIZEN）","url":"https://shopping.yahoo.co.jp/category/1647/52874/brand/?X=2","isSelected":false,'
+                 '"isSsr":true,"count":18,"rel":"","isChild":true}')
+        from apps.common import yahoo_shopping as ys
+        self.assertEqual(ys.child_brand_ids(facet), {52874})
+        self.assertEqual(ys.child_brand_ids(""), set())
+        items = [dict(ys_item("s", 1), brandId=883), dict(ys_item("s", 2), brandId=52874), dict(ys_item("s", 3), brandId=1)]
+        html = ys_html(items, 3) + facet
+        with mock.patch("builtins.print"):
+            _, _, seen, _, _ = sw.ys_collect_category(22701, 1, 99999, fetch=mock.Mock(return_value=html),
+                                                      distributed=True, brand_id=883)
+        with mock.patch.object(sw, "ys_collect_category", return_value=(1, 3, seen, [], [])), \
+             mock.patch.object(sw, "ys_shop_check", return_value=(sw.YS_SHOP_OK, "")), \
+             mock.patch("builtins.print"):
+            _, _, _, rows, excluded, _, _ = sw.ys_collect_category_items(None, 22701, 1, 99999, brand_id=883)
+        self.assertEqual(sorted(r["vendor_item_id"] for r in rows), ["s_1", "s_2"])
+        self.assertEqual(excluded, {"ブランド不一致": 1})
+        # 子ブランドの印はブランドの検索だけ（ブランドなしの検索では付けない）
+        with mock.patch("builtins.print"):
+            _, _, seen, _, _ = sw.ys_collect_category(22701, 1, 99999, fetch=mock.Mock(return_value=html), distributed=True)
+        self.assertFalse(any("ysChildBrand" in it for it, _ in seen.values()))
+
+    def _save_with_existing(self, payload, existing):
+        item = ys_item("s", "1")
+        row, _, _ = sw.ys_check_list_item(item, "s", 22701, 10000, 10000)
+        row.update(vendor_page=1, seller_id="s")
+        collected = (1, 1, 1, [row], {}, {}, [])
+        with mock.patch.object(sw, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(sw, "ys_collect_category_items", return_value=collected), \
+             mock.patch.object(sw, "get_vendor_item_dates_batch", return_value={}), \
+             mock.patch.object(sw, "get_vendor_item_prices_batch", return_value={}), \
+             mock.patch.object(sw, "ys_existing_brand_presets", return_value=existing) as look, \
+             mock.patch.object(sw, "upsert_vendor_items") as save, \
+             mock.patch("builtins.print"):
+            sw.run_fetch_active_yahoo_shopping(payload, 17)
+        return look, save.call_args.args[1][0]["preset"]
+
+    def test_plain_job_does_not_overwrite_brand_preset(self):
+        base = dict(self.payload, ys_min_price=10000, ys_max_price=10000, category_id=22701, preset="スカーフmenYS")
+        # ブランドなしのジョブ: 既にブランド別の preset が付いた商品はそのまま
+        look, preset = self._save_with_existing(base, {"s_1": "エルメススカーフmenYS"})
+        look.assert_called_once()
+        self.assertEqual(preset, "エルメススカーフmenYS")
+        look, preset = self._save_with_existing(base, {})
+        self.assertEqual(preset, "スカーフmenYS")
+        # ブランド別のジョブは既存の preset を調べずに自分の preset を書く（旧 preset の商品もブランド別にする）
+        look, preset = self._save_with_existing(dict(base, preset="エルメススカーフmenYS", ys_brand_id=77), {})
+        look.assert_not_called()
+        self.assertEqual(preset, "エルメススカーフmenYS")
+
+    def test_existing_brand_presets_query(self):
+        with mock.patch.object(sw, "SIMULATE", False):
+            self.cur.fetchall.return_value = [("s_1", "エルメススカーフmenYS")]
+            found = sw.ys_existing_brand_presets(self.conn, sw.YS_VENDOR_NAME, "スカーフmenYS", ["s_1", "s_2"])
+        self.assertEqual(found, {"s_1": "エルメススカーフmenYS"})
+        sql, ids, vn, p1, p2 = self.cur.execute.call_args.args
+        self.assertIn("pl.brand_id <> 0", sql)
+        self.assertIn("default_brand_en", sql)
+        self.assertIn("category_group", sql)
+        self.assertEqual((sw.json.loads(ids), vn, p1, p2), (["s_1", "s_2"], sw.YS_VENDOR_NAME, "スカーフmenYS", "スカーフmenYS"))
+        self.assertEqual(sw.ys_existing_brand_presets(self.conn, sw.YS_VENDOR_NAME, "x", []), {})
+
+    def test_fetch_active_sets_ys_brand_id_only_for_brand_presets(self):
+        from apps.inventory import fetch_active_ebay as fa
+        self.cur.fetchall.return_value = [(sw.YS_VENDOR_NAME,)]
+        base = {k: v for k, v in self.payload.items() if k not in ("ys_distributed", "ys_search")}
+        presets = [dict(base, preset="スカーフmenYS", brand_id=0, default_brand_en=""),
+                   dict(base, preset="エルメススカーフmenYS", brand_id=77, default_brand_en="HERMES"),
+                   dict(base, preset="旧YS", brand_id=5, default_brand_en="")]
+        with mock.patch.object(fa, "get_sql_server_connection", return_value=self.conn), \
+             mock.patch.object(fa, "fetch_scrape_presets", return_value=presets), \
+             mock.patch.object(fa, "reset_vendor_item_status_for_active_skus"), \
+             mock.patch.object(fa, "YS_DISTRIBUTED", True), \
+             mock.patch("builtins.print"):
+            fa.main([])
+        jobs = {sw.json.loads(c.args[1][1])["preset"]: sw.json.loads(c.args[1][1])
+                for c in self.cur.execute.call_args_list if "INSERT INTO trx.scrape_job" in c.args[0]}
+        self.assertNotIn("ys_brand_id", jobs["スカーフmenYS"])
+        self.assertNotIn("ys_brand_id", jobs["旧YS"])
+        self.assertEqual(jobs["エルメススカーフmenYS"]["ys_brand_id"], 77)
 
     def test_timeout_kills_only_child_and_marks_error(self):
         with mock.patch.object(sw.multiprocessing, "get_context") as context, \
@@ -383,6 +524,43 @@ class YsCategoryCollectTest(unittest.TestCase):
         with mock.patch.object(pe, "get_sql_server_connection") as connect:
             self.assertEqual(pe.publish_one_sku("test", "s_" + "a" * 49), 2)
             connect.assert_not_called()
+
+    def test_brand_groups_drop_plain_ys_candidates_only(self):
+        # 2026-12-16 川島・貴文・谷川③・谷川④ は YS のブランドなしの preset を新規の候補にしない。BUZZ 等は従来どおり
+        from apps.publish import publish_ebay as pe
+        all_sqls = (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.TAKE_ONE_YS_FIRST_SQL, pe.TAKE_ONE_YS_LAST_SQL,
+                    pe.YS_PROBE_SQL)
+        for sql in all_sqls:
+            self.assertEqual(sql.count(pe.YS_BRAND_ONLY_OFF), 1)
+            self.assertNotIn(pe.YS_BRAND_ONLY_ON, sql)
+            for group in ("BUZZ", "BUZZ②", None, ""):
+                self.assertEqual(pe.take_one_sql_for_group(sql, group), sql)
+            for group in ("川島", "貴文", "谷川③", "谷川④"):
+                on = pe.take_one_sql_for_group(sql, group)
+                self.assertEqual(on.count(pe.YS_BRAND_ONLY_ON), 1)
+                # 引数の数・順番は変えない（? の数が同じ）
+                self.assertEqual(on.count("?"), sql.count("?"))
+        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 10)
+        block = pe.TAKE_ONE_SQL.split(pe.YS_BRAND_ONLY_OFF)[1].split("-- ①'")[0]
+        self.assertIn("a.vendor_name = N'Yahoo!ショッピング'", block)
+        self.assertIn("pl.brand_id <> 0", block)
+        self.assertIn("default_brand_en", block)
+        # 候補を読んだ（INSERT INTO @all）後、YS の件数（@ys_left）を数える前に外す
+        sql = pe.TAKE_ONE_SQL
+        self.assertLess(sql.index("INSERT INTO @all"), sql.index(pe.YS_BRAND_ONLY_OFF))
+        self.assertLess(sql.index(pe.YS_BRAND_ONLY_OFF), sql.index("DECLARE @ys_left"))
+
+    def test_take_one_uses_group_variant(self):
+        from apps.publish import publish_ebay as pe
+        for group, flag in (("川島", pe.YS_BRAND_ONLY_ON), ("BUZZ", pe.YS_BRAND_ONLY_OFF)):
+            conn = mock.MagicMock()
+            cur = conn.cursor.return_value.__enter__.return_value
+            cur.description = [("cand_count",), ("rakuma_paused_count",)]
+            cur.fetchone.return_value = (0, 0)
+            with mock.patch.object(pe, "ys_publish_paused", return_value=False), \
+                 mock.patch("builtins.print"):
+                self.assertIsNone(pe.take_one_vendor_item(conn, group, "pc", group))
+            self.assertIn(flag, cur.execute.call_args.args[0])
 
     def test_genre_by_category_path(self):
         row, reason, _ = sw.ys_check_list_item(ys_item("s", "1"), "s", 22701, 5000, 20000)

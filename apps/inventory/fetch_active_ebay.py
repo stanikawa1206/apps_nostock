@@ -160,6 +160,10 @@ def main(argv=None):
                 is_ys = p["vendor_name"] in ys_vendor_names
                 if is_ys:
                     payload["ys_search"] = YS_SEARCH_CATEGORY
+                    # 2026-12-16 カテゴリー×ブランドの preset（ブランド名あり・brand_id = Yahoo!ショッピングのブランドID）だけ
+                    # ブランドで絞った一覧を読む。従来のブランドなしの preset には入れない（カテゴリー一覧のまま）。
+                    if p.get("default_brand_en") and int(p.get("brand_id") or 0) > 0:
+                        payload["ys_brand_id"] = int(p["brand_id"])
                     if YS_DISTRIBUTED and not args.vendor:
                         payload["ys_distributed"] = 1
 
