@@ -12,7 +12,7 @@ A. 仕入先で終了系（売り切れ・削除・公開停止・オークシ�
    - 通知の対象になった商品だけ、送る前に GetItem で eBay の実際の状態を確かめる（2026-11-26）。
      eBay で終了済みなら mark_listing_deleted_if_ended で DB を終了済みにして解決し、通知しない（ログと実績だけ残す）。
      出品中・確認できない・DB の是正に失敗した商品は、その状態を明記して通知する。
-B. 仕入先の広範囲な障害（M・MS・R・Y ごと）
+B. 仕入先の広範囲な障害（M・MS・R・Y・YS ごと。YS は 2026-12-17 から。障害でない判定不可・分割した親・上限未完了は除く）
    - 直近30分の在庫チェック（inventory_ops_stats。1回目の判定不可で後回しにした再取得待ちを含む）と検索ジョブ（trx.scrape_job、1ジョブ1件で数え retry は重ねない）で、
      （ラクマの自動停止による再試行待ちは数えない）
      失敗率 VENDOR_FAIL_RATE 以上かつ失敗 VENDOR_FAIL_MIN 件以上。
@@ -82,8 +82,42 @@ EBAY_MULTI_ACCOUNT_MIN = 30
 
 OUTAGE_RENOTIFY_HOURS = 6
 
-VENDORS = ("メルカリ", "メルカリshops", "ラクマ", "ＰａｙＰａｙフリマ")
+YS = "Yahoo!ショッピング"
+VENDORS = ("メルカリ", "メルカリshops", "ラクマ", "ＰａｙＰａｙフリマ", YS)
 RAKUMA = "ラクマ"
+# 2026-12-17 YS を仕入先ごとの障害に追加。YS の次の判定不可・再取得待ちは仕入先の障害ではないので、仕入先ごとの失敗に数えない
+# （試行には数える。台ごとの判定は従来どおり全部を数える）。12/10〜17 の実績で、数えると誤報になったもの:
+#   - 納期超過の再確認・404 初回（再取得で確認）: 終了の前の2段階の確認（想定どおりの処理）
+#   - 納期不明: 商品ページの記載の問題（商品ごと。判定不可のメールで知らせる）
+#   - HTTP 302 → suspend.html: 1ストアの休止（12/17 a-little 23件。判定不可のメールで知らせる）
+#   - LT更新保留: eBay の offer 更新の失敗（YS は取得できている。12/11 offer設定不足 385件）
+YS_NOT_OUTAGE_CAUSES = ("YS 納期超過の再確認%", "YS 404 初回%", "YS 納期不明%", "YS HTTP 302 %suspend%", "YS LT更新保留%")
+_YS_NOT_OUTAGE_SQL = (f"(ISNULL(vendor_name, N'') = N'{YS}' AND ("
+                      + " OR ".join(f"ISNULL(cause, N'') LIKE N'{p}'" for p in YS_NOT_OUTAGE_CAUSES) + "))")
+# YS の検索ジョブのうち、仕入先ごとの集計（失敗・検索の0件・成功0件）に数えないもの（台ごとは従来どおり）:
+#   - 分割した親: 1,500件を超えたので 0件で done にして子2つに分けた（scrape_worker.ys_finish_job）。子が本当の結果
+#   - [YS INCOMPLETE]（上限未完了）: 同じ価格の商品が検索の上限を超えた。障害ではなく、inventory_loop が別のメールで知らせる
+YS_INCOMPLETE_MARK = "[[]YS INCOMPLETE]%"
+# 分割した親の job_id を先に表変数 @p に集める（1回だけ）。子（payload の parent_job_id）は親より後の job_id なので、
+# 窓の中で終わったジョブの最小の job_id より後だけを主キーの範囲で読む（CTE の副問い合わせにすると行ごとに評価されて
+# 30秒〜100秒以上かかった。2026-12-17 本番で計測。変更前の集計は 1秒以内）。
+def _ys_parents_prep(window_sql: str) -> str:
+    return f"""SET NOCOUNT ON;
+DECLARE @p TABLE (parent_id bigint PRIMARY KEY);
+DECLARE @min_id bigint = (SELECT MIN(job_id) FROM trx.scrape_job
+                           WHERE status IN ('done', 'error') AND finished_at >= DATEADD(MINUTE, -{window_sql}, SYSDATETIME()));
+INSERT INTO @p (parent_id)
+SELECT DISTINCT x.parent_id
+  FROM trx.scrape_job c
+ CROSS APPLY (SELECT TRY_CAST(JSON_VALUE(c.job_payload, '$.parent_job_id') AS bigint) AS parent_id) x
+ WHERE c.job_id > @min_id AND x.parent_id IS NOT NULL
+OPTION (RECOMPILE);
+"""
+
+
+_YS_JOB_SKIP_SQL = (f"(ISNULL(w.vendor_name, N'') = N'{YS}' AND ("
+                    f"ISNULL(w.error_message, N'') LIKE N'{YS_INCOMPLETE_MARK}'"
+                    " OR (w.status = 'done' AND w.job_id IN (SELECT parent_id FROM @p))))")
 # 通知した障害が解消した後も、このキーの履歴（state["history"]）をこの時間残す。在庫管理のサイクル終了時の
 # 「取得できなかったジョブ」のメールが、同じ障害を重ねて通知しないために見る（inventory_loop.notify_error_jobs）
 HISTORY_KEEP_HOURS = 48
@@ -281,22 +315,28 @@ def check_listing_end(conn, now: datetime) -> None:
 SQL_CHECK_STATS = f"""
 SELECT vendor_name,
        SUM(items) AS items,
-       SUM(CASE WHEN result IN (N'判定不可', N'例外', N'再取得待ち') THEN items ELSE 0 END) AS fails
+       SUM(CASE WHEN result IN (N'判定不可', N'例外', N'再取得待ち') AND NOT {_YS_NOT_OUTAGE_SQL}
+                THEN items ELSE 0 END) AS fails
   FROM trx.inventory_ops_stats
  -- 1回目の判定不可（後回しの再取得待ち）も失敗に数える。全面停止の時は後回しの再取得がサイクルの最後になるため
  WHERE kind IN (N'在庫チェック', N'{ops_stats.CHECK_RETRY_WAIT_KIND}') AND bucket_at >= DATEADD(MINUTE, -?, SYSDATETIME())
  GROUP BY vendor_name
 """
 
-SQL_JOB_STATS = f"""
-SELECT JSON_VALUE(job_payload, '$.vendor_name') AS vendor_name,
+SQL_JOB_STATS = "DECLARE @m int = ?;\n" + _ys_parents_prep("@m") + f"""
+WITH w AS (
+    SELECT job_id, JSON_VALUE(job_payload, '$.vendor_name') AS vendor_name, status, error_message
+      FROM trx.scrape_job
+     WHERE (status IN ('done', 'error') AND finished_at >= DATEADD(MINUTE, -@m, SYSDATETIME()))
+        OR (status = 'retry_wait' AND ISNULL(error_message, N'') NOT LIKE N'%{RAKUMA_PAUSED_MARK}%')
+)
+SELECT vendor_name,
        SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error,
        SUM(CASE WHEN status = 'retry_wait' THEN 1 ELSE 0 END) AS retry_wait
-  FROM trx.scrape_job
- WHERE (status IN ('done', 'error') AND finished_at >= DATEADD(MINUTE, -?, SYSDATETIME()))
-    OR (status = 'retry_wait' AND ISNULL(error_message, N'') NOT LIKE N'%{RAKUMA_PAUSED_MARK}%')
- GROUP BY JSON_VALUE(job_payload, '$.vendor_name')
+  FROM w
+ WHERE NOT {_YS_JOB_SKIP_SQL}
+ GROUP BY vendor_name
 """
 
 SQL_EBAY_STATS = """
@@ -334,7 +374,9 @@ SQL_CHECK_HALVES = f"""
 SELECT vendor_name, host,
        CASE WHEN bucket_at >= DATEADD(MINUTE, -{VENDOR_HALF_MIN}, SYSDATETIME()) THEN 1 ELSE 0 END AS late,
        SUM(items) AS items,
-       SUM(CASE WHEN result IN (N'判定不可', N'例外', N'再取得待ち') THEN items ELSE 0 END) AS fails
+       SUM(CASE WHEN result IN (N'判定不可', N'例外', N'再取得待ち') THEN items ELSE 0 END) AS fails,
+       SUM(CASE WHEN result IN (N'判定不可', N'例外', N'再取得待ち') AND NOT {_YS_NOT_OUTAGE_SQL}
+                THEN items ELSE 0 END) AS vendor_fails
   FROM trx.inventory_ops_stats
  WHERE kind IN (N'在庫チェック', N'{ops_stats.CHECK_RETRY_WAIT_KIND}')
    AND bucket_at >= DATEADD(MINUTE, -{VENDOR_WINDOW_MIN}, SYSDATETIME())
@@ -346,20 +388,29 @@ SELECT vendor_name, host,
 # （locked_at = 次に取り出す時刻 = 失敗から約10分後。scrape_worker.RAKUMA_HTTP_RETRY_INTERVAL_SEC）で分ける。
 # zero_jobs・zeros は fetch_active の検索の件数と、そのうち0件だった件数（仕様変更の疑いを見る。fetch_sold は
 # 0件が普通に多い（Y は最大88%）ので見ない）。
-SQL_JOB_HALVES = f"""
-WITH j AS (
-    SELECT JSON_VALUE(job_payload, '$.vendor_name') AS vendor_name, worker_name AS host, job_kind, status, fetched_items,
+SQL_JOB_HALVES = _ys_parents_prep(str(VENDOR_WINDOW_MIN)) + f"""
+WITH w AS (
+    SELECT job_id, JSON_VALUE(job_payload, '$.vendor_name') AS vendor_name, worker_name AS host, job_kind, status,
+           fetched_items, error_message,
            CASE WHEN status = 'retry_wait' THEN DATEADD(SECOND, -600, locked_at) ELSE finished_at END AS at
       FROM trx.scrape_job
      WHERE (status IN ('done', 'error') AND finished_at >= DATEADD(MINUTE, -{VENDOR_WINDOW_MIN}, SYSDATETIME()))
         OR (status = 'retry_wait' AND ISNULL(error_message, N'') NOT LIKE N'%{RAKUMA_PAUSED_MARK}%')
+),
+j AS (
+    SELECT w.vendor_name, w.host, w.job_kind, w.status, w.fetched_items, w.at,
+           CASE WHEN {_YS_JOB_SKIP_SQL} THEN 1 ELSE 0 END AS ys_skip
+      FROM w
 )
 SELECT vendor_name, host,
        CASE WHEN at >= DATEADD(MINUTE, -{VENDOR_HALF_MIN}, SYSDATETIME()) THEN 1 ELSE 0 END AS late,
        COUNT(*) AS jobs,
        SUM(CASE WHEN status IN ('error', 'retry_wait') THEN 1 ELSE 0 END) AS fails,
-       SUM(CASE WHEN job_kind = 'fetch_active_ebay' AND status = 'done' THEN 1 ELSE 0 END) AS zero_jobs,
-       SUM(CASE WHEN job_kind = 'fetch_active_ebay' AND status = 'done' AND fetched_items = 0 THEN 1 ELSE 0 END) AS zeros
+       SUM(CASE WHEN job_kind = 'fetch_active_ebay' AND status = 'done' AND ys_skip = 0 THEN 1 ELSE 0 END) AS zero_jobs,
+       SUM(CASE WHEN job_kind = 'fetch_active_ebay' AND status = 'done' AND fetched_items = 0 AND ys_skip = 0
+                THEN 1 ELSE 0 END) AS zeros,
+       SUM(CASE WHEN ys_skip = 0 THEN 1 ELSE 0 END) AS vendor_jobs,
+       SUM(CASE WHEN status IN ('error', 'retry_wait') AND ys_skip = 0 THEN 1 ELSE 0 END) AS vendor_fails
   FROM j
  GROUP BY vendor_name, host, CASE WHEN at >= DATEADD(MINUTE, -{VENDOR_HALF_MIN}, SYSDATETIME()) THEN 1 ELSE 0 END
 """
@@ -375,12 +426,14 @@ def _half_counts(conn) -> dict:
         h[2 if late else 0] += n or 0
         h[3 if late else 1] += f or 0
 
+    # 仕入先ごとは YS の障害でない判定不可・分割した親・上限未完了を除いた件数（vendor_*）、台ごとは従来どおりの件数
     with conn.cursor() as cur:
-        for vn, host, late, items, fails in cur.execute(SQL_CHECK_HALVES).fetchall():
-            add(out["check"], vn, late, items, fails)
+        for vn, host, late, items, fails, vendor_fails in cur.execute(SQL_CHECK_HALVES).fetchall():
+            add(out["check"], vn, late, items, vendor_fails)
             add(out["host"].setdefault(host, {}), vn, late, items, fails)
-        for vn, host, late, jobs, fails, zero_jobs, zeros in cur.execute(SQL_JOB_HALVES).fetchall():
-            add(out["job"], vn, late, jobs, fails)
+        for (vn, host, late, jobs, fails, zero_jobs, zeros,
+             vendor_jobs, vendor_fails) in cur.execute(SQL_JOB_HALVES).fetchall():
+            add(out["job"], vn, late, vendor_jobs, vendor_fails)
             add(out["zero"], vn, late, zero_jobs, zeros)
             add(out["host"].setdefault(host, {}), vn, late, jobs, fails)
     conn.commit()

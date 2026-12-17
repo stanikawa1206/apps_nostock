@@ -161,6 +161,91 @@ class VendorOutageTest(unittest.TestCase):
         self.assertNotIn(oa.RAKUMA_PAUSED_MARK, "[RETRY_WAIT 1/6] RAKUMA_HTTP status=500 retry_after=None url=x")
 
 
+def _sql_like(pattern: str, text: str) -> bool:
+    """SQL Server の LIKE（% と [[] だけ）を正規表現にして照合する（テスト用）。"""
+    import re
+    rx = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("[[]", i):
+            rx += re.escape("[")
+            i += 3
+            continue
+        ch = pattern[i]
+        rx += ".*" if ch == "%" else re.escape(ch)
+        i += 1
+    return re.fullmatch(rx, text, re.S) is not None
+
+
+class YsVendorOutageTest(unittest.TestCase):
+    """2026-12-17 YS を仕入先ごとの障害に追加。障害でない判定不可・分割した親・上限未完了は仕入先ごとに数えない"""
+    OK = [500, 0, 500, 0]
+
+    def test_ys_is_a_vendor(self):
+        self.assertIn("Yahoo!ショッピング", oa.VENDORS)
+
+    def test_ys_sustained_failure_is_outage(self):
+        halves = {"check": {"Yahoo!ショッピング": [100, 30, 100, 30]}, "job": {}, "zero": {}, "host": {}}
+        r = oa.vendor_outages(halves, {}, None)
+        self.assertEqual(list(r), ["vendor:Yahoo!ショッピング"])
+        # 検索ジョブだけの失敗・成功0件（60分）も同じキー
+        r = oa.vendor_outages({"check": {}, "job": {"Yahoo!ショッピング": [20, 20, 20, 20]}, "zero": {}, "host": {}},
+                              {}, None)
+        self.assertIn("検索ジョブの失敗", r["vendor:Yahoo!ショッピング"])
+        r = oa.vendor_outages({"check": {}, "job": {}, "zero": {}, "host": {}}, {"Yahoo!ショッピング": (6, 6)}, None)
+        self.assertIn("成功0件", r["vendor:Yahoo!ショッピング"])
+
+    def test_not_outage_causes(self):
+        """12/10〜17 の実データの原因の文言で、障害でないものだけが除かれる"""
+        excluded = ("YS 納期超過の再確認", "YS 404 初回（再取得で確認）", "YS 納期不明",
+                    "YS HTTP 302 リダイレクト Location=/a-little/suspend.html",
+                    "YS LT更新保留 RuntimeError: YS LT: offer設定不足",
+                    "YS LT更新保留 RuntimeError: YS LT: updateOffer 25002 A user error")
+        counted = ("YS 在庫品か確定できない", "YS 404×2 だが同じストアの対照商品が無い", "YS HTTP 500",
+                   "YS HTTP 302 リダイレクト Location=/other/", "ReadTimeout", "")
+        for c in excluded:
+            self.assertTrue(any(_sql_like(p, c) for p in oa.YS_NOT_OUTAGE_CAUSES), c)
+        for c in counted:
+            self.assertFalse(any(_sql_like(p, c) for p in oa.YS_NOT_OUTAGE_CAUSES), c)
+
+    def test_sql_excludes_only_for_vendor_counts(self):
+        for p in oa.YS_NOT_OUTAGE_CAUSES:
+            self.assertIn(p, oa.SQL_CHECK_STATS)
+            self.assertIn(p, oa.SQL_CHECK_HALVES)
+        self.assertIn("vendor_fails", oa.SQL_CHECK_HALVES)
+        for sql in (oa.SQL_JOB_STATS, oa.SQL_JOB_HALVES):
+            self.assertIn(oa.YS_INCOMPLETE_MARK, sql)
+            # 親は先に表変数 @p に1回だけ集める（行ごとの副問い合わせにすると本番で30〜100秒以上かかった）
+            self.assertIn("DECLARE @p TABLE (parent_id bigint PRIMARY KEY)", sql)
+            self.assertIn("WHERE c.job_id > @min_id AND x.parent_id IS NOT NULL", sql)
+            self.assertIn("w.job_id IN (SELECT parent_id FROM @p)", sql)
+            self.assertTrue(sql.startswith(("DECLARE @m int = ?;\nSET NOCOUNT ON;", "SET NOCOUNT ON;")))
+        self.assertEqual(oa.SQL_JOB_STATS.count("?"), 1)   # _vendor_counts の引数（分）は1つのまま
+        self.assertNotIn("?", oa.SQL_JOB_HALVES)
+        self.assertTrue(_sql_like(oa.YS_INCOMPLETE_MARK, "[YS INCOMPLETE] 同一価格 1500件超 preset=x"))
+        self.assertFalse(_sql_like(oa.YS_INCOMPLETE_MARK, "[YS TIMEOUT] 30分"))
+
+    def test_half_counts_vendor_vs_host(self):
+        """仕入先ごとは除いた件数、台ごとは従来どおり全部の件数"""
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        check_rows = [("Yahoo!ショッピング", "mouse", 1, 100, 46, 0)]
+        job_rows = [("Yahoo!ショッピング", "x1", 0, 60, 5, 20, 3, 30, 2)]
+        cur.execute.side_effect = [mock.Mock(fetchall=mock.Mock(return_value=check_rows)),
+                                   mock.Mock(fetchall=mock.Mock(return_value=job_rows))]
+        out = oa._half_counts(conn)
+        self.assertEqual(out["check"]["Yahoo!ショッピング"], [0, 0, 100, 0])
+        self.assertEqual(out["host"]["mouse"]["Yahoo!ショッピング"], [0, 0, 100, 46])
+        self.assertEqual(out["job"]["Yahoo!ショッピング"], [30, 2, 0, 0])
+        self.assertEqual(out["zero"]["Yahoo!ショッピング"], [20, 3, 0, 0])
+        self.assertEqual(out["host"]["x1"]["Yahoo!ショッピング"], [60, 5, 0, 0])
+
+    def test_suspended_store_alone_is_not_outage(self):
+        """12/17 07時: a-little 休止の 23件（再取得待ち 23・判定不可 23）は除かれて障害にならない"""
+        halves = {"check": {"Yahoo!ショッピング": [5, 0, 15, 0]}, "job": {}, "zero": {}, "host": {}}
+        self.assertEqual(oa.vendor_outages(halves, {"Yahoo!ショッピング": (20, 0)}, None), {})
+
+
 class EbayOutageTest(unittest.TestCase):
     def test_rate_and_count(self):
         self.assertIn("ebay", oa.ebay_outages([("貴文", 300, 20)]))
