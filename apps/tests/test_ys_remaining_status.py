@@ -245,8 +245,9 @@ class PreorderCheckTest(Base):
         self.assertEqual(self.run_pre(preorder_page(), detail={}), ("納期超過", None))
 
     def test_ambiguous_cases_are_not_ended(self):
+        # 過去の発売日 → 予約（納期超過）ではなく 納期不明（2026-12-17: 日数を特定できない文言。後回しの再取得でも同じ時に終了）
         self.assertEqual(self.run_pre(preorder_page(additionalText="発売予定日：2026/12/01"), detail={}),
-                         ("判定不可", None))    # 過去の発売日 → 従来どおり納期不明
+                         ("納期不明", None))
         self.assertEqual(self.run_pre(preorder_page(on_sale=False)), ("判定不可", None))
         self.assertEqual(self.run_pre(preorder_page(is_open=False)), ("判定不可", None))   # ストア休止は従来どおり
         self.assertEqual(self.run_pre(preorder_page(available=False)), ("売り切れ", None))  # 従来どおり

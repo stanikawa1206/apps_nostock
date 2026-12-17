@@ -121,25 +121,118 @@ class StoreSuspendCheckTest(unittest.TestCase):
             check(cr.YsRemainingPaused(A_URL))
 
 
-class NoLeadTimeCheckTest(unittest.TestCase):
-    def test_explicit_unknown_lead_time_is_nolt(self):
-        for text in ("入荷次第発送", "お取り寄せ（発送日未定）", "予約受付中", "受注生産", "発送日情報なし"):
-            with self.subTest(text):
-                self.assertEqual(check(page({"messageText": text})), ("納期不明", None))
+# 実例（_work_in_progress/yahoo_shopping_shops_20261203/probe_20261205/raw・a-little の 12/16 実測）の配送データ
+REAL_5980WATCH = {  # 発送日情報なし・最短到着日なし（正常な商品ページ）
+    "additionalText": None, "isGoodDelivery": False, "goodDeliveryLabel": "None", "shippingType": "InStock",
+    "messageText": "発送日情報なし", "shippingManageNo": "", "holidayList": [], "isHolidayShipping": False,
+    "inventoryMessage": "", "isBackOrder": False, "hasDeliveryDate": False,
+    "methodList": [{"messageText": "ー", "deliveryMethodNo": 1, "deliveryMethodName": "佐川急便", "shortestDate": None,
+                    "deadlineTime": None, "canSpecifyDate": False, "destinationType": "Normal", "deliveryTextList": []}]}
+REAL_ALITTLE = {  # 発売して0〜2日後に発送予定（発売予定日が無い・過ぎた予約の表示）
+    "additionalText": "", "shippingType": "InStock", "isBackOrder": False, "messageText": "発売して0〜2日後に発送予定",
+    "inventoryMessage": "入荷待ち", "hasDeliveryDate": False, "holidayList": [],
+    "methodList": [{"messageText": "ー", "deliveryMethodNo": 2, "deliveryMethodName": "予約商品", "shortestDate": None,
+                    "deadlineTime": None, "canSpecifyDate": False}]}
+REAL_BRANDDEPOT = {  # 12時までの注文で12/14までに発送予定（最短到着日あり → 通常は 販売中）
+    "additionalText": None, "shippingType": "InStock", "isBackOrder": False,
+    "messageText": "12時までの注文で12/14までに発送予定", "shippingManageNo": "7",
+    "holidayList": [20792, 20793, 20799, 20800, 20806, 20807, 20813, 20814, 20819, 20820, 20821, 20827, 20828],
+    "isHolidayShipping": False, "inventoryMessage": "", "hasDeliveryDate": False,
+    "methodList": [{"messageText": "最短 2026/12/19(土)〜", "deliveryMethodNo": 4, "deliveryMethodName": "佐川急便",
+                    "shortestDate": "20261219", "canSpecifyDate": True, "destinationType": "Normal"}]}
 
-    def test_parse_anomaly_or_incomplete_data_is_not_ended(self):
+
+def real(base, **over):
+    d = json.loads(json.dumps(base))
+    d.update(over)
+    return d
+
+
+class NoLeadTimeCheckTest(unittest.TestCase):
+    def run_real(self, delivery):
+        with mock.patch.object(cr.ys, "jst_today", return_value=NOW.date()), \
+                mock.patch.object(cr.ys, "variant_reason", return_value=""):
+            return check(page(delivery))
+
+    def test_real_normal_pages_without_lead_time_are_nolt(self):
+        self.assertEqual(self.run_real(REAL_5980WATCH), ("納期不明", None))
+        self.assertEqual(self.run_real(REAL_ALITTLE), ("納期不明", None))
+
+    def test_empty_or_unspecifiable_lead_time_is_nolt(self):
+        texts = ["", None, "ー", "なし", "未定", "発送日未定", "入荷次第発送", "お取り寄せ（発送日未定）", "予約受付中",
+                 "受注生産", "入荷後3日以内に発送", "発売後1〜2週間で発送予定", "準備ができ次第発送", "お届け日は後日ご連絡"]
+        for t in texts:
+            with self.subTest(t):
+                self.assertEqual(self.run_real(real(REAL_5980WATCH, messageText=t)), ("納期不明", None))
+
+    def test_definite_lead_time_or_negation_is_not_ended(self):
+        texts = [
+            "12時までの注文で12/14までに発送予定",          # 実例（日付が過ぎて到着日を計算できない）
+            "24時までの注文で12/8〜12/10の間に発送予定",     # 実例（komehyo）
+            "ご注文から2〜3日で発送", "1週間以内に発送", "12月20日発送", "即日発送します", "翌営業日に発送",
+            "予約商品ではありません。2日以内に発送", "予約不要", "入荷済み", "在庫ありのため即納", "発売中",
+            "取り寄せではございません", "入荷待ちですが最短明日発送",
+        ]
+        for t in texts:
+            with self.subTest(t):
+                self.assertEqual(self.run_real(real(REAL_5980WATCH, messageText=t)), ("判定不可", None))
+        # 営業日の表示で休業日カレンダーが無い（数えられない）→ 終了しない。カレンダーがあれば従来どおり 販売中
+        self.assertEqual(self.run_real(real(REAL_5980WATCH, messageText="3営業日以内に発送", holidayList=None)),
+                         ("判定不可", None))
+        self.assertEqual(self.run_real(real(REAL_5980WATCH, messageText="3営業日以内に発送")), ("販売中", 23100))
+
+    def test_broken_or_incomplete_delivery_data_is_not_ended(self):
         cases = {
-            "表示なし": {"messageText": ""},
-            "表示の値なし": {"messageText": None},
-            "解析できない文言": {"messageText": "発売して0〜2日後に発送予定"},
-            "到着日の形式不正": {"methodList": [{"shortestDate": "2026-12-19"}]},
-            "到着日が暦にない": {"methodList": [{"shortestDate": "20261340"}]},
-            "到着日が過去": {"methodList": [{"shortestDate": "20200101"}]},
-            "営業日で休業日カレンダーなし": {"messageText": "3営業日以内に発送"},
+            "delivery が文字列": "x",
+            "messageText が数値": real(REAL_5980WATCH, messageText=3),
+            "messageText の項目なし": {k: v for k, v in REAL_5980WATCH.items() if k != "messageText"},
+            "methodList の項目なし": {k: v for k, v in REAL_5980WATCH.items() if k != "methodList"},
+            "methodList が辞書": real(REAL_5980WATCH, methodList={"x": 1}),
+            "methodList の要素が文字列": real(REAL_5980WATCH, methodList=["x"]),
+            "shortestDate が辞書": real(REAL_5980WATCH, methodList=[{"shortestDate": {"d": 1}}]),
+            "holidayList が文字列": real(REAL_5980WATCH, holidayList="x"),
+            "到着日の形式不正": real(REAL_5980WATCH, methodList=[{"shortestDate": "2026-12-19"}]),
+            "到着日が暦にない": real(REAL_5980WATCH, methodList=[{"shortestDate": "20261340"}]),
+            "到着日が過去": real(REAL_5980WATCH, methodList=[{"shortestDate": "20200101"}]),
         }
         for name, d in cases.items():
             with self.subTest(name):
-                self.assertEqual(check(page(d)), ("判定不可", None))
+                it_page = page()
+                nd = json.loads(it_page.text.split('application/json">', 1)[1].rsplit("</script>", 1)[0])
+                nd["props"]["pageProps"]["item"]["delivery"] = d
+                with mock.patch.object(cr.ys, "jst_today", return_value=NOW.date()):
+                    self.assertEqual(check(Resp(200, nd)), ("判定不可", None))
+
+    def test_broken_page_json_schema_is_not_ended(self):
+        item = {"srid": "w88020", "isOnSale": True, "applicablePrice": 23100, "isNormalPurchaseDisable": False,
+                "stock": {"isAvailable": True, "quantity": 7}, "delivery": REAL_5980WATCH}
+        seller = {"id": "a-little", "isOpen": True, "isSuspend": False, "isClose": False}
+        cases = {
+            "最上位が配列": [1],
+            "props が文字列": {"props": "x"},
+            "pageProps が配列": {"props": {"pageProps": [1]}},
+            "item が配列": {"props": {"pageProps": {"item": [item], "seller": seller}}},
+            "seller が文字列": {"props": {"pageProps": {"item": item, "seller": "a-little"}}},
+            "stock が文字列": {"props": {"pageProps": {"item": dict(item, stock="x"), "seller": seller}}},
+        }
+        for name, nd in cases.items():
+            with self.subTest(name):
+                self.assertEqual(check(Resp(200, nd)), ("判定不可", None))
+        ok = {"props": {"pageProps": {"item": item, "seller": seller}}}
+        self.assertEqual(check(Resp(200, ok)), ("納期不明", None))   # 同じデータが正常な形なら 納期不明
+
+    def test_real_page_with_arrival_date_is_on_sale(self):
+        self.assertEqual(self.run_real(REAL_BRANDDEPOT), ("販売中", 23100))
+
+    def test_missing_price_stock_or_item_is_not_nolt(self):
+        for name, over in {"価格なし": {"applicablePrice": None}, "在庫数の項目なし": {"stock": {}},
+                           "在庫なしの表示": {"stock": {"isAvailable": None}}, "購入不可": {"isNormalPurchaseDisable": True},
+                           "販売中の表示なし": {"isOnSale": None}}.items():
+            with self.subTest(name):
+                p = page(REAL_5980WATCH)
+                nd = json.loads(p.text.split('application/json">', 1)[1].rsplit("</script>", 1)[0])
+                nd["props"]["pageProps"]["item"].update(over)
+                self.assertEqual(check(Resp(200, nd)), ("判定不可", None))
 
     def test_normal_lead_time_unchanged(self):
         with mock.patch.object(cr.ys, "variant_reason", return_value=""), \

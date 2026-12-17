@@ -309,9 +309,15 @@ def _ys_classify(url: str) -> tuple[str, dict, str]:
         return YS_UNKNOWN, {}, f"HTTP {resp.status_code} __NEXT_DATA__ なし"
     import json
     try:
-        pp = (json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}
+        nd = json.loads(m.group(1))
     except ValueError as e:
         return YS_UNKNOWN, {}, f"HTTP {resp.status_code} __NEXT_DATA__ 解析失敗 {e}"
+    # 2026-12-17: 型の壊れた __NEXT_DATA__ も例外にせず判定不可にする
+    props = nd.get("props") if isinstance(nd, dict) else None
+    pp = (props.get("pageProps") if isinstance(props, dict) else None) or {}
+    if not isinstance(pp, dict) or not isinstance(pp.get("item") or {}, dict) or \
+            not isinstance(pp.get("seller") or {}, dict):
+        return YS_UNKNOWN, {}, f"HTTP {resp.status_code} __NEXT_DATA__ の形式が不正"
     err = pp.get("error")
     it = pp.get("item") or {}
     if resp.status_code == 404:
@@ -387,31 +393,61 @@ def _ys_store_top_ok(seller_id: str) -> tuple[bool, str]:
     return True, f"ストアトップ {url} は営業中"
 
 
-# 納期不明として終了してよい納期の表示（ys.estimate_days が到着日を決めない明示の語と同じ。2026-12-17）
-YS_NOLT_EXPLICIT_WORDS = ("入荷", "取り寄せ", "予約", "受注", "発送日情報なし")
+# 納期不明（2026-12-17 合意）: 商品情報を正常に取得できた同じ商品（在庫品・在庫あり・価格あり・販売中・ストア営業中）で、
+# 配送データの形式が正しく、到着日を決められない時。次のどちらかなら 納期不明（後回しの再取得でも同じ時に終了）:
+#   - 納期の表示が空・なし（実例: 5980watch「発送日情報なし」・最短到着日なし）
+#   - 読み取れるが日数が特定できない文言（実例: a-little「発売して0〜2日後に発送予定」、入荷次第発送・受注生産 等）
+# 終了しない（判定不可・メールは従来どおり）: 配送データの形式の異常・項目の欠け・到着日の形式の異常、否定・在庫ありの語
+# （予約商品ではありません・入荷済・在庫あり・発売中・即納）、確定した日付・日数が未確定の出来事（入荷・発売・予約・
+# 取り寄せ・受注）に結び付かずに書かれている（実例: branddepot「12時までの注文で12/14までに発送予定」・3営業日以内に発送）。
+YS_NOLT_EMPTY_TEXTS = ("", "ー", "-", "－", "―", "なし", "無し", "未定")
+YS_NOLT_NEGATION_RE = re.compile(
+    r"(?:入荷|予約|取り?寄せ|取寄|受注)\s*(?:の\s*)?(?:商品|品|生産)?\s*(?:は|の)?\s*(?:ではありません|ではございません|ではない|じゃない|不要|無し|なし|済)"
+    r"|発売中|発売済|在庫あり|在庫有|即納")
+YS_NOLT_DEFINITE_RE = re.compile(
+    r"\d{1,2}\s*/\s*\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*日|\d+\s*(?:[〜~\-]\s*\d+\s*)?(?:営業)?日"
+    r"|\d+\s*(?:週間|ヶ月|ケ月|か月|カ月)|即日|当日|本日|今日|翌日|翌営業日|明日|明後日|最短")
+YS_NOLT_UNKNOWN_EVENT_RE = re.compile(r"発売|入荷|予約|取り?寄せ|取寄|受注")
+YS_NOLT_IMMEDIATE_RE = re.compile(r"即日|当日|本日|今日|翌日|翌営業日|明日|最短")
+
+
+def _ys_delivery_schema_error(it: dict) -> Optional[str]:
+    """商品ページの配送データ（item.delivery）の型が壊れていれば説明（ys.detail_days の前に見る）。"""
+    d = it.get("delivery")
+    if not isinstance(d, dict):
+        return "delivery が無い・形式不正"
+    if d.get("messageText") is not None and not isinstance(d["messageText"], str):
+        return "messageText の形式不正"
+    ml = d.get("methodList")
+    if ml is not None and not (isinstance(ml, list) and all(isinstance(m, dict) for m in ml)):
+        return "methodList の形式不正"
+    if any(m.get("shortestDate") is not None and not isinstance(m["shortestDate"], (str, int)) for m in ml or []):
+        return "shortestDate の形式不正"
+    if d.get("holidayList") is not None and not isinstance(d["holidayList"], list):
+        return "holidayList の形式不正"
+    return None
 
 
 def _ys_nolt_reason(it: dict, text: str) -> Optional[str]:
     """
-    ys.detail_days が到着日を返さなかった商品について、明示的な納期未定なら None（納期不明として終了してよい）、
-    終了してはいけない（データの形式の異常・不完全・解析できない）なら、その説明を返す。
+    ys.detail_days が到着日を返さなかった商品（配送データの型は _ys_delivery_schema_error で確認済み）について、
+    納期不明（終了してよい）なら None、終了してはいけないならその説明を返す。上のコメント参照。
     """
     if text in ("到着日形式不明", "到着日不正", "到着日要再確認"):
         return f"到着日の形式が不正 {text}"
-    delivery = it.get("delivery") if isinstance(it.get("delivery"), dict) else {}
-    methods = delivery.get("methodList")
-    if methods is not None and not isinstance(methods, list):
-        return "配送方法の形式が不正"
-    if any(isinstance(m, dict) and m.get("shortestDate") for m in methods or []):
+    delivery = it.get("delivery") or {}
+    if "messageText" not in delivery or not isinstance(delivery.get("methodList"), list):
+        return "配送データの項目が欠けている"
+    if any(m.get("shortestDate") for m in delivery["methodList"]):
         return "最短到着日があるのに決められない"
-    msg = unicodedata.normalize("NFKC", str(delivery.get("messageText") or "")).strip()
-    if not msg:
-        return "配送の表示なし"
-    if any(k in msg for k in YS_NOLT_EXPLICIT_WORDS):
+    msg = unicodedata.normalize("NFKC", delivery.get("messageText") or "").strip()
+    if msg in YS_NOLT_EMPTY_TEXTS:
         return None
-    if ("休業日を除く" in msg or "営業日" in msg) and not isinstance(delivery.get("holidayList"), list):
-        return "休業日カレンダーなし"
-    return f"納期の表示を解析できない {msg[:40]}"
+    if YS_NOLT_NEGATION_RE.search(msg):
+        return f"納期の表示に否定・在庫ありの語 {msg[:40]}"
+    if YS_NOLT_DEFINITE_RE.search(msg) and (not YS_NOLT_UNKNOWN_EVENT_RE.search(msg) or YS_NOLT_IMMEDIATE_RE.search(msg)):
+        return f"納期が書かれているのに決められない {msg[:40]}"
+    return None
 
 
 def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
@@ -469,7 +505,8 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     stock = it.get("stock")
     stock = stock if isinstance(stock, dict) else {}
     available = stock.get("isAvailable")
-    delivery = it.get("delivery") or {}
+    delivery = it.get("delivery")
+    delivery = delivery if isinstance(delivery, dict) else {}   # 2026-12-17: 壊れた配送データで例外にしない（判定不可）
     qty = stock.get("quantity")
     price = it.get("applicablePrice")
     print(f"[YS_STOCK] {url} isOnSale={it.get('isOnSale')} isAvailable={available} "
@@ -502,11 +539,15 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             and delivery.get("shippingType") == "InStock" and delivery.get("isBackOrder") is False
             and isinstance(price, int) and price > 0):
         if detail is not None:
+            # 2026-12-17: 配送データの型が壊れていれば到着日を判定しない（ys.detail_days の例外・誤判定を防ぐ）
+            bad = _ys_delivery_schema_error(it)
+            if bad:
+                return _ys_hold(url, f"納期を確認できない（配送データの形式が不正: {bad}）")
             days, text = ys.detail_days(it)
             detail.update(days=days, text=text, lt=ys.handling_days(days))
             if days is None:
-                # 2026-12-17: 納期の表示が明示的に未定（入荷・取り寄せ・予約・受注・発送日情報なし）の時だけ 納期不明
-                # （後回しの再取得でも同じ時に終了）。到着日の形式が不正・表示なし・解析できない等は終了しない。
+                # 2026-12-17: 納期の表示が空・なし・日数を特定できない文言なら 納期不明（後回しの再取得でも同じ時に
+                # 終了）。到着日の形式の異常・項目の欠け・否定の語・確定した納期の書き方は終了しない（_ys_nolt_reason）。
                 nolt_why = _ys_nolt_reason(it, text)
                 if nolt_why is None:
                     print(f"[YS_NOLT] {url} 納期の表示が未定（{text}）→ 納期不明", flush=True)
