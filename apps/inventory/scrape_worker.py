@@ -1999,6 +1999,72 @@ def ys_category_search_url(category_id: int, min_price: int, max_price: int, sta
     return ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
 
 
+# 検索ページ単位の再取得（2026-12-17）。job 9350592（ネックレスYS 16ページ目 b=451 で searchResults が null）と
+# job 9351063（b=1441 で HTTP 500）は、同じ URL を後で取り直すとどちらも正常（30件）だった。
+# 対象は2つだけ: 途中ページ（start>1）の明示的な searchResults=null、検索ページの HTTP 500。同じ URL だけを
+# YS_PAGE_REFETCH_WAIT_SEC 秒後に1回だけ取り直す（ys_get の間隔制御はそのまま）。成功すればそのページから続ける
+# （それまでのページはそのまま。同じページを2回数えない）。取り直しても失敗したら従来どおりジョブの error
+# （不完全な成功にしない）。1ページ目の zeroMatchCategory（正常0件）・その他の解析エラー・489 など 500 以外の
+# HTTP エラー・通信エラーは従来どおり（取り直さない）。YS のジョブ・ys_get には他の再試行は無い。
+YS_PAGE_REFETCH_WAIT_SEC = 3
+
+
+def _ys_null_results_code(html: str):
+    """searchResults が明示的に null なら (True, searchError.errorCode か None)。それ以外・解析できない時は (False, None)。"""
+    try:
+        bff = ys_next_data(html)["props"]["initialState"]["bff"]
+    except Exception:
+        return False, None
+    if not isinstance(bff, dict) or "searchResults" not in bff or bff["searchResults"] is not None:
+        return False, None
+    error = bff.get("searchError")
+    return True, (error.get("errorCode") if isinstance(error, dict) else None)
+
+
+def _ys_refetch_reason(start: int, exc: Optional[BaseException] = None, html: Optional[str] = None) -> Optional[str]:
+    """取り直す理由（対象外なら None）。"""
+    if exc is not None:
+        if isinstance(exc, requests.HTTPError) and getattr(exc.response, "status_code", None) == 500:
+            return "HTTP 500"
+        return None
+    if start > 1:
+        is_null, code = _ys_null_results_code(html)
+        if is_null:
+            return f"searchResults=null errorCode={code}"
+    return None
+
+
+def ys_fetch_search_page(fetch, url: str, start: int):
+    """カテゴリー一覧の1ページ → (html, 商品の一覧, 総件数)。対象の失敗だけ同じ URL を1回だけ取り直す。"""
+    reason = None
+    for attempt in (1, 2):
+        if attempt == 2:
+            print(f"[YS REFETCH] start={start} 理由={reason} → {YS_PAGE_REFETCH_WAIT_SEC}秒後に同じURLを1回だけ取り直す {url}",
+                  flush=True)
+            time.sleep(YS_PAGE_REFETCH_WAIT_SEC)
+        try:
+            html = fetch(url)
+        except Exception as exc:
+            why = _ys_refetch_reason(start, exc=exc)
+            if attempt == 1 and why:
+                reason = why
+                continue
+            if attempt == 2:
+                print(f"[YS REFETCH NG] start={start} 取り直しも失敗: {why or type(exc).__name__} {url}", flush=True)
+            raise
+        why = _ys_refetch_reason(start, html=html)
+        if why and attempt == 1:
+            reason = why
+            continue
+        if why:
+            print(f"[YS REFETCH NG] start={start} 取り直しも失敗: {why} {url}", flush=True)
+        # 取り直しても null なら ys_parse_search_page が従来どおり例外にする
+        items, page_total = ys_parse_search_page(html, allow_zero_match=(start == 1))
+        if attempt == 2:
+            print(f"[YS REFETCH OK] start={start} items={len(items)} total={page_total}", flush=True)
+        return html, items, page_total
+
+
 class YsSplitRequired(Exception):
     """最初のページの総件数が上限を超えたため、親は保存せず子を登録する。"""
 
@@ -2021,8 +2087,7 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
         while True:
             write_status(job_id, pages + 1)
             url = ys_category_search_url(category_id, lo, hi, start, brand_id)
-            html = fetch(url)
-            items, page_total = ys_parse_search_page(html, allow_zero_match=(start == 1))
+            html, items, page_total = ys_fetch_search_page(fetch, url, start)
             if brand_id:
                 # ブランドの一覧には子ブランドの商品も入る。そのページの絞り込みに出た子ブランドの商品に印を付ける（照合で使う）
                 children = ys.child_brand_ids(html)

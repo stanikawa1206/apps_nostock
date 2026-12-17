@@ -1006,9 +1006,11 @@ class YsZeroMatchTest(unittest.TestCase):
     def test_zero_match_on_later_page_is_error_not_truncation(self):
         first = ys_html([ys_item("s", i) for i in range(30)], 41)
         for distributed in (True, False):
-            fetch = mock.Mock(side_effect=[first, ys_zero_html()])
-            with self.assertRaises(TypeError):
+            # 2ページ目の null は同じURLを1回だけ取り直す（2026-12-17）。取り直しても null なら従来どおり例外
+            fetch = mock.Mock(side_effect=[first, ys_zero_html(), ys_zero_html()])
+            with mock.patch.object(sw.time, "sleep"), self.assertRaises(TypeError):
                 sw.ys_collect_category(1, 1, 10000, fetch=fetch, distributed=distributed)
+            self.assertEqual(fetch.call_count, 3)
 
     def test_split_keeps_items_of_other_ranges(self):
         from urllib.parse import urlparse, parse_qs
@@ -1050,6 +1052,183 @@ class YsZeroMatchTest(unittest.TestCase):
         cur.execute.assert_not_called()  # listings 照会・YS 追加 UPDATE なし
         sw.ys_finish_job(conn, 17, "lock", payload, *result, None, None)
         self.assertEqual(cur.execute.call_args.args[1], "done")
+
+
+class YsPageRefetchTest(unittest.TestCase):
+    """検索ページ単位の再取得（2026-12-17。job 9350592 の途中ページ searchResults=null、job 9351063 の HTTP 500）。"""
+
+    TOTAL = 95  # start=1,31,61,91 の4ページ
+
+    def setUp(self):
+        for target in ("write_status",):
+            patch = mock.patch.object(sw, target)
+            patch.start()
+            self.addCleanup(patch.stop)
+        printer = mock.patch("builtins.print")
+        self.print = printer.start()
+        self.addCleanup(printer.stop)
+        sleeper = mock.patch.object(sw.time, "sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    @staticmethod
+    def start_of(url):
+        from urllib.parse import urlparse, parse_qs
+        return int(parse_qs(urlparse(url).query).get("b", ["1"])[0])
+
+    def page(self, start):
+        n = min(30, self.TOTAL - start + 1)
+        return ys_html([ys_item("s", f"{start}-{i}") for i in range(n)], self.TOTAL)
+
+    def make_fetch(self, faults):
+        """faults: {start: [1回目の結果, 2回目の結果, ...]}。結果は "ok" / html 文字列 / 例外。"""
+        calls = {}
+
+        def fetch(url):
+            start = self.start_of(url)
+            calls[start] = calls.get(start, 0) + 1
+            plan = faults.get(start, [])
+            outcome = plan[calls[start] - 1] if calls[start] <= len(plan) else "ok"
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return self.page(start) if outcome == "ok" else outcome
+        return fetch, calls
+
+    @staticmethod
+    def http_error(status):
+        import requests
+        resp = requests.models.Response()
+        resp.status_code = status
+        resp.url = "https://shopping.yahoo.co.jp/category/1617/list/"
+        return requests.HTTPError(f"{status} Server Error", response=resp)
+
+    def logs(self):
+        return [" ".join(str(a) for a in c.args) for c in self.print.call_args_list]
+
+    def test_null_mid_page_then_ok_keeps_pages_without_duplicates(self):
+        for distributed in (True, False):
+            with self.subTest(distributed=distributed):
+                self.sleep.reset_mock(); self.print.reset_mock()
+                fetch, calls = self.make_fetch({61: [ys_zero_html(), "ok"]})
+                pages, total, seen, leaves, incomplete = sw.ys_collect_category(
+                    1617, 41651, 42774, fetch=fetch, distributed=distributed)
+                self.assertEqual(calls, {1: 1, 31: 1, 61: 2, 91: 1})
+                self.assertEqual((pages, total, len(seen), leaves, incomplete), (4, 95, 95, [(41651, 42774, 95)], []))
+                self.assertEqual(seen["s_61-0"][1], 3)  # 取り直したページも3ページ目として数える
+                self.sleep.assert_called_once_with(sw.YS_PAGE_REFETCH_WAIT_SEC)
+                log = self.logs()
+                self.assertTrue(any("[YS REFETCH] start=61" in m and "errorCode=zeroMatchCategory" in m for m in log))
+                self.assertTrue(any("[YS REFETCH OK] start=61 items=30" in m for m in log))
+
+    def test_null_without_error_code_logs_none(self):
+        fetch, calls = self.make_fetch({31: [ys_zero_html(error=False), "ok"]})
+        sw.ys_collect_category(1617, 1, 100, fetch=fetch, distributed=True)
+        self.assertEqual(calls[31], 2)
+        self.assertTrue(any("errorCode=None" in m for m in self.logs()))
+
+    def test_http_500_then_ok_on_any_page(self):
+        for start in (1, 61, 91):
+            with self.subTest(start=start):
+                self.sleep.reset_mock()
+                fetch, calls = self.make_fetch({start: [self.http_error(500), "ok"]})
+                pages, total, seen, _, _ = sw.ys_collect_category(1617, 19800, 19800, fetch=fetch, distributed=True)
+                self.assertEqual((pages, total, len(seen)), (4, 95, 95))
+                self.assertEqual(calls[start], 2)
+                self.assertEqual(sum(calls.values()), 5)
+                self.sleep.assert_called_once_with(3)
+                self.assertTrue(any(f"[YS REFETCH] start={start} 理由=HTTP 500" in m for m in self.logs()))
+
+    def test_second_failure_goes_to_job_error(self):
+        cases = (([ys_zero_html(), ys_zero_html()], TypeError),
+                 ([self.http_error(500), self.http_error(500)], __import__("requests").HTTPError),
+                 ([self.http_error(500), ys_zero_html()], TypeError),
+                 ([ys_zero_html(), self.http_error(489)], __import__("requests").HTTPError),
+                 ([self.http_error(500), ConnectionError("reset")], ConnectionError))
+        for plan, exc in cases:
+            with self.subTest(plan=[type(p).__name__ for p in plan]):
+                self.sleep.reset_mock(); self.print.reset_mock()
+                fetch, calls = self.make_fetch({61: plan})
+                with self.assertRaises(exc):
+                    sw.ys_collect_category(1617, 41651, 42774, fetch=fetch, distributed=True)
+                self.assertEqual(calls, {1: 1, 31: 1, 61: 2})  # 3回目は取らず、次のページにも進まない
+                self.sleep.assert_called_once_with(3)
+                self.assertTrue(any("[YS REFETCH NG] start=61" in m for m in self.logs()))
+
+    def test_out_of_scope_failures_are_not_refetched(self):
+        import requests
+        cases = ((61, self.http_error(489), requests.HTTPError),
+                 (61, self.http_error(503), requests.HTTPError),
+                 (61, self.http_error(404), requests.HTTPError),
+                 (61, requests.ConnectionError("reset"), requests.ConnectionError),
+                 (61, requests.Timeout("timeout"), requests.Timeout),
+                 (61, "<html>no next data</html>", ValueError),
+                 (61, ys_zero_html(results="missing"), KeyError),
+                 (1, ys_zero_html(code="zeroMatchKeyword"), TypeError),  # 1ページ目の別の null は従来どおり
+                 (1, ys_zero_html(error=False), TypeError))
+        for start, outcome, exc in cases:
+            with self.subTest(start=start, outcome=str(outcome)[:30]):
+                self.sleep.reset_mock()
+                fetch, calls = self.make_fetch({start: [outcome, "ok"]})
+                with self.assertRaises(exc):
+                    sw.ys_collect_category(1617, 41651, 42774, fetch=fetch, distributed=True)
+                self.assertEqual(calls[start], 1)
+                self.sleep.assert_not_called()
+
+    def test_zero_match_first_page_stays_normal_zero(self):
+        fetch, calls = self.make_fetch({1: [ys_zero_html()]})
+        self.assertEqual(sw.ys_collect_category(1647, 7261, 7261, fetch=fetch, distributed=True),
+                         (1, 0, {}, [(7261, 7261, 0)], []))
+        self.assertEqual(calls, {1: 1})
+        self.sleep.assert_not_called()
+
+    def test_normal_pages_called_once_each(self):
+        fetch, calls = self.make_fetch({})
+        sw.ys_collect_category(1617, 1, 100, fetch=fetch, distributed=True)
+        self.assertEqual(calls, {1: 1, 31: 1, 61: 1, 91: 1})
+        self.sleep.assert_not_called()
+
+    def test_real_ys_get_http_500_is_refetched_once(self):
+        """ys_get の raise_for_status（実際の HTTPError）経由でも同じ URL を1回だけ取り直す。"""
+        import requests
+
+        def resp(status, text=""):
+            r = requests.models.Response()
+            r.status_code, r._content, r.encoding = status, text.encode("utf-8"), "utf-8"
+            r.url = "https://shopping.yahoo.co.jp/category/1617/list/"
+            return r
+        self.TOTAL = 20
+        with mock.patch.object(sw.requests, "get", side_effect=[resp(500), resp(200, self.page(1))]) as get:
+            pages, total, seen, _, _ = sw.ys_collect_category(1617, 100, 200, distributed=True)
+        self.assertEqual((pages, total, len(seen)), (1, 20, 20))
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[0].args[0], get.call_args_list[1].args[0])
+        self.assertIn(mock.call(3), self.sleep.call_args_list)
+        with mock.patch.object(sw.requests, "get", side_effect=[resp(489), resp(200, self.page(1))]) as get:
+            with self.assertRaises(requests.HTTPError):
+                sw.ys_collect_category(1617, 100, 200, distributed=True)
+        self.assertEqual(get.call_count, 1)
+
+    def test_job_error_message_unchanged_after_second_failure(self):
+        """取り直しても失敗したジョブは従来どおり traceback で error（YS INCOMPLETE や done にしない）。"""
+        payload = dict(PAYLOAD, vendor_name=sw.YS_VENDOR_NAME, preset="ネックレスYS", category_id=1617, brand_id=0,
+                       ys_search="category", ys_distributed=1, ys_min_price=41651, ys_max_price=42774)
+        fetch, calls = self.make_fetch({61: [ys_zero_html(), ys_zero_html()]})
+
+        class Sender:
+            sent = []
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def send(self, v): self.sent.append(v)
+        sender = Sender()
+        with mock.patch.object(sw, "ys_get", side_effect=lambda url: mock.Mock(text=fetch(url))), \
+             mock.patch.object(sw, "get_sql_server_connection", return_value=mock.MagicMock()), \
+             mock.patch.object(sw, "upsert_vendor_items", side_effect=AssertionError("save")):
+            sw.ys_part_process(sender, payload, 9350592)
+        pages, items, split, message = sender.sent[0]
+        self.assertEqual((pages, items, split), (None, None, None))
+        self.assertIn("TypeError", message)
+        self.assertNotIn("YS INCOMPLETE", message)
+        self.assertEqual(calls, {1: 1, 31: 1, 61: 2})
 
 
 if __name__ == "__main__":
