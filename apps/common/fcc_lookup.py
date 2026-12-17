@@ -14,7 +14,19 @@
      ベース型番は一意か分からない（CASIO の GW-B5600 等）のでマスターには入れない。
   候補（説明文・画像の AI の読み取り）は検索のきっかけにだけ使い、それだけでは決めない。
 
+経路ごとの有効化（2026-12-17 実在の認証記録で確認した結果。確認できなかった経路は無効で、通信もしない）:
+  - A の Apple: 有効（MASTER_ROUTE_BRANDS）。fccid.io の記録の表に「Model | A2770」「Device Description | Apple Watch」
+    「Name of Grantee | Apple Inc.」があり、Model 欄の完全一致で確かめられた（BCG-A2770 / A2473 / A2980 / A2999）。
+  - A の Garmin: 無効。記録の Model 欄は「04714」で A番号（A04714）が記録に無く、完全一致を確かめられない。
+    Garmin はマスター（公式の認証資料 static.garmin.com/pumac/ から手で確認した行）だけ。
+  - B（CASIO 等・この商品だけ）: 無効（ITEM_ROUTE_ENABLED）。実在の記録（BBQGB6900）の Model 欄は「GB6900」で
+    商品名の型番（GB-6900）と完全一致せず、成立する実例を確かめられない。
+判定は記録のページの表の欄（Model・Device Description・申請者）だけで行い、ページ全体の文字列では決めない
+（Product Code 欄は FCC ID の一部なので型番の根拠にしない）。
+
 取得: FCC_RECORD_URL（既定 https://fccid.io/<FCC ID>。公開の認証記録のページ）を普通の HTTPS で1回だけ。
+  FCC 公式（apps.fcc.gov の検索）は 2026-12-17 時点で自動の取得に 403 を返すので使わない（回避しない）。
+  fccid.io は利用規約の掲示が無く、robots.txt は記録のページ（/<FCC ID>）を禁止していない（2026-12-17 確認）。
   - タイムアウト FETCH_TIMEOUT 秒。同じ FCC ID はプロセス内で1回だけ（結果を覚える）。1商品で最大 MAX_FETCH_PER_ITEM 件。
   - 403・429 は尊重し、COOLDOWN_SEC の間は取得しない（回避しない）。連続 MAX_CONSECUTIVE_ERRORS 回の失敗でも同じ。
   - 取得できない・記録に明示が無い時は保留（TAKE_ONE_SQL の 7日の保留。マスターに行が増えれば再確認）。
@@ -38,8 +50,8 @@ from apps.common import fcc_id as fcc
 def enabled() -> bool:
     """
     自動確認の機能フラグ（環境変数 FCC_AUTO_LOOKUP=1 の時だけ。既定は OFF）。
-    2026-12-17 時点で実際の認証記録のページでの動作を確かめていないので、初期の本番は OFF
-    （確認済みマスターの照合だけ。マスターに無い無線対応の腕時計は保留）。OFF の時は通信も登録もしない。
+    OFF の時は確認済みマスターの照合だけ（マスターに無い無線対応の腕時計は保留）で、通信も登録もしない。
+    ON にしても有効なのは Apple の認証型番の経路だけ（MASTER_ROUTE_BRANDS・ITEM_ROUTE_ENABLED。上の説明）。
     """
     return os.getenv("FCC_AUTO_LOOKUP", "0") == "1"
 
@@ -53,16 +65,30 @@ USER_AGENT = "Mozilla/5.0 (compatible; listing-check/1.0)"
 VISION_MODEL = "gpt-4.1-mini"
 VISION_MAX_IMAGES = 4
 
-# 認証記録の申請者（記録の本文にこの語があること）
+# 認証記録の申請者（記録の申請者の欄にこの語があること）
 GRANTEES = {"APPLE": ("APPLE INC",), "GARMIN": ("GARMIN",), "CASIO": ("CASIO COMPUTER",)}
-# 認証型番 → FCC ID の規則（この2社だけ。規則で作った ID も記録で確かめる）
+# 機器の説明の欄にこの語があること（Apple の A番号は iPhone 等にもあるので腕時計の記録に限る）
+DEVICE_WORDS = {"APPLE": ("WATCH",)}
+# 認証型番 → FCC ID の規則（規則で作った ID も記録で確かめる）
 _DERIVE = {
     "APPLE": (re.compile(r"^A\d{4}$"), lambda m: "BCG-" + m),
     "GARMIN": (re.compile(r"^A0\d{4}$"), lambda m: "IPH-" + m[1:]),
 }
+# A の経路を有効にするブランド（実在の記録で Model 欄の完全一致を確かめられたものだけ。上の説明）
+MASTER_ROUTE_BRANDS = ("APPLE",)
+# B の経路（説明文・画像の FCC ID の候補 → この商品だけ）。実例で確かめられていないので無効
+ITEM_ROUTE_ENABLED = False
 _SELLER_FCC = re.compile(r"FCC\s*-?\s*ID\s*[:：]?\s*([A-Z0-9][A-Z0-9\-]{3,18})")
 
 FOUND, NOT_FOUND, UNAVAILABLE = "FOUND", "NOT_FOUND", "UNAVAILABLE"
+
+# 記録のページの表の欄（ラベルは NFKC・大文字・末尾の「:」と「*」を除いた形）
+_FIELD_LABELS = {
+    "FCC ID": "fcc_id", "FCC IDENTIFIER": "fcc_id",
+    "MODEL": "model",
+    "DEVICE DESCRIPTION": "device",
+    "APPLICANT BUSINESS": "grantee", "NAME OF GRANTEE": "grantee",
+}
 
 
 @dataclass
@@ -72,6 +98,7 @@ class Record:
     url: str
     text: str = ""
     why: str = ""
+    fields: Dict[str, List[str]] = None
 
 
 class _State:
@@ -92,17 +119,46 @@ def _http_get(url: str):
     return requests.get(url, timeout=FETCH_TIMEOUT, headers={"User-Agent": USER_AGENT}, allow_redirects=True)
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s or "")).strip().upper()
+
+
 def _page_text(html: str) -> str:
     try:
         from bs4 import BeautifulSoup
         t = BeautifulSoup(html, "html.parser").get_text(" ")
     except Exception:  # noqa: BLE001
         t = re.sub(r"<[^>]+>", " ", html)
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", t)).upper()
+    return _norm(t)
+
+
+def record_fields(html: str) -> Dict[str, List[str]]:
+    """
+    記録のページの表（2つのセルの行「ラベル | 値」）から FCC ID・Model・Device Description・申請者の欄。
+    {"fcc_id": [...], "model": [...], "device": [...], "grantee": [...]}（値は正規化・重複なし）。解析できなければ {}。
+    """
+    try:
+        from bs4 import BeautifulSoup
+    except Exception:  # noqa: BLE001  解析できなければ記録なし扱い（保留）
+        return {}
+    out: Dict[str, List[str]] = {}
+    for tr in BeautifulSoup(html or "", "html.parser").find_all("tr"):
+        cells = tr.find_all(["td", "th"], recursive=False)
+        if len(cells) < 2:
+            continue
+        label = re.sub(r"\s+", " ", re.sub(r"[*:]", "", _norm(cells[0].get_text(" ")))).strip()
+        key = _FIELD_LABELS.get(label)
+        val = _norm(cells[1].get_text(" "))
+        if key and val and val not in out.setdefault(key, []):
+            out[key].append(val)
+    return out
 
 
 def fetch_record(fcc_id: str, http_get: Callable = None) -> Record:
-    """FCC ID の認証記録。同じ ID はプロセス内で1回だけ取得する。403/429・連続の失敗で一定時間止める。"""
+    """
+    FCC ID の認証記録。同じ ID はプロセス内で1回だけ取得する。403/429・連続の失敗で一定時間止める。
+    記録の表の FCC ID 欄がその ID の時だけ FOUND（検索結果・別の記録のページは NOT_FOUND）。
+    """
     fid = fcc.normalize_fcc_id(fcc_id)
     url = FCC_RECORD_URL.format(fcc_id=fid)
     if not fid:
@@ -119,12 +175,18 @@ def fetch_record(fcc_id: str, http_get: Callable = None) -> Record:
         why = f"取得の失敗 {type(e).__name__}"
     if code == 200:
         _State.errors = 0
-        text = _page_text(getattr(r, "text", "") or "")
-        bare = fid.replace("-", "")
-        if fid not in text and bare not in text.replace("-", ""):
-            rec = Record(NOT_FOUND, fid, url, why="ページに FCC ID の記録が無い")
+        html = getattr(r, "text", "") or ""
+        fields = record_fields(html)
+        ids = {v.replace(" ", "").replace("-", "") for v in fields.get("fcc_id", [])}
+        if fid.replace("-", "") not in ids:
+            rec = Record(NOT_FOUND, fid, url, why="ページの表に FCC ID の記録が無い")
         else:
-            rec = Record(FOUND, fid, url, text)
+            rec = Record(FOUND, fid, url, _page_text(html), fields=fields)
+        _State.cache[fid] = rec
+        return rec
+    if code == 300:   # fccid.io は ID が1つの記録に決まらない時 300（複数の候補）を返す。決めずに保留
+        _State.errors = 0
+        rec = Record(NOT_FOUND, fid, url, why="HTTP 300（記録が1つに決まらない）")
         _State.cache[fid] = rec
         return rec
     if code in (404, 410):
@@ -147,13 +209,24 @@ def _has_token(text: str, token: str) -> bool:
 
 
 def record_proves(rec: Record, brand: str, model: str) -> bool:
-    """1つの認証記録に、申請者（ブランド）と型番が明示されているか。"""
-    if rec.state != FOUND:
+    """
+    1つの認証記録の表の欄に、申請者（ブランド）と型番が明示されているか。
+    型番は Model 欄の完全一致（区切り「,」「/」「;」・空白で分けた語のどれか）。Product Code 欄・本文は数えない。
+    DEVICE_WORDS のあるブランドは機器の説明の欄にその語があること（Apple は Watch）。
+    """
+    if rec.state != FOUND or not rec.fields:
         return False
     names = GRANTEES.get(brand)
-    # FCC ID の文字列の中の型番（Apple の BCG-A2999 の A2999）は型番の明示に数えない
-    text = rec.text.replace(rec.fcc_id, " ").replace(rec.fcc_id.replace("-", ""), " ")
-    return bool(names) and any(n in text for n in names) and _has_token(text, model)
+    grantee = " ".join(rec.fields.get("grantee", []))
+    if not names or not any(n in grantee for n in names):
+        return False
+    words = DEVICE_WORDS.get(brand)
+    device = " ".join(rec.fields.get("device", []))
+    if words and not any(_has_token(device, w) for w in words):
+        return False
+    m = fcc.normalize_model(model)
+    toks = {t for v in rec.fields.get("model", []) for t in re.split(r"[\s,/;]+", v) if t}
+    return bool(m) and m in toks
 
 
 # ------------------------------------------------------------------
@@ -262,6 +335,8 @@ def research(conn, cands: "fcc.Candidates", title: Optional[str], description: O
         return rec
 
     # A) Apple・Garmin の認証型番（商品の型番が1つだけの時）→ 記録で確かめてマスターに登録
+    if b in _DERIVE and b not in MASTER_ROUTE_BRANDS:
+        return fcc.Result(fcc.HOLD, f"自動確認の経路が無効（{b}。マスターへの手での登録が必要）", wireless=wireless)
     if b in _DERIVE and len(cands.groups) == 1:
         model = cands.models[0]
         rx, make = _DERIVE[b]
@@ -280,6 +355,9 @@ def research(conn, cands: "fcc.Candidates", title: Optional[str], description: O
         return fcc.Result(fcc.HOLD, "自動確認できない " + ("; ".join(notes) or f"{b} {model}"), wireless=wireless)
 
     # B) この商品だけ: FCC ID の候補 → 記録に申請者と商品名の型番が明示されていれば使う
+    if not ITEM_ROUTE_ENABLED:   # 無効の間は候補の読み取り（画像の AI を含む）も取得もしない
+        return fcc.Result(fcc.HOLD, f"自動確認の経路が無効（{b or 'ブランド不明'}。マスターへの手での登録が必要）",
+                          wireless=wireless)
     title_models = [m for g in cands.groups for m in g] if cands.where == "商品名" else []
     if b in GRANTEES and title_models:
         ids = seller_fcc_candidates(title, description)

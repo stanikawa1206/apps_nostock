@@ -2084,9 +2084,9 @@ def heavy_check_detail(
     # （出品不可flg は立てない。確保を外し、TAKE_ONE_SQL で再確認の期間まで候補から外す）。
     # マスターを照合できない（DB の障害等）時は保留も書かずに見送る（確保は残すので当日は取り直さない。fail closed）。
     # 機能フラグ FCC_AUTO_LOOKUP=1 の時だけ（既定 OFF。OFF ならマスターに無い型番は保留で、通信・登録をしない）、
-    # マスターに無い型番は fcc_lookup.research で FCC の認証記録を1回だけ引いて自動確認する（Apple・Garmin の認証型番は
-    # マスターに登録、他はこの商品だけに使う）。仕入先の説明文の「FCC ID: …」・画像の読み取り（FCC_VISION=1）は
-    # 記録を引く候補にだけ使い、記録に型番と ID が明示されていなければ保留。
+    # マスターに無い型番は fcc_lookup.research で FCC の認証記録を1回だけ引いて自動確認する（2026-12-17 時点で有効なのは
+    # Apple の認証型番 → 記録の Model 欄で確かめてマスターに登録、の経路だけ。Garmin・CASIO 等・画像の読み取りは無効で、
+    # 通信せず保留。fcc_lookup.MASTER_ROUTE_BRANDS・ITEM_ROUTE_ENABLED）。
     smartwatch_specifics = None
     fcc_value = None
     if category_group == watch_check.WATCH_CATEGORY_GROUP:

@@ -311,6 +311,7 @@ class PublishIntegrationTest(unittest.TestCase):
 # マスターの値はテスト用（モック）。DB・仕入先・OpenAI・eBay には接続しない。
 # ============================================================
 from apps.common import fcc_id as fcc  # noqa: E402
+from apps.common import fcc_lookup as fl  # noqa: E402
 
 YF = "ＰａｙＰａｙフリマ"
 # (brand, model) → (fcc_id, source_url)。正規化済みの値
@@ -462,6 +463,11 @@ class FccHeavyCheckTest(unittest.TestCase):
     def test_auto_lookup_on_no_candidate_held(self):
         r = self.run_heavy("谷川②", "G-SHOCK GW-B5600HR-1JF Bluetooth 電波ソーラー", auto=True)
         rec = self.assert_held(r)
+        self.assertIn("経路が無効", rec["listing_detail"])      # CASIO の経路は無効（fcc_lookup.ITEM_ROUTE_ENABLED）
+        self.assertEqual(r["http"].urls, [])
+        with mock.patch.object(fl, "ITEM_ROUTE_ENABLED", True):
+            r = self.run_heavy("谷川②", "G-SHOCK GW-B5600HR-1JF Bluetooth 電波ソーラー", auto=True)
+        rec = self.assert_held(r)
         self.assertIn("FCC ID の候補なし", rec["listing_detail"])
         self.assertEqual(r["http"].urls, [])            # 候補が無ければ取得しない
 
@@ -498,11 +504,21 @@ class FccHeavyCheckTest(unittest.TestCase):
         r["upsert"].assert_not_called()
         r["release"].assert_not_called()
 
-    def test_casio_item_specific_id_verified(self):
-        # CASIO: 説明文の FCC ID の候補を認証記録で確かめ、記録に商品名の型番が明示されていればこの商品だけに使う
+    def test_casio_item_route_off_held(self):
+        # CASIO（この商品だけの経路）は無効: 説明文に FCC ID があっても取得せず保留（2026-12-17 実例で確かめられない）
         from apps.tests.test_fcc_lookup import CASIO_S40W
         r = self.run_heavy("貴文③", "CASIO G-SHOCK GBD-200-1JF Bluetooth", desc="裏蓋 FCC ID: BBQS40W 中古",
                            pages={"BBQS40W": CASIO_S40W}, auto=True)
+        self.assert_held(r)
+        self.assertEqual(r["http"].urls, [])
+        r["register"].assert_not_called()
+
+    def test_casio_item_specific_id_verified_if_enabled(self):
+        # 経路を有効にした場合: 説明文の FCC ID の候補を認証記録で確かめ、Model 欄に商品名の型番があればこの商品だけに使う
+        from apps.tests.test_fcc_lookup import CASIO_S40W
+        with mock.patch.object(fl, "ITEM_ROUTE_ENABLED", True):
+            r = self.run_heavy("貴文③", "CASIO G-SHOCK GBD-200-1JF Bluetooth", desc="裏蓋 FCC ID: BBQS40W 中古",
+                               pages={"BBQS40W": CASIO_S40W}, auto=True)
         self.assert_listed(r, "BBQS40W")
         r["register"].assert_not_called()                   # ベース型番はマスターに入れない
 
@@ -538,7 +554,8 @@ class FccHeavyCheckTest(unittest.TestCase):
 
     def test_seller_fcc_text_without_record_not_used(self):
         # 説明文の「FCC ID: …」（AI・OCR の読み取りの値でも同じ）は認証記録で確かめられなければ使わない（保留）
-        r = self.run_heavy("谷川③", "CASIO GBD-200-1JF Bluetooth", desc="FCC ID: BBQS40W 裏蓋の刻印", auto=True)
+        with mock.patch.object(fl, "ITEM_ROUTE_ENABLED", True):
+            r = self.run_heavy("谷川③", "CASIO GBD-200-1JF Bluetooth", desc="FCC ID: BBQS40W 裏蓋の刻印", auto=True)
         self.assert_held(r)
         self.assertEqual(r["http"].urls, ["https://fccid.io/BBQS40W"])     # 候補ごとに1回だけ
         r["register"].assert_not_called()

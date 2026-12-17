@@ -16,8 +16,8 @@ FCC ID を確かめられない無線対応の腕時計は出品しない（保�
   1) wireless_reason: 無線対応か（スマートウォッチの語・Bluetooth 等の語・無線のブランド・CASIO の Bluetooth 系の型番）
   2) candidate_models: 商品名（無ければ説明文）から型番の候補（Apple は A番号、Garmin は A0xxxx、他は販売型番とベース型番）
   3) マスターを完全一致で引き、FCC ID が1つに決まれば出品（eBay の Item Specifics「FCC ID」に入れる）。
-  4) マスターに1つも無ければ apps/common/fcc_lookup.research で自動確認（FCC の認証記録に型番と ID が明示されて
-     いる時だけ。Apple・Garmin の認証型番はマスターに登録、その他はこの商品だけに使う）。
+  4) マスターに1つも無ければ apps/common/fcc_lookup.research で自動確認（FCC_AUTO_LOOKUP=1 の時だけ。FCC の認証記録の
+     Model 欄に型番が明示されている時だけ。2026-12-17 時点で有効なのは Apple の認証型番 → マスター登録の経路だけ）。
      決まらなければ保留（理由を 出品状況詳細 に記録）。DB の障害は保留も書かずに見送る（fail closed）。
 仕入先の説明文の「FCC ID: …」・画像の読み取り・AI の推測は、認証記録を引く候補にだけ使い、それだけでは決めない。
 """
