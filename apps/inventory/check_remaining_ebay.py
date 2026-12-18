@@ -115,8 +115,11 @@ YS_WAIT_404 = "retry_ys_404"
 YS_WAIT_NOLT = "retry_ys_nolt"
 YS_WAIT_SUSPEND = "retry_ys_susp"
 YS_NOLT_STATUS, YS_SUSPEND_STATUS = "納期不明", "ストア休止"
-YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND}
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND)
+# 2026-12-18: 明確な複数バリエーション（有効で異なる skuId が2つ以上。別ページの選択肢は対象外）も同じく再取得で確認して終了
+YS_WAIT_MULTI = "retry_ys_mult"   # 列の長さが未確認のため既存の印（最長13文字）を超えない
+YS_MULTI_STATUS = "複数バリエーション"
+YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI}
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI)
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -450,6 +453,55 @@ def _ys_nolt_reason(it: dict, text: str) -> Optional[str]:
     return None
 
 
+# 明示的に仕入対象外の配送区分（isBackOrder=true と両方そろった時だけ。check_ys_item_status の最後）
+YS_UNSOURCEABLE_SHIPPING = {"BackOrder": "取り寄せ", "MadeToOrder": "受注生産"}
+
+
+def _ys_variant_detail(it: dict) -> str:
+    """
+    ys.variant_reason が空でなかった時の内訳（2026-12-18。ログ用）。在庫数量は使わない・出さない。
+    実例: 川島 237248662683 redrose_31ck190002 は理由がログに残らず、どの条件か分からなかった。
+    """
+    variants = it.get("individualItemList")
+    mv = it.get("multipleVariations")   # 別ページの選択肢（件数だけ。リストでなければ有無）
+    parts = [f"multipleVariations={len(mv) if isinstance(mv, list) else bool(mv)}",
+             f"individualItemList={'list' if isinstance(variants, list) else type(variants).__name__}"
+             f"({len(variants) if isinstance(variants, list) else '-'})"]
+    if isinstance(variants, list) and variants and isinstance(variants[0], dict):
+        sku = variants[0]
+        stock = sku.get("stock") if isinstance(sku.get("stock"), dict) else {}
+        d = sku.get("delivery") if isinstance(sku.get("delivery"), dict) else {}
+        parts += [f"skuId={'あり' if sku.get('skuId') else 'なし'}", f"sku.isAvailable={stock.get('isAvailable')}",
+                  f"isReserveOverdraft={stock.get('isReserveOverdraft')}", f"isPreOrder={sku.get('isPreOrder')}",
+                  f"needsReload={sku.get('needsReload')}", f"sku.shippingType={d.get('shippingType')}",
+                  f"sku.isBackOrder={d.get('isBackOrder')}", f"sku.price={sku.get('price')}",
+                  f"applicablePrice={it.get('applicablePrice')}"]
+    return " ".join(parts)
+
+
+def _ys_definite_multi(it: dict, reason: str) -> Optional[str]:
+    """
+    明確な複数バリエーションならその説明、そうでなければ None（2026-12-18）。
+      - 複数SKU: individualItemList が dict だけの list で、skuId が空でない文字列・全て異なり、2件以上
+        （実例: redrose_31ck190002 12/18 [YS_VARIANT] 理由=複数SKU individualItemList=list(2)）
+    skuId の欠け・重複・形式不正は None（判定不可のまま。終了しない）。
+    別ページの選択肢（multipleVariations）は終了しない: axisCount は軸の数で選択肢の数とは限らず、別URLに複数の
+    実選択肢があることを確かめられる実データが無いため（従来どおり判定不可）。
+    """
+    if reason == "複数SKU":
+        skus = it.get("individualItemList")
+        if not isinstance(skus, list) or len(skus) < 2 or not all(isinstance(s, dict) for s in skus):
+            return None
+        ids = [s.get("skuId") for s in skus]
+        if not all(isinstance(i, str) and i.strip() for i in ids):
+            return None
+        ids = [i.strip() for i in ids]
+        if len(set(ids)) != len(ids):
+            return None
+        return f"複数SKU {len(ids)}件"
+    return None
+
+
 def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
     print(f"[YS] {url} {cause} → 判定不可（出品維持）", flush=True)
     ops_stats.note_cause(f"YS {cause[:80]}")
@@ -464,6 +516,7 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     削除は、404（notfound）が2回続き、同じストアの既知の別商品が正常な時だけ（別商品が DB に無い時だけ
     ストアトップが正規の営業ページでも可。上のコメント）。
     明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（2026-12-16）。
+    明示的な受注生産（shippingType=MadeToOrder かつ isBackOrder=true）も 納期超過（2026-12-18）。
     明示的な予約商品（ys.preorder_release_date: 配送方法が予約商品だけ・未来の発売予定日）も 納期超過（2026-12-17）。
     それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・予約・
     購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
@@ -553,16 +606,30 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
                     print(f"[YS_NOLT] {url} 納期の表示が未定（{text}）→ 納期不明", flush=True)
                     return YS_NOLT_STATUS, None
                 return _ys_hold(url, f"納期を確認できない（{nolt_why}）")
-            if days <= ys.MAX_DAYS and ys.variant_reason(it, check_sku_stock=False):
+            vr = ys.variant_reason(it, check_sku_stock=False) if days <= ys.MAX_DAYS else ""
+            if vr:
+                # 2026-12-18: 具体的な理由をログに残す（集計の原因名は従来どおり）
+                print(f"[YS_VARIANT] {url} 理由={vr} {_ys_variant_detail(it)}", flush=True)
+                # 2026-12-18: 明確な複数バリエーションだけ 複数バリエーション（後回しの再取得でも同じ時に終了）。
+                # それ以外（別ページの選択肢・SKU一覧不明・SKU不明・在庫/配送未確定・価格不一致・skuId の欠け/重複）は
+                # 従来どおり判定不可。
+                multi = _ys_definite_multi(it, vr)
+                if multi:
+                    print(f"[YS_MULTI] {url} {multi} → {YS_MULTI_STATUS}", flush=True)
+                    return YS_MULTI_STATUS, None
                 return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
     # 2026-12-16: 明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true・販売中の表示）は仕入対象外。
     # 長納期と同じ「納期超過」として、process_status_and_sync の後回しの再取得でも同じ時だけ出品終了する。
     # 数量0だけ・片方だけ・内容不明は従来どおり判定不可（出品維持）。
-    if (it.get("isOnSale") is True and delivery.get("shippingType") == "BackOrder"
-            and delivery.get("isBackOrder") is True):
-        print(f"[YS BACKORDER] {url} 取り寄せ（shippingType=BackOrder・isBackOrder=true）→ 納期超過（仕入対象外）",
-              flush=True)
+    # 2026-12-18: 明示的な受注生産（shippingType=MadeToOrder かつ isBackOrder=true・販売中の表示）も取り寄せと同じ。
+    # 実例: BUZZ 820490076828 l-co_43-1597（12/17 isOnSale=True isAvailable=True shippingType=MadeToOrder
+    # isBackOrder=True）は「YS 在庫品か確定できない」の判定不可が続いていた。
+    st = delivery.get("shippingType")
+    label = YS_UNSOURCEABLE_SHIPPING.get(st) if isinstance(st, str) else None   # 壊れた値（list 等）で例外にしない
+    if it.get("isOnSale") is True and label and delivery.get("isBackOrder") is True:
+        print(f"[YS BACKORDER] {url} {label}（shippingType={delivery.get('shippingType')}・isBackOrder=true）"
+              f"→ 納期超過（仕入対象外）", flush=True)
         return "納期超過", None
     ops_stats.note_cause("YS 在庫品か確定できない")
     return "判定不可", None
@@ -1213,7 +1280,8 @@ def process_status_and_sync(
         # =====================
         # 5. 終了系ステータス → eBay削除
         # =====================
-        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS}:
+        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS,
+                      YS_MULTI_STATUS}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)

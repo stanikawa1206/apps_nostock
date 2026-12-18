@@ -3,6 +3,8 @@
 Yahoo!ショッピングの在庫判定（check_ys_item_status）の 2026-12-16 追加分のテスト。通信・DB・eBay はモック。
   ① 404×2 で同じストアの対照商品が DB に無い時だけ、ストアトップが正規の営業ページなら削除
   ② 明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（後回しの再取得でも同じ時だけ終了）
+  ③ 2026-12-18: 明示的な受注生産（shippingType=MadeToOrder かつ isBackOrder=true）も ② と同じ。
+     選択肢・SKUの再確認は具体的な理由を [YS_VARIANT] でログに残す（集計の原因名は従来どおり）
 実行: python -m unittest apps.tests.test_ys_remaining_status
 """
 import json
@@ -309,6 +311,231 @@ class SyncFlowTest(unittest.TestCase):
     def test_other_retry_reason_does_not_end(self):
         calls, _ = self.run_sync("納期超過", retry_reason=cr.YS_WAIT_404)
         calls.delete.assert_not_called()
+
+
+# ---------- 2026-12-18: 明示的な受注生産（BUZZ 820490076828 l-co_43-1597） ----------
+L_URL = f"{HOST}/l-co/43-1597.html"
+
+
+def made_to_order_page(**kw):
+    kw.setdefault("seller", "l-co")
+    kw.setdefault("code", "43-1597")
+    kw.setdefault("price", 29700)
+    return item_page(**kw)
+
+
+class MadeToOrderTest(Base):
+    def test_real_case_is_lead_time_over(self):
+        # 12/17 実測: isOnSale=True isAvailable=True quantity=0 shippingType=MadeToOrder isBackOrder=True
+        page = made_to_order_page(shipping="MadeToOrder", back=True, qty=0)
+        self.assertEqual(self.run_check({L_URL: [page]}, detail={})[0], ("納期超過", None))
+        page = made_to_order_page(shipping="MadeToOrder", back=True, qty=0)
+        self.assertEqual(self.run_check({L_URL: [page]})[0], ("納期超過", None))   # detail なし（get_status 経由）
+
+    def test_not_explicit_made_to_order_is_not_ended(self):
+        cases = {
+            "MadeToOrder だが isBackOrder=false": dict(shipping="MadeToOrder", back=False),
+            "MadeToOrder だが isBackOrder 不明": dict(shipping="MadeToOrder", back=None),
+            "受注生産でも販売中の表示でない": dict(shipping="MadeToOrder", back=True, on_sale=False),
+            "受注生産でも isOnSale 不明": dict(shipping="MadeToOrder", back=True, on_sale=None),
+            "大文字小文字違い（未知の値）": dict(shipping="madetoorder", back=True),
+            "shippingType が壊れた値（list）": dict(shipping=["MadeToOrder"], back=True),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_check({L_URL: [made_to_order_page(**kw)]})[0], ("判定不可", None))
+
+    def test_existing_results_unchanged(self):
+        self.assertEqual(self.run_check({L_URL: [made_to_order_page(shipping="MadeToOrder", back=True,
+                                                                     available=False)]})[0], ("売り切れ", None))
+        self.assertEqual(self.run_check({L_URL: [made_to_order_page(shipping="MadeToOrder", back=True,
+                                                                     is_open=False)]})[0], ("判定不可", None))
+        self.assertEqual(self.run_check({L_URL: [made_to_order_page()]})[0], ("販売中", 29700))
+        # 取り寄せは従来どおり
+        self.assertEqual(self.run_check({L_URL: [made_to_order_page(shipping="BackOrder", back=True)]})[0],
+                         ("納期超過", None))
+
+    def test_recheck_flow_same_as_back_order(self):
+        # 初回は後回し（60秒以上あとの再取得）、再取得でも 納期超過 の時だけ既存の終了処理
+        sync = SyncFlowTest("test_back_order_first_pass_is_deferred")
+        calls, cur = sync.run_sync("納期超過", sku="l-co_43-1597")
+        calls.delete.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_LT)
+        calls, _ = sync.run_sync("納期超過", retry_reason=cr.YS_WAIT_LT, sku="l-co_43-1597")
+        self.assertEqual(calls.delete.call_args.args[1:], ("l-co_43-1597", cr.YS_VENDOR_NAME, "納期超過"))
+        # 再取得で判定不可・別の原因なら終了しない
+        for status in ("判定不可", cr.YS_NOLT_STATUS):
+            with self.subTest(status):
+                calls, _ = sync.run_sync(status, retry_reason=cr.YS_WAIT_LT, sku="l-co_43-1597")
+                calls.delete.assert_not_called()
+
+    def test_new_listing_is_blocked(self):
+        # 新規・再出品の防止（既存の経路で止まることの回帰テスト）
+        from apps.publish import publish_ebay as pe
+        rec = {"item_condition_id": None, "ys_shipping_type": "MadeToOrder", "ys_back_order": True}
+        self.assertEqual(pe.ys_listing_ng_reason(rec, None)[0], "配送条件NG")
+        # 検索（scrape_worker.YS_UNAVAILABLE_LABELS の hasMadeToOrder）でも除外済み。12/17 の worker ログで
+        # 「[YS SKIP] l-co_43-1597 在庫なし・取り寄せ・予約 hasMadeToOrder」を確認（import 時の副作用があるためここでは読まない）
+        self.assertTrue(cr.ys.variant_reason({"individualItemList": [
+            {"skuId": "x", "stock": {"isAvailable": True}, "delivery": {"shippingType": "MadeToOrder"}}],
+            "applicablePrice": 1}, check_sku_stock=False))
+
+
+# ---------- 2026-12-18: 選択肢・SKUの再確認の具体的な理由のログ（川島 237248662683 redrose_31ck190002） ----------
+class VariantReasonLogTest(Base):
+    def run_variant(self, extra):
+        # 12/18 実測の値: isOnSale=True isAvailable=True quantity=None shippingType=InStock isBackOrder=False
+        it = {"srid": "31ck190002", "isOnSale": True, "applicablePrice": 11800, "isNormalPurchaseDisable": False,
+              "stock": {"isAvailable": True, "quantity": None},
+              "delivery": {"shippingType": "InStock", "isBackOrder": False}}
+        it.update(extra)
+        resp = Resp(200, {"page": "/storefront/[sellerid]/item/[srid]",
+                          "props": {"pageProps": {"item": it, "seller": {"id": "redrose", "isOpen": True,
+                                                                        "isSuspend": False, "isClose": False}}}})
+        url = f"{HOST}/redrose/31ck190002.html"
+        printed = []
+        with mock.patch.object(cr, "_ys_get", return_value=resp), \
+                mock.patch.object(cr, "_ys_control_url", return_value=None), \
+                mock.patch.object(cr.ys, "detail_days", return_value=(2, "最短12/20お届け")), \
+                mock.patch.object(cr.ops_stats, "note_cause") as nc, \
+                mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            result = cr.check_ys_item_status(url, detail={})
+        return result, printed, nc
+
+    def test_reason_is_logged_and_cause_unchanged(self):
+        sku = {"skuId": "s1", "stock": {"isAvailable": True, "quantity": 7}, "delivery": {"shippingType": "InStock"},
+               "price": 12800}
+        result, printed, nc = self.run_variant({"individualItemList": [sku]})
+        self.assertEqual(result, ("判定不可", None))
+        line = [p for p in printed if p.startswith("[YS_VARIANT]")]
+        self.assertEqual(len(line), 1, printed)
+        self.assertIn("理由=SKU価格不一致", line[0])
+        self.assertIn("sku.price=12800", line[0])
+        self.assertNotIn("quantity", line[0])   # 数量は使わない・出さない
+        nc.assert_called_once_with("YS 選択肢・SKUの再確認が必要")   # 集計の原因名は従来どおり
+
+    def test_each_reason(self):
+        cases = {
+            # 異なる skuId の複数SKUは 複数バリエーション（MultiVariationTest）。ここは skuId が重複して不確実なもの
+            "複数SKU": {"individualItemList": [{"skuId": "a"}, {"skuId": "a"}]},
+            "SKU一覧不明": {"individualItemList": None},
+            "別ページの選択肢あり": {"multipleVariations": [{"x": 1}], "individualItemList": []},
+            "SKU在庫・配送未確定": {"individualItemList": [{"skuId": "a", "isPreOrder": True}]},
+        }
+        for reason, extra in cases.items():
+            with self.subTest(reason):
+                result, printed, _ = self.run_variant(extra)
+                self.assertEqual(result, ("判定不可", None))
+                self.assertTrue(any(p.startswith("[YS_VARIANT]") and f"理由={reason}" in p for p in printed), printed)
+
+    def test_single_item_is_not_logged(self):
+        result, printed, _ = self.run_variant({"individualItemList": []})
+        self.assertEqual(result, ("販売中", 11800))
+        self.assertFalse(any(p.startswith("[YS_VARIANT]") for p in printed))
+
+
+# ---------- 2026-12-18: 明確な複数バリエーションは再取得で確認して終了 ----------
+class MultiVariationTest(Base):
+    run_variant = VariantReasonLogTest.run_variant   # 継承すると VariantReasonLogTest のテストが二重に走るため
+
+    def test_definite_multi_is_multi_status(self):
+        cases = {
+            "異なる skuId 2件": {"individualItemList": [{"skuId": "31ck190002"}, {"skuId": "31ck190006"}]},
+            "異なる skuId 3件（価格・在庫の値は問わない）": {"individualItemList": [
+                {"skuId": "a", "price": 1}, {"skuId": "b", "stock": {"isAvailable": False}}, {"skuId": "c"}]},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                result, printed, nc = self.run_variant(extra)
+                self.assertEqual(result, (cr.YS_MULTI_STATUS, None))
+                self.assertTrue(any(p.startswith("[YS_MULTI]") for p in printed), printed)
+                nc.assert_not_called()   # 判定不可の原因には数えない
+
+    def test_uncertain_cases_stay_undetermined(self):
+        cases = {
+            "skuId 重複": {"individualItemList": [{"skuId": "a"}, {"skuId": " a "}]},
+            "skuId 欠け": {"individualItemList": [{"skuId": "a"}, {}]},
+            "skuId 空文字": {"individualItemList": [{"skuId": "a"}, {"skuId": " "}]},
+            "skuId が文字列でない": {"individualItemList": [{"skuId": "a"}, {"skuId": 2}]},
+            "SKU が dict でない": {"individualItemList": [{"skuId": "a"}, "b"]},
+            # 別ページの選択肢は axisCount（軸の数）にかかわらず終了しない（別URLの複数の実選択肢を確かめる実データが無い）
+            "別ページ axisCount=1": {"multipleVariations": {"axisCount": 1}, "individualItemList": []},
+            "別ページ axisCount=2": {"multipleVariations": {"axisCount": 2}, "individualItemList": []},
+            "別ページ＋異なる skuId 2件": {"multipleVariations": {"axisCount": 2},
+                                       "individualItemList": [{"skuId": "a"}, {"skuId": "b"}]},
+            "axisCount=0": {"multipleVariations": {"axisCount": 0}},
+            "axisCount なし": {"multipleVariations": {"x": 1}},
+            "axisCount が bool": {"multipleVariations": {"axisCount": True}},
+            "axisCount が文字列": {"multipleVariations": {"axisCount": "2"}},
+            "multipleVariations が list": {"multipleVariations": [{"axisCount": 2}]},
+            "単なる価格違い（単一SKU）": {"individualItemList": [{"skuId": "a", "price": 12800,
+                                                             "delivery": {"shippingType": "InStock"}}]},
+            "SKU一覧不明": {"individualItemList": None},
+            "SKU在庫・配送未確定": {"individualItemList": [{"skuId": "a", "isPreOrder": True}]},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                result, printed, nc = self.run_variant(extra)
+                self.assertEqual(result, ("判定不可", None))
+                self.assertFalse(any(p.startswith("[YS_MULTI]") for p in printed), printed)
+                nc.assert_called_once_with("YS 選択肢・SKUの再確認が必要")
+
+    def test_network_failure_is_not_multi(self):
+        result, _, _ = self.run_check({f"{HOST}/redrose/31ck190002.html": [Resp(503)]}, detail={})
+        self.assertEqual(result, ("判定不可", None))
+        result, _, _ = self.run_check({f"{HOST}/redrose/31ck190002.html": [requests.Timeout("t")]}, detail={})
+        self.assertEqual(result, ("判定不可", None))
+
+    def test_without_detail_is_not_multi(self):
+        # detail なし（get_status 経由。日数・選択肢を見ない既存の経路）は従来どおり 販売中
+        data = {"page": "/storefront/[sellerid]/item/[srid]", "props": {"pageProps": {
+            "item": {"srid": "31ck190002", "isOnSale": True, "applicablePrice": 11800, "isNormalPurchaseDisable": False,
+                     "stock": {"isAvailable": True}, "delivery": {"shippingType": "InStock", "isBackOrder": False},
+                     "individualItemList": [{"skuId": "a"}, {"skuId": "b"}]},
+            "seller": {"id": "redrose", "isOpen": True, "isSuspend": False, "isClose": False}}}}
+        self.assertEqual(self.run_check({f"{HOST}/redrose/31ck190002.html": [Resp(200, data)]})[0], ("販売中", 11800))
+
+
+class MultiVariationFlowTest(unittest.TestCase):
+    """process_status_and_sync: 初回は後回し、60秒以上あとの再取得でも 複数バリエーション の時だけ既存の終了処理。"""
+    SKU = "redrose_31ck190002"
+
+    def sync(self, status, retry_reason=None):
+        return SyncFlowTest("test_back_order_first_pass_is_deferred").run_sync(status, retry_reason=retry_reason,
+                                                                                 sku=self.SKU)
+
+    def test_first_pass_is_deferred(self):
+        calls, cur = self.sync(cr.YS_MULTI_STATUS)
+        calls.delete.assert_not_called()
+        calls.update.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_MULTI)
+        self.assertIn(cr.YS_WAIT_MULTI, cr.RETRY_MARKS_SQL)   # 後回しの再取得の対象になる
+        self.assertLessEqual(len(cr.YS_WAIT_MULTI), max(len(m) for m in cr.RETRY_MARKS if m != cr.YS_WAIT_MULTI))
+
+    def test_confirmed_on_recheck_ends_with_existing_path(self):
+        calls, _ = self.sync(cr.YS_MULTI_STATUS, retry_reason=cr.YS_WAIT_MULTI)
+        calls.delete.assert_called_once()
+        self.assertEqual(calls.delete.call_args.args[1:], (self.SKU, cr.YS_VENDOR_NAME, cr.YS_MULTI_STATUS))
+
+    def test_recheck_recovered_or_other_reason_does_not_end(self):
+        for status in ("判定不可", cr.YS_NOLT_STATUS, "納期超過", "削除"):
+            with self.subTest(status):
+                calls, _ = self.sync(status, retry_reason=cr.YS_WAIT_MULTI)
+                calls.delete.assert_not_called()
+
+    def test_multi_after_other_mark_does_not_end(self):
+        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_LT, cr.YS_WAIT_404, cr.YS_WAIT_NOLT, cr.YS_WAIT_SUSPEND):
+            with self.subTest(mark):
+                calls, _ = self.sync(cr.YS_MULTI_STATUS, retry_reason=mark)
+                calls.delete.assert_not_called()
+
+    def test_monitoring_consistency(self):
+        from apps.inventory import ops_alerts as oa
+        self.assertIn(cr.YS_MULTI_STATUS, oa.ENDED_VENDOR_STATUSES)   # 終了に失敗して残れば知らせる
+        rx = __import__("re")
+        like = lambda p, t: rx.match("^" + rx.escape(p).replace("%", ".*").replace("_", ".") + "$", t, rx.S)  # noqa: E731
+        self.assertTrue(any(like(p, "YS 複数バリエーション（再取得で確認）") for p in oa.YS_NOT_OUTAGE_CAUSES))
+        self.assertFalse(any(like(p, "YS 選択肢・SKUの再確認が必要") for p in oa.YS_NOT_OUTAGE_CAUSES))
 
 
 if __name__ == "__main__":
