@@ -46,6 +46,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from apps.common.utils import send_mail
+from apps.common.yahoo_shopping import YS_CAPPED_EXPECTED_MARK
 from apps.inventory import inventory_restart
 from apps.inventory.daily_check import (
     FETCH_ACTIVE,
@@ -387,9 +388,16 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
 
     incomplete = [r for r in rows if (r[4] or "").startswith("[YS INCOMPLETE]")]
     if incomplete:
-        details = "\n".join(f"job_id={jid} {preset} {msg}" for jid, _, _, preset, msg in incomplete)
-        log(f"[サイクル {cycle_no}] YS 取得上限: {details}")
-        send_mail("【要確認】Yahoo!ショッピングで同一価格の検索上限を超えました", details)
+        # 2026-12-19: 同一価格 1,500件超をおすすめ順で上限まで正常に読んだ想定内の部分取得（印あり）はログだけ。
+        # 印のないもの（上限までの取得が確認できない・異常な取得不足）は従来どおり初回からメールする。
+        expected = [r for r in incomplete if YS_CAPPED_EXPECTED_MARK in (r[4] or "")]
+        for jid, _, _, preset, msg in expected:
+            log(f"[サイクル {cycle_no}] YS 取得上限（想定内のためメールしない）: job_id={jid} {preset} {msg}")
+        abnormal = [r for r in incomplete if r not in expected]
+        if abnormal:
+            details = "\n".join(f"job_id={jid} {preset} {msg}" for jid, _, _, preset, msg in abnormal)
+            log(f"[サイクル {cycle_no}] YS 取得上限: {details}")
+            send_mail("【要確認】Yahoo!ショッピングで同一価格の検索上限を超えました", details)
         rows = [r for r in rows if r not in incomplete]
         if not rows:
             return

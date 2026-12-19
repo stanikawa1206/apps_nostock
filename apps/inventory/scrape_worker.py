@@ -2074,6 +2074,27 @@ class YsSplitRequired(Exception):
     """最初のページの総件数が上限を超えたため、親は保存せず子を登録する。"""
 
 
+# 同一価格で 1,500件超の範囲をおすすめ順で上限まで読み終え、重複を除いた件数が上限からこの件数以内しか減っていなければ
+# 想定内の部分取得（[YS INCOMPLETE] のまま記録し、ログ・日次集計・check_remaining への回し方は変えないが、
+# inventory_loop の都度メールは送らない）。2026-12-15〜19 の価格順の実績は 1,497〜1,500 件（1ページ分 = 30 件を許容）。
+YS_CAPPED_UNIQUE_SHORTFALL_MAX = YS_PAGE_SIZE
+YS_CAPPED_EXPECTED_MARK = ys.YS_CAPPED_EXPECTED_MARK
+
+
+class YsCappedRange(tuple):
+    """不完全な範囲 (lo, hi, 総件数)。通常のタプルと等しい。おすすめ順で上限の位置まで読み終えた範囲だけ
+    recommended_unique にその範囲で新たに見た商品数（重複除く）が入る（それ以外は None）。"""
+    recommended_unique = None
+
+
+def ys_capped_as_expected(incomplete) -> bool:
+    """不完全な範囲がすべて「同一価格をおすすめ順で上限まで正常に読んだ」ものか（想定内の部分取得）。"""
+    return bool(incomplete) and all(
+        r[0] == r[1] and getattr(r, "recommended_unique", None) is not None
+        and r.recommended_unique >= YS_RESULT_LIMIT - YS_CAPPED_UNIQUE_SHORTFALL_MAX
+        for r in incomplete)
+
+
 def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id=None, fetch=None, *, distributed=False,
                         brand_id: int = 0):
     """
@@ -2090,6 +2111,7 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
     while todo:
         lo, hi, sort = todo.pop(0)
         start, total = 1, None
+        seen_before = len(seen)
         while True:
             write_status(job_id, pages + 1)
             url = ys_category_search_url(category_id, lo, hi, start, brand_id, sort=sort)
@@ -2144,6 +2166,13 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
             start += YS_PAGE_SIZE
             if len(items) < YS_PAGE_SIZE or start > min(total, YS_RESULT_LIMIT):
                 leaves.append((lo, hi, total))
+                # おすすめ順で上限の位置まで読み終えた同一価格の範囲は、見た商品数を残す（想定内の部分取得の判定用）
+                if sort is YS_SORT_RECOMMENDED and start - 1 >= YS_RESULT_LIMIT:
+                    for i, r in enumerate(incomplete):
+                        if (r[0], r[1]) == (lo, hi):
+                            capped = YsCappedRange(r)
+                            capped.recommended_unique = len(seen) - seen_before
+                            incomplete[i] = capped
                 break
     leaf_total = sum(t for _, _, t in leaves)
     if leaf_total != root_total:
@@ -2483,7 +2512,8 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
 
     if distributed and incomplete:
         lo, hi, count = incomplete[0]
-        raise YsIncomplete(f"[YS INCOMPLETE] {lo}〜{hi}円 総件数={count} 取得={seen} 保存={len(rows)}", pages, seen)
+        mark = f" {YS_CAPPED_EXPECTED_MARK}" if ys_capped_as_expected(incomplete) else ""
+        raise YsIncomplete(f"[YS INCOMPLETE] {lo}〜{hi}円 総件数={count} 取得={seen} 保存={len(rows)}{mark}", pages, seen)
     print(f"[SCRAPE END][YS] preset={preset}", flush=True)
     return pages, seen
 

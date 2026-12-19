@@ -7,6 +7,9 @@ from datetime import date, datetime, timedelta, timezone
 
 MAX_DAYS = 7
 MAX_SKU_LENGTH = 50  # 暫定: 店IDを含む商品IDをそのままeBayのSKUに使用
+# 2026-12-19 [YS INCOMPLETE] のうち、同一価格 1,500件超をおすすめ順で上限まで正常に読んだ想定内の部分取得の印
+# （scrape_worker が error_message に付け、inventory_loop は印のあるものだけ都度メールを送らずログに残す）
+YS_CAPPED_EXPECTED_MARK = "[想定内: おすすめ順で上限まで取得]"
 
 # ===== 2026-12-16 YS の新規収集をカテゴリー×ブランドに切り替えるアカウント（mst.ebay_accounts.preset_group） =====
 # ユーザー指示: 川島・貴文・谷川③・谷川④ だけ。BUZZ 等の他のアカウントは従来のカテゴリー単位（ブランドなし）のまま。
