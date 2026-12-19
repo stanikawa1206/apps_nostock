@@ -458,7 +458,8 @@ class MultiVariationTest(Base):
             "skuId 空文字": {"individualItemList": [{"skuId": "a"}, {"skuId": " "}]},
             "skuId が文字列でない": {"individualItemList": [{"skuId": "a"}, {"skuId": 2}]},
             "SKU が dict でない": {"individualItemList": [{"skuId": "a"}, "b"]},
-            # 別ページの選択肢は axisCount（軸の数）にかかわらず終了しない（別URLの複数の実選択肢を確かめる実データが無い）
+            # 別ページの選択肢は axisCount（軸の数）・真偽値だけでは終了しない（2026-12-19: 同じストアの自分と別の
+            # 商品ページへの参照が要る。apps/tests/test_ys_link_variants.py）
             "別ページ axisCount=1": {"multipleVariations": {"axisCount": 1}, "individualItemList": []},
             "別ページ axisCount=2": {"multipleVariations": {"axisCount": 2}, "individualItemList": []},
             "別ページ＋異なる skuId 2件": {"multipleVariations": {"axisCount": 2},
@@ -524,7 +525,8 @@ class MultiVariationFlowTest(unittest.TestCase):
                 calls.delete.assert_not_called()
 
     def test_multi_after_other_mark_does_not_end(self):
-        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_LT, cr.YS_WAIT_404, cr.YS_WAIT_NOLT, cr.YS_WAIT_SUSPEND):
+        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_LT, cr.YS_WAIT_404, cr.YS_WAIT_NOLT, cr.YS_WAIT_SUSPEND,
+                     cr.YS_WAIT_LINKV):   # 2026-12-19: 別ページ選択肢の印の後の 複数バリエーション も終了しない
             with self.subTest(mark):
                 calls, _ = self.sync(cr.YS_MULTI_STATUS, retry_reason=mark)
                 calls.delete.assert_not_called()

@@ -118,8 +118,13 @@ YS_NOLT_STATUS, YS_SUSPEND_STATUS = "納期不明", "ストア休止"
 # 2026-12-18: 明確な複数バリエーション（有効で異なる skuId が2つ以上。別ページの選択肢は対象外）も同じく再取得で確認して終了
 YS_WAIT_MULTI = "retry_ys_mult"   # 列の長さが未確認のため既存の印（最長13文字）を超えない
 YS_MULTI_STATUS = "複数バリエーション"
-YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI}
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI)
+# 2026-12-19: 別ページ型のバリエーション（同じストアの別の商品ページに色違い等がある）も、自分と別の商品ページへの参照を
+# 商品データから確かめられた時だけ、同じく再取得で確認して終了（_ys_link_variants）。複数SKU とは状態・印を分ける。
+YS_WAIT_LINKV = "retry_ys_link"   # 既存の印の最長（13文字）を超えない
+YS_LINKV_STATUS = "別ページ選択肢"
+YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI,
+                       YS_LINKV_STATUS: YS_WAIT_LINKV}
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI, YS_WAIT_LINKV)
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -464,7 +469,8 @@ def _ys_variant_detail(it: dict) -> str:
     """
     variants = it.get("individualItemList")
     mv = it.get("multipleVariations")   # 別ページの選択肢（件数だけ。リストでなければ有無）
-    parts = [f"multipleVariations={len(mv) if isinstance(mv, list) else bool(mv)}",
+    parts = [f"multipleVariations={len(mv) if isinstance(mv, list) else bool(mv)}"
+             + (f"(keys={','.join(sorted(map(str, mv))[:12])})" if isinstance(mv, dict) else ""),
              f"individualItemList={'list' if isinstance(variants, list) else type(variants).__name__}"
              f"({len(variants) if isinstance(variants, list) else '-'})"]
     if isinstance(variants, list) and variants and isinstance(variants[0], dict):
@@ -485,8 +491,8 @@ def _ys_definite_multi(it: dict, reason: str) -> Optional[str]:
       - 複数SKU: individualItemList が dict だけの list で、skuId が空でない文字列・全て異なり、2件以上
         （実例: redrose_31ck190002 12/18 [YS_VARIANT] 理由=複数SKU individualItemList=list(2)）
     skuId の欠け・重複・形式不正は None（判定不可のまま。終了しない）。
-    別ページの選択肢（multipleVariations）は終了しない: axisCount は軸の数で選択肢の数とは限らず、別URLに複数の
-    実選択肢があることを確かめられる実データが無いため（従来どおり判定不可）。
+    別ページの選択肢（multipleVariations）はここでは扱わない（2026-12-19 から _ys_link_variants。axisCount は軸の数で
+    選択肢の数とは限らないため、axisCount・真偽値だけでは終了しない）。
     """
     if reason == "複数SKU":
         skus = it.get("individualItemList")
@@ -500,6 +506,75 @@ def _ys_definite_multi(it: dict, reason: str) -> Optional[str]:
             return None
         return f"複数SKU {len(ids)}件"
     return None
+
+
+# 2026-12-19: 別ページ型のバリエーション（item.multipleVariations。色違い等が同じストアの別の商品ページ）。
+# 実例: 谷川④ 138014460692 joshin_4549526303180-51-57677（2色）・138014452743 joshin_4549526415593-51-57677（5色）は
+# [YS_VARIANT] 理由=別ページの選択肢あり multipleVariations=True individualItemList=list(0) で判定不可が続いていた
+# （multipleVariations=True はログの要約で、list でない値を bool にしたもの）。公開の商品ページの色の選択欄は、自分を含む
+# 同じストアの商品ページ（https://store.shopping.yahoo.co.jp/joshin/<商品コード>.html）へのリンクだった（12/19 確認）。
+# 12/19 の実測（probe_joshin.py を2回）: multipleVariations.isDisplayMultipleVariations=true・variationItems=list(2/5)・
+# currentVariationItem.variations[0].values[*].targetVariationItemUrl が同じストアの商品ページの URL（自分を含む）。
+# multipleVariations の中の商品の参照（同じストアの商品ページの URL・パス、キー srid の商品コード）を集め、次の全部を
+# 満たす時だけ「別ページ選択肢」とする:
+#   - isDisplayMultipleVariations が true（実測どおり。ページに選択欄を表示する時だけ）
+#   - 自分の商品コードがあり、自分と別の商品コードが1つ以上ある
+#   - このページの individualItemList が空の list（実例と同じ。このページの SKU と区別できない時は扱わない）
+#   - 他のストアの商品ページへの参照・形式の壊れた参照（srid が文字列でない・空 等）・大きすぎる/深すぎる構造が無い
+# axisCount・真偽値・件数だけ、参照が自分だけ・自分が無い、は終了しない（従来どおり判定不可）。
+YS_LINKV_REASON = "別ページの選択肢あり"   # ys.variant_reason の戻り値
+YS_LINKV_URL_RE = re.compile(r"(?:https:)?//" + re.escape(YS_STORE_HOST) + r"/([^/?#\s]+)/([^/?#\s]+)\.html(?:[?#]\S*)?")
+YS_LINKV_PATH_RE = re.compile(r"/([^/?#\s]+)/([^/?#\s]+)\.html(?:[?#]\S*)?")
+YS_LINKV_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+YS_LINKV_MAX_DEPTH, YS_LINKV_MAX_NODES = 8, 5000
+
+
+def _ys_link_variants(it: dict, reason: str, seller_id: str, code: str) -> tuple[Optional[str], str]:
+    """(別ページ選択肢の説明 または None, 終了しない理由)。上のコメント参照。在庫数量は使わない。"""
+    if reason != YS_LINKV_REASON:
+        return None, f"別ページの選択肢でない（{reason}）"
+    mv = it.get("multipleVariations")
+    if not isinstance(mv, dict) or not mv:
+        return None, f"multipleVariations の形式が不正（{type(mv).__name__}）"
+    if mv.get("isDisplayMultipleVariations") is not True:
+        return None, "isDisplayMultipleVariations が true でない"
+    skus = it.get("individualItemList")
+    if not isinstance(skus, list) or skus:
+        return None, "このページの SKU 一覧が空でない・不明（複数SKUと区別できない）"
+    refs, other_stores, nodes = set(), set(), 0
+    stack = [(mv, 0, None)]
+    while stack:
+        node, depth, key = stack.pop()
+        nodes += 1
+        if nodes > YS_LINKV_MAX_NODES or depth > YS_LINKV_MAX_DEPTH:
+            return None, "multipleVariations が大きすぎる・深すぎる"
+        if key == "srid":
+            s = node.strip() if isinstance(node, str) else ""
+            if not YS_LINKV_CODE_RE.fullmatch(s):
+                return None, f"srid の形式が不正（{type(node).__name__}）"
+            refs.add(s)
+        elif isinstance(node, dict):
+            stack.extend((v, depth + 1, k) for k, v in node.items())
+        elif isinstance(node, list):
+            stack.extend((v, depth + 1, None) for v in node)
+        elif isinstance(node, str):
+            s = node.strip()
+            m = YS_LINKV_URL_RE.fullmatch(s) or YS_LINKV_PATH_RE.fullmatch(s)
+            if not m:
+                continue
+            if not YS_LINKV_CODE_RE.fullmatch(m.group(2)):
+                return None, "商品ページの参照の形式が不正"
+            if m.group(1) == seller_id:
+                refs.add(m.group(2))
+            else:
+                other_stores.add(m.group(1))
+    if other_stores:
+        return None, f"他のストアの商品ページへの参照がある（{len(other_stores)}店）"
+    if code not in refs:
+        return None, f"自分の商品ページが選択肢に無い（参照 {len(refs)}件）"
+    if len(refs) < 2:
+        return None, "自分以外の商品ページが無い"
+    return f"別ページの選択肢 {len(refs)}商品（自分を含む・同じストア {seller_id}）", ""
 
 
 def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
@@ -611,12 +686,20 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
                 # 2026-12-18: 具体的な理由をログに残す（集計の原因名は従来どおり）
                 print(f"[YS_VARIANT] {url} 理由={vr} {_ys_variant_detail(it)}", flush=True)
                 # 2026-12-18: 明確な複数バリエーションだけ 複数バリエーション（後回しの再取得でも同じ時に終了）。
-                # それ以外（別ページの選択肢・SKU一覧不明・SKU不明・在庫/配送未確定・価格不一致・skuId の欠け/重複）は
-                # 従来どおり判定不可。
+                # 2026-12-19: 別ページ型のバリエーションは、同じストアの自分と別の商品ページへの参照を確かめられた時だけ
+                # 別ページ選択肢（同じく後回しの再取得でも同じ時に終了。_ys_link_variants）。
+                # それ以外（参照を確かめられない別ページの選択肢・SKU一覧不明・SKU不明・在庫/配送未確定・価格不一致・
+                # skuId の欠け/重複）は従来どおり判定不可。
                 multi = _ys_definite_multi(it, vr)
                 if multi:
                     print(f"[YS_MULTI] {url} {multi} → {YS_MULTI_STATUS}", flush=True)
                     return YS_MULTI_STATUS, None
+                linkv, linkv_why = _ys_link_variants(it, vr, seller_id, code)
+                if linkv:
+                    print(f"[YS_LINKV] {url} {linkv} → {YS_LINKV_STATUS}", flush=True)
+                    return YS_LINKV_STATUS, None
+                if vr == YS_LINKV_REASON:
+                    print(f"[YS_LINKV] {url} 終了しない（{linkv_why}）", flush=True)
                 return _ys_hold(url, "選択肢・SKUの再確認が必要")
         return "販売中", price
     # 2026-12-16: 明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true・販売中の表示）は仕入対象外。
@@ -1281,7 +1364,7 @@ def process_status_and_sync(
         # 5. 終了系ステータス → eBay削除
         # =====================
         if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS,
-                      YS_MULTI_STATUS}:
+                      YS_MULTI_STATUS, YS_LINKV_STATUS}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)
