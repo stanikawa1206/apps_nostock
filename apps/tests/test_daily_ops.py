@@ -240,5 +240,242 @@ class SaveJobDayTest(unittest.TestCase):
         self.assertIn("[[]YS INCOMPLETE]", do.SQL_JOB_DAY)
 
 
+# ---------- 2026-12-18: 件名・要確認欄 ----------
+MS, PF = "メルカリshops", "ＰａｙＰａｙフリマ"
+# 12/10〜12/16 の価格更新失敗による終了（trx.listings 実績）
+WEEK_ENDS = [5, 7, 12, 1, 8, 3, 6]
+# 12/17 の実例: 32件（MS 貴文③ 26・MS 貴文 4・PF 川島 1・PF 谷川② 1）、うち12件は過去30日にも同じ商品が終了
+DETAIL_1217 = [(MS, "貴文③", 26, 10), (MS, "貴文", 4, 1), (PF, "川島", 1, 1), (PF, "谷川②", 1, 0)]
+
+
+def attention_ops(target_n, week=WEEK_ENDS, detail=(), covered=None, fails=None, prev_fails=None, issues=()):
+    o = make_ops({}, target=T2)
+    for d, n in zip([T2 - timedelta(days=i) for i in range(7, 0, -1)], week):
+        o["normal_ends"][d][do.PRICE_END_REASON] = n
+    o["normal_ends"][T2][do.PRICE_END_REASON] = target_n
+    o["price_end_detail"] = list(detail) if detail is not None else None
+    if covered is not None:
+        o["covered"] = covered
+    if fails:
+        o["stats"][T2]["価格更新"] = [row(MS, "失敗", n, cause=c) for c, n in fails.items()] + [row(MS, "成功", 500)]
+    if prev_fails:
+        o["stats"][T2 - timedelta(days=1)]["価格更新"] = [row(MS, "失敗", n, cause=c) for c, n in prev_fails.items()]
+    o["issues"] = list(issues)
+    return o
+
+
+def titles(o):
+    return [x[0] for x in do.attention_items(o)]
+
+
+class AttentionTest(unittest.TestCase):
+    def test_real_case_1217(self):
+        o = attention_ops(32, detail=DETAIL_1217, fails={"個別:25002": 32, "個別:25001": 2, "一時的:500": 1})
+        items = do.attention_items(o)
+        self.assertEqual([x[0] for x in items], ["価格更新失敗による終了が急増", "同じ商品の価格更新失敗による終了が繰り返し"])
+        spike = items[0][1]
+        self.assertIn("12/17 32件", spike)
+        self.assertIn("前日 6件", spike)
+        self.assertIn("直近7日平均 6.0件（7日）", spike)
+        self.assertIn("価格更新の失敗 35件のうち「個別:25002」32件", spike)
+        self.assertIn("MS 貴文③ 26件", spike)
+        self.assertIn("12件は", items[1][1])
+        self.assertTrue(items[0][2])   # 調査先がある
+        self.assertEqual(do.subject_tag(o), "【要調査 2件】価格更新失敗による終了が急増 32件 ほか｜")
+
+    def test_normal_day_is_quiet(self):
+        o = attention_ops(6, detail=[(MS, "貴文③", 5, 1), (PF, "川島", 1, 0)], fails={"個別:25002": 6})
+        self.assertEqual(do.attention_items(o), [])
+        self.assertEqual(do.subject_tag(o), "【平常】")
+        rows = do.attention_rows(o)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "調査・改修の必要なし")
+        self.assertIn("価格更新失敗による終了 6件", rows[0][1])
+        self.assertIn("同じ商品の繰り返し 1件", rows[0][1])
+
+    def test_real_case_1212_is_flagged(self):
+        # 12/12 の実績: 12件、直前7日（12/05〜12/11）は 0,8,0,3,2,5,7 で平均3.6件 → 2倍以上なので出す
+        # （2026-12-18 初回の説明「12/12 は出ない」は誤り。下の架空の週と取り違えていた）
+        items = do.attention_items(attention_ops(12, week=[0, 8, 0, 3, 2, 5, 7]))
+        self.assertEqual([x[0] for x in items], [do.SPIKE_TITLE])
+        self.assertIn("直近7日平均 3.6件（7日）", items[0][1])
+
+    def test_12_on_a_busy_week_is_not_flagged(self):
+        # 架空の週: 件数は10件以上でも7日平均（6.4件）の2倍未満なら出さない
+        self.assertEqual(titles(attention_ops(12, week=[6, 7, 8, 6, 7, 5, 6])), [])
+        # 2倍以上でも10件未満なら出さない
+        self.assertEqual(titles(attention_ops(9, week=[1, 1, 1, 1, 1, 1, 1])), [])
+
+    def test_zero(self):
+        o = attention_ops(0, week=[0] * 7, detail=[], fails=None)
+        self.assertEqual(do.attention_items(o), [])
+        self.assertEqual(do.subject_tag(o), "【平常】")
+        self.assertIn("終了 0件", do.attention_rows(o)[0][1])
+        # 平均が0でも10件以上なら急増
+        self.assertEqual(titles(attention_ops(10, week=[0] * 7)), ["価格更新失敗による終了が急増"])
+
+    def test_missing_week_falls_back_to_prev(self):
+        only_prev = lambda d: d >= T2 - timedelta(days=1)   # noqa: E731  対象日と前日だけ記録がある
+        o = attention_ops(12, week=[0, 0, 0, 0, 0, 0, 6], covered=only_prev)
+        items = do.attention_items(o)
+        self.assertEqual([x[0] for x in items], ["価格更新失敗による終了が急増"])
+        self.assertIn("前日と比較", items[0][1])
+        self.assertEqual(titles(attention_ops(12, week=[0] * 6 + [7], covered=only_prev)), [])
+
+    def test_no_comparison_uses_count_only(self):
+        only_target = lambda d: d >= T2   # noqa: E731
+        items = do.attention_items(attention_ops(10, covered=only_target))
+        self.assertIn("比較データなし", items[0][1])
+        self.assertEqual(titles(attention_ops(9, covered=only_target)), [])
+        o = attention_ops(3, covered=only_target)
+        self.assertIn("比較データなし", do.attention_rows(o)[0][1])
+
+    def test_detail_missing_is_shown_not_zero(self):
+        o = attention_ops(32, detail=None)
+        items = do.attention_items(o)
+        self.assertEqual([x[0] for x in items], ["価格更新失敗による終了が急増"])
+        self.assertIn("内訳は集計不可", items[0][1])
+        # 2026-12-18: 欠測は「一部集計不可」の行で明示する（下の MissingDataTest）
+        rows = do.attention_rows(attention_ops(3, detail=None))
+        self.assertEqual(rows[0][0], "一部集計不可（この項目は判定していない）")
+        self.assertIn("同じ商品の繰り返し（取得失敗）", rows[0][1])
+
+    def test_repeat_alone(self):
+        o = attention_ops(8, detail=[(MS, "貴文③", 8, 5)])
+        self.assertEqual(titles(o), ["同じ商品の価格更新失敗による終了が繰り返し"])
+        self.assertEqual(titles(attention_ops(8, detail=[(MS, "貴文③", 8, 4)])), [])
+
+    def test_same_cause_two_days(self):
+        o = attention_ops(3, fails={"個別:25019": 12}, prev_fails={"個別:25019": 10})
+        self.assertEqual(titles(o), ["価格更新の同じ失敗が続いている"])
+        self.assertEqual(titles(attention_ops(3, fails={"個別:25019": 12}, prev_fails={"個別:25019": 9})), [])
+        self.assertEqual(titles(attention_ops(3, fails={"個別:25019": 12}, prev_fails={"個別:25001": 12})), [])
+
+    def test_long_undetermined(self):
+        def issue(hours):
+            return {"issue_kind": "判定不可", "vendor_name": YS, "vendor_item_id": "l-co_43-1597", "account": "BUZZ",
+                    "listing_id": "820490076828", "cause": "YS 在庫品か確定できない",
+                    "first_at": datetime(2026, 12, 18, 8, 0) - timedelta(hours=hours), "last_at": None, "occurrences": 5}
+        o = attention_ops(3, issues=[issue(80)])
+        items = do.attention_items(o)
+        self.assertEqual([x[0] for x in items], ["判定不可が72時間以上続く商品"])
+        self.assertIn("YS YS 在庫品か確定できない 1件", items[0][1])
+        self.assertEqual(titles(attention_ops(3, issues=[issue(30)])), [])
+
+    def test_existing_alerts_are_counted_in_subject(self):
+        o = attention_ops(3)
+        o["heartbeat"] = o["now"] - timedelta(hours=2)
+        self.assertEqual(do.attention_items(o), [])
+        tag = do.subject_tag(o)
+        self.assertTrue(tag.startswith("【要調査 1件】監視（inventory_monitor）の最終実行が古い"), tag)
+        self.assertTrue(tag.endswith("｜"), tag)
+        self.assertNotIn("ほか", tag)
+        rows = do.attention_rows(o)
+        self.assertEqual(rows[0][0], "全体の状態に【重大】【要確認】あり")
+
+    def test_ops_missing(self):
+        self.assertEqual(do.subject_tag(None), "【集計不可】")
+
+
+class MissingDataTest(unittest.TestCase):
+    """一部の集計が欠測の時に【平常】・調査不要としない（2026-12-18）。0件の正常・キーの無い旧データとは区別する。"""
+
+    def labels(self, o):
+        return [r[0] for r in do.attention_rows(o)]
+
+    def test_detail_failed_without_alerts_is_not_normal(self):
+        o = attention_ops(3, detail=None)
+        self.assertEqual(do.missing_parts(o), ["価格更新失敗による終了のアカウント別内訳・同じ商品の繰り返し（取得失敗）"])
+        self.assertEqual(do.subject_tag(o), "【一部集計不可】")
+        self.assertEqual(self.labels(o), ["一部集計不可（この項目は判定していない）", "要調査なし（集計できた範囲）"])
+        self.assertNotIn("調査・改修の必要なし", str(do.attention_rows(o)))
+        self.assertNotIn("同じ商品の繰り返し 0件", str(do.attention_rows(o)))
+
+    def test_detail_failed_with_spike_shows_both(self):
+        o = attention_ops(32, detail=None)
+        self.assertEqual(do.subject_tag(o), "【要調査 1件・一部集計不可】価格更新失敗による終了が急増 32件｜")
+        self.assertEqual(self.labels(o), [do.SPIKE_TITLE, "一部集計不可（この項目は判定していない）"])
+
+    def test_detail_failed_with_existing_alert_shows_both(self):
+        o = attention_ops(3, detail=None)
+        o["heartbeat"] = o["now"] - timedelta(hours=2)
+        self.assertTrue(do.subject_tag(o).startswith("【要調査 1件・一部集計不可】監視"), do.subject_tag(o))
+        self.assertEqual(self.labels(o), ["全体の状態に【重大】【要確認】あり", "一部集計不可（この項目は判定していない）"])
+
+    def test_target_day_not_covered(self):
+        before_target = lambda d: d < T2   # noqa: E731  対象日だけ記録が無い
+        o = attention_ops(3, detail=[], covered=before_target)
+        self.assertEqual(len(do.missing_parts(o)), 1)
+        self.assertIn("12/17 の在庫チェック・価格更新の実績（記録なし）", do.missing_parts(o)[0])
+        self.assertEqual(do.subject_tag(o), "【一部集計不可】")
+        # 終了件数（trx.listings）は対象日の記録と関係なく判定する: 急増なら要調査も出す
+        o = attention_ops(32, detail=[], covered=before_target)
+        self.assertEqual(do.subject_tag(o), "【要調査 1件・一部集計不可】価格更新失敗による終了が急増 32件｜")
+
+    def test_zero_is_normal(self):
+        o = attention_ops(0, week=[0] * 7, detail=[])
+        self.assertEqual(do.missing_parts(o), [])
+        self.assertEqual(do.subject_tag(o), "【平常】")
+        self.assertIn("同じ商品の繰り返し 0件", do.attention_rows(o)[0][1])
+
+    def test_legacy_ops_without_key_is_not_missing(self):
+        o = attention_ops(3)
+        del o["price_end_detail"]
+        self.assertEqual(do.missing_parts(o), [])
+        self.assertEqual(do.subject_tag(o), "【平常】")
+        rows = do.attention_rows(o)
+        self.assertEqual([r[0] for r in rows], ["調査・改修の必要なし"])
+        self.assertNotIn("同じ商品の繰り返し", rows[0][1])
+        # 旧データでも急増の根拠に「集計不可」は付けない
+        o = attention_ops(32)
+        del o["price_end_detail"]
+        self.assertNotIn("集計不可", do.attention_items(o)[0][1])
+        self.assertEqual(do.subject_tag(o), "【要調査 1件】価格更新失敗による終了が急増 32件｜")
+
+
+class FetchOpsDetailTest(unittest.TestCase):
+    def run_fetch(self, detail_error=False):
+        import tempfile
+        from pathlib import Path
+
+        def execute(sql, *params):
+            res = mock.MagicMock()
+            if sql == do.SQL_STATS_FIRST:
+                res.fetchone.return_value = (datetime(2026, 11, 1),)
+            elif sql == do.SQL_PRICE_PENDING:
+                res.fetchone.return_value = (0,)
+            elif sql == do.SQL_PRICE_END_DETAIL:
+                if detail_error:
+                    raise RuntimeError("timeout")
+                res.fetchall.return_value = [(MS, "貴文③", 26, 10)]
+            else:
+                res.fetchall.return_value = []
+            return res
+        cur = mock.MagicMock()
+        cur.execute.side_effect = execute
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cur
+        with tempfile.TemporaryDirectory() as tmp:
+            return do.fetch_ops(conn, T2, 7, Path(tmp), datetime(2026, 12, 18, 8, 0)), conn
+
+    def test_detail(self):
+        o, _ = self.run_fetch()
+        self.assertEqual(o["price_end_detail"], [(MS, "貴文③", 26, 10)])
+        self.assertIsNone(o["price_end_detail_error"])
+
+    def test_detail_error_is_missing_not_zero(self):
+        o, conn = self.run_fetch(detail_error=True)
+        self.assertIsNone(o["price_end_detail"])
+        self.assertEqual(o["price_end_detail_error"], "RuntimeError: timeout")
+        self.assertIn("取得失敗 RuntimeError: timeout", do.missing_parts(o)[0])
+        self.assertTrue(do.subject_tag(o).startswith("【一部集計不可】") or "一部集計不可" in do.subject_tag(o))
+        conn.rollback.assert_called_once()
+        self.assertEqual(o["price_pending"], 0)   # 他の実績は取れている
+
+    def test_sql_shape(self):
+        self.assertIn("DATEADD(day, -30", do.SQL_PRICE_END_DETAIL)
+        self.assertIn("p.vendor_item_id = l.vendor_item_id", do.SQL_PRICE_END_DETAIL)
+
+
 if __name__ == "__main__":
     unittest.main()

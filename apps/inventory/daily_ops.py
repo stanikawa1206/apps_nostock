@@ -20,6 +20,10 @@ daily_ops.py — 毎朝8:00の在庫管理 日次実績メール（inventory_dai
     （以前は親も「成功」に数えていた。12/16 は成功 4,732 のうち 2,355 が親）。同一価格で上限を超えて全件を取れなかった
     ジョブ（error_message が [YS INCOMPLETE]）は「失敗」でなく「上限未完了」として数える。
     JOB_SPLIT_SINCE より前に保存した日の行は親を成功に・上限未完了を失敗に含むため、YS の前日・7日平均の比較に使わない。
+
+2026-12-18: 件名の先頭（subject_tag: 【要調査 N件】／【平常】／【集計不可】、一部欠測は【一部集計不可】・
+  【要調査 N件・一部集計不可】）とメール冒頭の要確認欄（attention_rows。欠測は missing_parts で明示）。
+  12/17 は価格更新失敗による終了が32件（前日6件・7日平均6.0件）で、全文を読まないと気付けなかった。
 """
 from __future__ import annotations
 
@@ -92,6 +96,22 @@ SELECT issue_kind, vendor_name, vendor_item_id, account, listing_id, cause, firs
 SQL_PRICE_PENDING = """
 SELECT COUNT(*) FROM trx.listings WHERE is_deleted = 0 AND error_message LIKE N'価格更新失敗(再試行待ち)%'
 """
+# 2026-12-18: 対象日の価格更新失敗による終了の、仕入先・アカウント別の件数と「同じアカウント・同じ仕入先商品が
+# 過去30日にも価格更新失敗で終了していた」件数（再出品 → 同じエラー → 終了 の繰り返しの目安）
+SQL_PRICE_END_DETAIL = """
+WITH e AS (
+    SELECT l.vendor_name, l.account,
+           CASE WHEN EXISTS (
+               SELECT 1 FROM trx.listings p
+                WHERE p.account = l.account AND p.vendor_item_id = l.vendor_item_id AND p.listing_id <> l.listing_id
+                  AND p.delete_reason LIKE N'価格更新失敗' AND p.deleted_at < l.deleted_at
+                  AND p.deleted_at >= DATEADD(day, -30, l.deleted_at)
+           ) THEN 1 ELSE 0 END AS repeated
+      FROM trx.listings l
+     WHERE l.deleted_at >= ? AND l.deleted_at < ? AND l.delete_reason LIKE N'価格更新失敗'
+)
+SELECT vendor_name, account, COUNT(*), SUM(repeated) FROM e GROUP BY vendor_name, account
+"""
 SQL_NORMAL_ENDS = """
 SELECT CAST(deleted_at AS date), delete_reason, COUNT(*)
   FROM trx.listings
@@ -137,6 +157,17 @@ def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) 
     price_pending = cur.execute(SQL_PRICE_PENDING).fetchone()[0]
     ends = cur.execute(SQL_NORMAL_ENDS, _dt(start), _dt(target + timedelta(days=1))).fetchall()
     conn.commit()
+    # 2026-12-18: 要確認欄の内訳。取れなくても他の実績は出す（None = 欠測と表示）
+    try:
+        detail = cur.execute(SQL_PRICE_END_DETAIL, _dt(target), _dt(target + timedelta(days=1))).fetchall()
+        price_end_detail = [(vn, acc, int(n or 0), int(rep or 0)) for vn, acc, n, rep in detail]
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        price_end_detail = None
+        price_end_detail_error = f"{type(e).__name__}: {e}"[:120]   # 要確認欄の欠測の行に出す（ログには残らないため）
+    else:
+        price_end_detail_error = None
 
     # stats[day][kind] = list of rows
     stats = defaultdict(lambda: defaultdict(list))
@@ -163,6 +194,7 @@ def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) 
     return {"target": target, "days": days,
             "stats": stats, "covered": covered, "issues": issues, "price_pending": price_pending,
             "normal_ends": normal_ends, "outages": outages, "heartbeat": heartbeat, "now": now,
+            "price_end_detail": price_end_detail, "price_end_detail_error": price_end_detail_error,
             # 検索ジョブを旧集計（分割した親を成功に・上限未完了を失敗に含む）で保存した日
             "job_old_days": {d for d in days if d < JOB_SPLIT_SINCE}}
 
@@ -271,6 +303,166 @@ def summary_lines(ops) -> list:
     return lines
 
 
+# ---------- 要確認欄・件名（2026-12-18） ----------
+# 毎朝のメールの件名と冒頭だけで、調査・改修が要るかを判断できるようにする。通常の日に出ないよう、件数と比較の
+# 両方で絞る。比較に使う日は記録がある日（covered）だけ。7日のうち比較できる日が少なければ前日と比べ、前日も
+# 無ければ件数だけで判断する（その旨を表示）。
+PRICE_END_REASON = "価格更新失敗"
+SPIKE_MIN = 10              # 価格更新失敗による終了がこの件数以上で
+SPIKE_RATIO = 2.0           # 比較（7日平均・前日）のこの倍以上なら急増
+SPIKE_MIN_BASE_DAYS = 3     # 7日平均に必要な比較できる日数（足りなければ前日と比べる）
+REPEAT_MIN = 5              # 同じ商品の価格更新失敗による終了の繰り返しがこの件数以上
+SAME_CAUSE_MIN = 10         # 価格更新の失敗の同じ原因が対象日・前日ともこの件数以上
+LONG_UNRESOLVED_HOURS = 72  # 判定不可がこの時間以上続く商品（判定の改修が要る兆候）
+ALERT_MARKS = ("【重大】", "【要確認】")
+SPIKE_TITLE = "価格更新失敗による終了が急増"
+
+
+def _price_end_spike(ops):
+    """(急増か, 対象日の件数, 比較の説明)。"""
+    t, ne, covered = ops["target"], ops["normal_ends"], ops["covered"]
+    prev = t - timedelta(days=1)
+    n = ne[t].get(PRICE_END_REASON, 0)
+    base_days = [d for d in ops["days"] if d != t and covered(d)]
+    prev_txt = f"前日 {ne[prev].get(PRICE_END_REASON, 0)}件" if covered(prev) else f"前日 {NA}"
+    if len(base_days) >= SPIKE_MIN_BASE_DAYS:
+        base = sum(ne[d].get(PRICE_END_REASON, 0) for d in base_days) / len(base_days)
+        cmp_txt = f"{prev_txt}・直近7日平均 {base:.1f}件（{len(base_days)}日）"
+    elif covered(prev):
+        base = ne[prev].get(PRICE_END_REASON, 0)
+        cmp_txt = f"{prev_txt}（7日平均は比較できる日が {len(base_days)}日のため前日と比較）"
+    else:
+        base = None
+        cmp_txt = "比較データなし（件数だけで判断）"
+    spike = n >= SPIKE_MIN and (base is None or n >= SPIKE_RATIO * base)
+    return spike, n, cmp_txt
+
+
+def attention_items(ops) -> list:
+    """
+    調査・改修の要否の判断材料 [(区分, 根拠, 調査先)]。通常は空。
+    既存の「0. 全体の状態」の【重大】【要確認】はここに重ねて出さない（件名の件数には数える）。
+    """
+    t, covered = ops["target"], ops["covered"]
+    prev = t - timedelta(days=1)
+    items = []
+    detail = ops.get("price_end_detail")
+    causes_t = ok_fail(ops["stats"][t]["価格更新"])[1] if covered(t) else {}
+    fail_t = sum(causes_t.values())
+
+    # 1. 価格更新失敗による終了の急増
+    spike, n, cmp_txt = _price_end_spike(ops)
+    if spike:
+        parts = [f"{t:%m/%d} {n}件（{cmp_txt}）"]
+        if causes_t:
+            c, k = max(causes_t.items(), key=lambda x: x[1])
+            parts.append(f"価格更新の失敗 {fail_t}件のうち「{c}」{k}件")
+        if detail:
+            top = sorted(detail, key=lambda x: -x[2])[:3]
+            parts.append("内訳 " + "・".join(f"{SHORT.get(vn, vn)} {acc} {k}件" for vn, acc, k, _ in top))
+        elif detail is None and "price_end_detail" in ops:
+            parts.append(f"アカウント別の内訳は{NA}")
+        items.append((SPIKE_TITLE, "。".join(parts),
+                      "trx.listings（delete_reason=価格更新失敗 の error_message・相手の出品ID）、ログの [PRICE_FAIL_ENDED]"))
+
+    # 2. 同じ商品が 再出品 → 価格更新失敗 → 終了 を繰り返している
+    if detail:
+        rep = sum(x[3] for x in detail)
+        if rep >= REPEAT_MIN:
+            top = sorted((x for x in detail if x[3]), key=lambda x: -x[3])[:3]
+            items.append(("同じ商品の価格更新失敗による終了が繰り返し",
+                          f"{t:%m/%d} の終了 {n}件のうち {rep}件は、同じアカウント・同じ仕入先商品が過去30日にも"
+                          f"価格更新失敗で終了（" + "・".join(f"{SHORT.get(vn, vn)} {acc} {r}件" for vn, acc, _, r in top)
+                          + "）。再出品しても価格更新失敗（重複出品・販売上限）で終わる疑い",
+                          "出品時の重複の確認（publish_ebay）と、25002 の error_message にある既存の出品"))
+
+    # 3. 価格更新の失敗が同じ原因で続く（急増として出していない時だけ）
+    if not spike and covered(t) and covered(prev):
+        causes_p = ok_fail(ops["stats"][prev]["価格更新"])[1]
+        for c, k in sorted(causes_t.items(), key=lambda x: -x[1]):
+            if k >= SAME_CAUSE_MIN and causes_p.get(c, 0) >= SAME_CAUSE_MIN:
+                items.append(("価格更新の同じ失敗が続いている",
+                              f"「{c}」{t:%m/%d} {k}件・前日 {causes_p[c]}件（価格更新の失敗 {fail_t}件中）",
+                              "価格更新のログ・trx.listings の error_message"))
+
+    # 4. 判定不可が長く続く商品（判定できない状態が解消していない）
+    now = ops["now"]
+    long_und = [i for i in ops["issues"] if i["issue_kind"] == "判定不可"
+                and now - i["first_at"] >= timedelta(hours=LONG_UNRESOLVED_HOURS)]
+    if long_und:
+        by_cause = defaultdict(int)
+        for i in long_und:
+            by_cause[(SHORT.get(i["vendor_name"], i["vendor_name"]), (i["cause"] or "不明")[:40])] += 1
+        top = sorted(by_cause.items(), key=lambda x: -x[1])[:3]
+        items.append((f"判定不可が{LONG_UNRESOLVED_HOURS}時間以上続く商品",
+                      f"{len(long_und)}件（" + "・".join(f"{v} {c} {k}件" for (v, c), k in top) + "）",
+                      "check_remaining のログ（[YS_STOCK] [STATUS] [RETRY_RESULT]）と判定の条件"))
+    return items
+
+
+def missing_parts(ops) -> list:
+    """
+    要確認の判定に使えなかった（欠測の）項目 [説明]。欠測があれば【平常】・調査不要とは言わない（2026-12-18）。
+      - price_end_detail が None（キーがあって値が None = 内訳の取得に失敗）。[] は0件の正常、
+        キーが無い（この機能より前に作った ops）は欠測にしない
+      - 対象日の在庫チェック・価格更新の実績が集計不可（covered でない）: 価格更新の失敗の原因・同じ失敗の継続を判定できない
+    """
+    out = []
+    if "price_end_detail" in ops and ops["price_end_detail"] is None:
+        err = ops.get("price_end_detail_error")
+        out.append("価格更新失敗による終了のアカウント別内訳・同じ商品の繰り返し（取得失敗"
+                   + (f" {err}" if err else "") + "）")
+    if not ops["covered"](ops["target"]):
+        out.append(f"{ops['target']:%m/%d} の在庫チェック・価格更新の実績（記録なし）: 価格更新の失敗の原因・同じ失敗の継続")
+    return out
+
+
+def subject_tag(ops) -> str:
+    """
+    件名の先頭。全体を集計できなければ【集計不可】。要確認があれば件数と最初の1件の見出し（急増は件数も）。
+    一部が欠測なら【一部集計不可】を付ける（要確認があれば両方。欠測だけなら【平常】にしない）。
+    例: 【要調査 2件】価格更新失敗による終了が急増 32件 ほか｜
+        【要調査 1件・一部集計不可】価格更新失敗による終了が急増 32件｜
+        【一部集計不可】
+    """
+    if ops is None:
+        return f"【{NA}】"
+    items = attention_items(ops)
+    marks = [s for s in summary_lines(ops) if s.startswith(ALERT_MARKS)]
+    missing = missing_parts(ops)
+    n = len(items) + len(marks)
+    if not n:
+        return "【一部集計不可】" if missing else "【平常】"
+    if items:
+        head = items[0][0]
+        if head == SPIKE_TITLE:
+            head += f" {_price_end_spike(ops)[1]}件"
+    else:
+        head = marks[0].split("】", 1)[1][:30]
+    return f"【要調査 {n}件{'・一部集計不可' if missing else ''}】{head}{' ほか' if n > 1 else ''}｜"
+
+
+def attention_rows(ops) -> list:
+    """メールの冒頭の要確認欄の行 [区分, 根拠, 調査先]。欠測は要確認と並べて必ず出す。"""
+    rows = [list(x) for x in attention_items(ops)]
+    marks = [s for s in summary_lines(ops) if s.startswith(ALERT_MARKS)]
+    if marks:
+        rows.append(["全体の状態に【重大】【要確認】あり", f"{len(marks)}件: " + " / ".join(marks)[:300],
+                     "下の「0. 全体の状態」"])
+    missing = missing_parts(ops)
+    if missing:
+        rows.append(["一部集計不可（この項目は判定していない）", " / ".join(missing),
+                     "trx.listings（内訳の照会 SQL_PRICE_END_DETAIL）・trx.inventory_ops_stats"])
+    if not rows or (missing and len(rows) == 1):
+        _, n, cmp_txt = _price_end_spike(ops)
+        detail = ops.get("price_end_detail")
+        rep = "" if detail is None else f"同じ商品の繰り返し {sum(x[3] for x in detail)}件。"
+        rows.append(["要調査なし（集計できた範囲）" if missing else "調査・改修の必要なし",
+                     f"価格更新失敗による終了 {n}件（{cmp_txt}）。{rep}"
+                     f"判定不可が{LONG_UNRESOLVED_HOURS}時間以上続く商品なし", "-"])
+    return rows
+
+
 def sections(ops) -> list:
     """[(見出し, 注記, 見出し行, 行)]"""
     t = ops["target"]
@@ -308,7 +500,7 @@ def sections(ops) -> list:
                      f"{tot['avg']:,.0f}" if tot["avg_n"] else NA])
         out.append(("在庫チェック（仕入先別）",
                     "件数は判定した延べ件数（同じ商品を1日に複数回確認すれば回数分）。成功率 = 判定不可・例外以外の割合。"
-                    "納期超過・オークション等 = YS の長納期・取り寄せ・予約（出品終了）、メルカリのオークションなど。"
+                    "納期超過・オークション等 = YS の長納期・取り寄せ・受注生産・予約（出品終了）、メルカリのオークションなど。"
                     "retry回復 = retry のあと判定できた件数、retry未解決 = retry しても判定不可・例外だった件数。",
                     ["仕入先", "件数", "販売中", "売り切れ", "削除", "納期超過・オークション等", "判定不可・例外", "成功率",
                      "retry回復", "retry未解決", "前日の件数", "7日平均"], rows))

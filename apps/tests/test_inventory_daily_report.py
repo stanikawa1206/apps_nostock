@@ -5,14 +5,55 @@
 実行: python -m unittest apps.tests.test_inventory_daily_report -v
 """
 
+import importlib
 import json
+import sys
 import tempfile
+import types
 import unittest
 from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
 
-from apps.inventory import inventory_daily_report as rep
+
+def _import_report():
+    """inventory_daily_report を import する。import 時だけ外部依存を差し替える（2026-12-19）。
+
+    apps.common.utils（requests / pyodbc / bs4 / .env）と apps.inventory.inventory_loop（psutil 等）は
+    import するだけで外部ライブラリ・設定を読むため、DB・メール・ログ・状態を使わないこのテストでは
+    スタブにする。本体が使う4つ（get_sql_server_connection / send_mail / LOOP_LOG_PATH / read_status）は
+    MainTest で個別に patch しており、スタブが呼ばれたら失敗にする（DB 接続・メール送信をしない保証）。
+    差し替えは import の間だけで、他のテストが使う本物のモジュールは元に戻す。
+    """
+    name = "apps.inventory.inventory_daily_report"
+    if name in sys.modules:
+        return sys.modules[name]
+
+    def _forbidden(what):
+        def _call(*args, **kwargs):
+            raise AssertionError(f"テストで {what} を呼んではいけない（patch 漏れ）")
+        return _call
+
+    utils = types.ModuleType("apps.common.utils")
+    utils.get_sql_server_connection = _forbidden("get_sql_server_connection")
+    utils.send_mail = _forbidden("send_mail")
+    loop = types.ModuleType("apps.inventory.inventory_loop")
+    loop.LOG_PATH = Path(tempfile.gettempdir()) / "nostock_test_no_such_inventory_loop.log"
+    loop.read_status = _forbidden("read_status")
+    stubs = {"apps.common.utils": utils, "apps.inventory.inventory_loop": loop}
+    saved = {k: sys.modules[k] for k in stubs if k in sys.modules}
+    sys.modules.update(stubs)
+    try:
+        return importlib.import_module(name)
+    finally:
+        for k in stubs:
+            if k in saved:
+                sys.modules[k] = saved[k]
+            else:
+                sys.modules.pop(k, None)
+
+
+rep = _import_report()
 
 # 1起動目は簡易 fetch_sold の途中で再起動（数えない）。2起動目は日付をまたいでサイクル1が完了し、サイクル2の途中。
 LOG = """\
@@ -132,6 +173,48 @@ class BuildReportTest(unittest.TestCase):
         report = self.build(date(2026, 10, 29), status={"state": "stopped"})
         _, text, _ = rep.render(report, sample=False)
         self.assertIn("在庫管理は稼働していません（stopped）", text)
+
+    # ---------- 2026-12-18: 件名と冒頭の要確認欄（送信はしない） ----------
+    def render_with_ops(self, ops, sample=False):
+        report = self.build(date(2026, 10, 29))
+        report["ops"], report["ops_error"] = ops, None
+        return rep.render(report, sample=sample)
+
+    def test_attention_real_case_in_subject_and_top(self):
+        from apps.tests.test_daily_ops import DETAIL_1217, attention_ops
+        ops = attention_ops(32, detail=DETAIL_1217, fails={"個別:25002": 32, "個別:25001": 3})
+        title, text, body_html = self.render_with_ops(ops)
+        self.assertTrue(title.startswith("【要調査 2件】価格更新失敗による終了が急増 32件 ほか｜在庫管理 日次実績 2026/10/29"),
+                        title)
+        top = text.split("■ 0. 全体の状態")[0]
+        self.assertIn("■ 要確認（調査・改修の要否）", top)
+        self.assertIn("価格更新失敗による終了が急増", top)
+        self.assertIn("同じ商品の価格更新失敗による終了が繰り返し", top)
+        self.assertIn("要確認（調査・改修の要否）", body_html)
+        self.assertIn("■ 0. 全体の状態", text)   # 既存の欄はそのまま
+        title, _, _ = self.render_with_ops(ops, sample=True)
+        self.assertTrue(title.startswith("【サンプル】【要調査 2件】"), title)
+
+    def test_attention_normal_day(self):
+        from apps.tests.test_daily_ops import attention_ops
+        title, text, _ = self.render_with_ops(attention_ops(6))
+        self.assertTrue(title.startswith("【平常】"), title)
+        self.assertIn("調査・改修の必要なし", text.split("■ 0. 全体の状態")[0])
+
+    def test_attention_partial_missing_is_not_normal(self):
+        from apps.tests.test_daily_ops import attention_ops
+        title, text, _ = self.render_with_ops(attention_ops(3, detail=None))
+        self.assertTrue(title.startswith("【一部集計不可】在庫管理 日次実績"), title)
+        top = text.split("■ 0. 全体の状態")[0]
+        self.assertIn("一部集計不可（この項目は判定していない）", top)
+        self.assertNotIn("調査・改修の必要なし", top)
+        title, _, _ = self.render_with_ops(attention_ops(32, detail=None))
+        self.assertTrue(title.startswith("【要調査 1件・一部集計不可】価格更新失敗による終了が急増 32件｜"), title)
+
+    def test_attention_ops_missing(self):
+        title, text, _ = rep.render(self.build(date(2026, 10, 29)), sample=False)
+        self.assertTrue(title.startswith("【集計不可】"), title)
+        self.assertIn("実績を集計できませんでした", text.split("■ 0. 全体の状態")[0])
 
 
 class ProgressTest(unittest.TestCase):

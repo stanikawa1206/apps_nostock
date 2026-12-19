@@ -297,8 +297,18 @@ def render(report, sample: bool):
 
     tgt = pr["target"]
 
-    # 0. 全体の状態（2026-11-19 追加。重大な未解決問題を先に。集計は apps/inventory/daily_ops.py）
     ops = report.get("ops")
+    # 要確認欄（2026-12-18 追加）。全文を読まなくても調査・改修の要否が分かるよう、根拠と調査先を最初に出す
+    section("要確認（調査・改修の要否）",
+            "価格更新失敗による終了の急増（10件以上かつ直近7日平均の2倍以上。比較できない時は前日・件数のみ）、"
+            "同じ商品の繰り返し、同じ失敗の継続、判定不可の長期化を確認。個別の通知・障害の通知は従来どおり。")
+    if ops is None:
+        add_table(["区分", "根拠", "調査先"], [["集計不可", f"実績を集計できませんでした（{report.get('ops_error')}）",
+                                               "logs/inventory_daily_report.log"]])
+    else:
+        add_table(["区分", "根拠", "調査先"], daily_ops.attention_rows(ops))
+
+    # 0. 全体の状態（2026-11-19 追加。重大な未解決問題を先に。集計は apps/inventory/daily_ops.py）
     section("0. 全体の状態")
     if ops is None:
         add_table(["項目", "内容"], [["在庫チェック・価格更新・出品終了の実績", f"{daily_ops.NA}（{report.get('ops_error')}）"]])
@@ -412,6 +422,8 @@ def render(report, sample: bool):
             add_table(headers, rows_)
 
     title = f"在庫管理 日次実績 {t:%Y/%m/%d}（{'月火水木金土日'[t.weekday()]}）"
+    # 2026-12-18: 件名の先頭で調査の要否（【要調査 N件】【平常】【集計不可】）が分かるようにする
+    title = daily_ops.subject_tag(ops) + title
     if sample:
         title = "【サンプル】" + title
     footer = ("集計元: logs/inventory_loop.log・logs/inventory_loop_status.json・trx.scrape_job・trx.listings・"
