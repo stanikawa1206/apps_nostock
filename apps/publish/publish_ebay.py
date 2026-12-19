@@ -1567,6 +1567,9 @@ YS_CONDITION_TEXT = {
 YS_KINDAL_ITEM_RANKS = {"新古品・タグ付きや未使用に近いUSED品": 2}
 YS_IMAGE_MIN_PX = 500
 YS_MENS_GENRE_ID = 2495       # Yahoo!ショッピングのジャンル「メンズファッション」
+# メンズ腕時計（1647）は メンズファッション の下ではなく 13457 > 2496 > 5192 > 1647（2026-12-17 の出品ログで実測）。
+YS_MENS_WATCH_GENRE_ID = 1647
+EBAY_WRISTWATCH_CATEGORY_ID = "31387"
 _ys_last_access = 0.0
 
 
@@ -1793,7 +1796,7 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
     }
 
 
-def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Optional[Tuple[str, str]]:
+def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str], category_id_ebay=None) -> Optional[Tuple[str, str]]:
     """YS の出品前の確認（在庫取得と同じ基準）。出品しないなら (出品状況, 詳細)。"""
     cond = rec.get("item_condition_id")
     if cond is not None and cond > YS_CONDITION_OK_MAX:
@@ -1807,8 +1810,11 @@ def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str]) -> Opti
         return "保留(納期不明)", f"商品詳細: {rec.get('shipping_days') or '配送表示なし'}（到着日未確定）"
     if days > YS_LEAD_DAYS_MAX:
         return "配送条件NG", f"到着見込{days}日（{YS_LEAD_DAYS_MAX}日以内だけ）: {rec.get('shipping_days')}"
-    if (department or "") == "Men" and YS_MENS_GENRE_ID not in (rec.get("ys_genre_ids") or []):
-        return "NG(カテゴリー不一致)", f"メンズのプリセットだがジャンルがメンズファッションでない: {rec.get('ys_genre_ids')}"
+    if department == "Men":
+        genres = rec.get("ys_genre_ids") or []
+        mens_watch = str(category_id_ebay) == EBAY_WRISTWATCH_CATEGORY_ID and YS_MENS_WATCH_GENRE_ID in genres
+        if YS_MENS_GENRE_ID not in genres and not mens_watch:
+            return "NG(カテゴリー不一致)", f"メンズのプリセットとジャンルが一致しない: {rec.get('ys_genre_ids')}"
     return None
 
 
@@ -2031,7 +2037,7 @@ def heavy_check_detail(
             rec["item_condition_id"] = item_condition_id
         print(f"[YS_CONDITION] sku={sku} candidate={item_condition_id} "
               f"detail={rec.get('ys_used_condition')!r} final={rec.get('item_condition_id')}", flush=True)
-        ys_ng = ys_listing_ng_reason(rec, department)
+        ys_ng = ys_listing_ng_reason(rec, department, category_id_ebay)
         if not ys_ng and not default_brand_en:
             ys_brand, ys_why = ys_resolve_brand(conn, rec)
             if ys_brand:

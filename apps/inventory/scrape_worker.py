@@ -1726,6 +1726,7 @@ YS_WEB_INTERVAL_SEC = 3.5    # 公開 Web へのアクセスは3秒以上あけ�
 YS_PAGE_SIZE = 30            # ストア内検索の1ページの件数
 YS_RESULT_LIMIT = 1500       # ストア内検索は50ページ（1,500件）まで（51ページ目以降は50ページ目と同じ内容が返る）
 YS_SORT_PRICE_ASC = "2"      # 並び順を固定（ページをまたいだ重複・漏れを防ぐ）
+YS_SORT_RECOMMENDED = None   # X を付けない一覧＝おすすめ順（1円の範囲で1,500件超のときだけ。2026-12-17 公開ページで確認）
 YS_LEAD_DAYS_MAX = ys.MAX_DAYS
 # 一覧の labels → item_condition_id（メルカリの 1〜6 と同じ意味。2026-12-05 に商品ページの usedCondition と13件一致）。
 # hasUsed0・中古の印なしは一覧で状態を確定しない（商品ページの usedCondition で照合する）。
@@ -1990,10 +1991,14 @@ _YS_INVOICE_RE = re.compile(r"T\d{13}")
 YS_SHOP_OK, YS_SHOP_NG, YS_SHOP_HOLD = "OK", "対象外", "保留"
 
 
-def ys_category_search_url(category_id: int, min_price: int, max_price: int, start: int, brand_id: int = 0) -> str:
+def ys_category_search_url(category_id: int, min_price: int, max_price: int, start: int, brand_id: int = 0,
+                           sort=YS_SORT_PRICE_ASC) -> str:
     # brand_id > 0 はブランドで絞った一覧（2026-12-16 川島・貴文・谷川③・谷川④ のカテゴリー×ブランドの preset。
     # brand_id は Yahoo!ショッピングのブランドID）。0 は従来のカテゴリー一覧。価格・並び順・ページの指定は同じ。
-    q = {"pf": min_price, "pt": max_price, "X": YS_SORT_PRICE_ASC}
+    # sort=YS_SORT_RECOMMENDED（None）は X を付けない（おすすめ順）。既定は従来どおり価格の安い順（X=2）。
+    q = {"pf": min_price, "pt": max_price}
+    if sort is not None:
+        q["X"] = sort
     if start > 1:
         q["b"] = start
     return ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
@@ -2073,20 +2078,21 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
                         brand_id: int = 0):
     """
     モール全体のカテゴリー一覧を全ページ読む（DB には書かない）。1つの価格範囲の総件数が上限（1,500件）を超えたら
-    価格を [lo, mid]・[mid+1, hi] に分けて読み直す。1円の範囲でも超えるときは上限まで読み、その範囲を不完全として返す
-    （全件を取れたとは扱わない）。
+    価格を [lo, mid]・[mid+1, hi] に分けて読み直す（分ける範囲の1ページ目の商品は使わず、子の範囲で読み直す）。
+    1円の範囲でも超えるときは、価格順の1ページ目の商品は使わず、同じカテゴリー・ブランド・価格のおすすめ順（X なし）で
+    先頭から上限まで読み、その範囲を不完全として返す（全件を取れたとは扱わない。2026-12-17）。
     戻り値: (読んだページ数, 最初の範囲の総件数, {itemId: (商品, ページ番号)}, 読んだ範囲 [(lo, hi, 総件数)], 不完全な範囲)
     """
     fetch = fetch or (lambda url: ys_get(url).text)
     seen: Dict[str, Tuple[dict, int]] = {}
     pages, root_total, leaves, incomplete = 0, None, [], []
-    todo = [(int(min_price), int(max_price))]
+    todo = [(int(min_price), int(max_price), YS_SORT_PRICE_ASC)]
     while todo:
-        lo, hi = todo.pop(0)
+        lo, hi, sort = todo.pop(0)
         start, total = 1, None
         while True:
             write_status(job_id, pages + 1)
-            url = ys_category_search_url(category_id, lo, hi, start, brand_id)
+            url = ys_category_search_url(category_id, lo, hi, start, brand_id, sort=sort)
             html, items, page_total = ys_fetch_search_page(fetch, url, start)
             if brand_id:
                 # ブランドの一覧には子ブランドの商品も入る。そのページの絞り込みに出た子ブランドの商品に印を付ける（照合で使う）
@@ -2099,8 +2105,20 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
                 raise ValueError("YS: 一覧の総件数を取得できません")
             if distributed and lo < hi and (page_total or 0) > YS_RESULT_LIMIT:
                 raise YsSplitRequired(lo, hi, page_total, pages)
-            for it in items:
-                seen.setdefault(it.get("itemId") or "", (it, pages))
+            # 1円の範囲で上限超え（2026-12-17）: 価格順の1ページ目の商品は使わず、同じカテゴリー・ブランド・価格の
+            # おすすめ順（X なし）で b=1 から上限まで読み直す。以後は従来どおり [YS INCOMPLETE]（全件ではない）。
+            if start == 1 and lo == hi and sort == YS_SORT_PRICE_ASC and int(page_total or 0) > YS_RESULT_LIMIT:
+                if root_total is None:
+                    root_total = int(page_total)
+                todo.insert(0, (lo, hi, YS_SORT_RECOMMENDED))
+                print(f"[YS RECOMMEND] 価格 {lo}〜{hi} 総件数 {page_total} > {YS_RESULT_LIMIT}（1円の範囲）"
+                      f" → 価格順の1ページ目は使わず、同じカテゴリー・ブランド・価格のおすすめ順で先頭 {YS_RESULT_LIMIT} 件まで読む",
+                      flush=True)
+                break
+            # 価格順で 1,500件超だった範囲のおすすめ順の1ページ目が0件（zeroMatchCategory 等）は、0件の完全な範囲として
+            # 扱わない（その価格の商品を全部見失う）。分散・非分散ともエラーにする（2026-12-19）。
+            if start == 1 and sort is YS_SORT_RECOMMENDED and not int(page_total or 0):
+                raise ValueError(f"YS: おすすめ順の1ページ目が0件 price={lo}〜{hi}（価格順では {YS_RESULT_LIMIT} 件超）")
             if total is None:
                 total = int(page_total or 0)
                 if root_total is None:
@@ -2108,12 +2126,14 @@ def ys_collect_category(category_id: int, min_price: int, max_price: int, job_id
                 if total > YS_RESULT_LIMIT:
                     if lo < hi:
                         mid = (lo + hi) // 2
-                        todo[:0] = [(lo, mid), (mid + 1, hi)]
+                        todo[:0] = [(lo, mid, YS_SORT_PRICE_ASC), (mid + 1, hi, YS_SORT_PRICE_ASC)]
                         print(f"[YS SPLIT] 価格 {lo}〜{hi} 総件数 {total} > {YS_RESULT_LIMIT} → {lo}〜{mid} / {mid + 1}〜{hi}", flush=True)
-                        break
+                        break  # 分ける範囲の1ページ目の商品は使わない（子の範囲で読み直す）
                     incomplete.append((lo, hi, total))
                     print(f"[YS INCOMPLETE] 価格 {lo}〜{hi} 総件数 {total} は1円の範囲で上限 {YS_RESULT_LIMIT} を超える"
-                          f"（上限まで読む。全件ではない）", flush=True)
+                          f"（おすすめ順で上限まで読む。全件ではない）", flush=True)
+            for it in items:
+                seen.setdefault(it.get("itemId") or "", (it, pages))
             # 取得中も販売・追加で件数が動く。最終ページの期待件数と次ページの有無は同じ応答で判定。
             if distributed:
                 total = int(page_total or 0)

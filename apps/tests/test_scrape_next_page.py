@@ -265,7 +265,8 @@ class YsDistributedTest(unittest.TestCase):
             with mock.patch("builtins.print"):
                 pages, _, seen, _, incomplete = sw.ys_collect_category(
                     1, 100, 100, fetch=fetch, distributed=True)
-            self.assertEqual((pages, len(seen)), (50, 1500))
+            # 1501: 価格順の1ページ目（商品は使わない）＋おすすめ順50ページ（2026-12-17）
+            self.assertEqual((pages, len(seen)), (50 if total == 1500 else 51, 1500))
             self.assertEqual(incomplete, [] if total == 1500 else [(100, 100, total)])
 
     def finish(self):
@@ -332,6 +333,11 @@ class YsDistributedTest(unittest.TestCase):
                          "https://shopping.yahoo.co.jp/category/68080/list/?pf=5978&pt=5980&X=2")
         self.assertEqual(sw.ys_category_search_url(68080, 5978, 5980, 1),
                          sw.ys_category_search_url(68080, 5978, 5980, 1, 0))
+        # おすすめ順（YS_SORT_RECOMMENDED = None）は X を付けない。価格・ブランド・ページの指定は同じ（2026-12-17）
+        self.assertEqual(sw.ys_category_search_url(68080, 5980, 5980, 1, 1058, sort=sw.YS_SORT_RECOMMENDED),
+                         "https://shopping.yahoo.co.jp/category/68080/1058/brand/?pf=5980&pt=5980")
+        self.assertEqual(sw.ys_category_search_url(68080, 5980, 5980, 31, 0, sort=sw.YS_SORT_RECOMMENDED),
+                         "https://shopping.yahoo.co.jp/category/68080/list/?pf=5980&pt=5980&b=31")
 
     def test_split_reads_brand_url_on_every_page(self):
         urls = []
@@ -1229,6 +1235,141 @@ class YsPageRefetchTest(unittest.TestCase):
         self.assertIn("TypeError", message)
         self.assertNotIn("YS INCOMPLETE", message)
         self.assertEqual(calls, {1: 1, 31: 1, 61: 2})
+
+
+class YsRecommendedSortTest(unittest.TestCase):
+    """1円の範囲で総件数 > 1,500 のときだけ、同じ条件のおすすめ順（X なし）で先頭 1,500 件を読む（2026-12-17）。"""
+
+    def setUp(self):
+        for patch in (mock.patch.object(sw, "write_status"), mock.patch.object(sw.time, "sleep")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        printer = mock.patch("builtins.print")
+        self.print = printer.start()
+        self.addCleanup(printer.stop)
+
+    def logs(self):
+        return [" ".join(str(a) for a in c.args) for c in self.print.call_args_list]
+
+    @staticmethod
+    def q_of(url):
+        from urllib.parse import urlparse, parse_qs
+        return parse_qs(urlparse(url).query)
+
+    def make_fetch(self, totals, default_total=10):
+        """totals: {(lo, hi): 総件数}。商品ID に並び順（X の値・なしは rec）・価格・開始位置を入れる"""
+        urls = []
+
+        def fetch(url):
+            urls.append(url)
+            q = self.q_of(url)
+            lo, hi = int(q["pf"][0]), int(q["pt"][0])
+            total = totals.get((lo, hi), default_total)
+            start = int(q.get("b", ["1"])[0])
+            n = max(0, min(sw.YS_PAGE_SIZE, min(total, sw.YS_RESULT_LIMIT) - start + 1))
+            order = q.get("X", ["rec"])[0]
+            return ys_html([ys_item("s", f"{order}-{lo}-{hi}-{start}-{i}") for i in range(n)], total)
+        return fetch, urls
+
+    def test_boundary_1500_stays_price_order(self):
+        for distributed in (True, False):
+            with self.subTest(distributed=distributed):
+                self.print.reset_mock()
+                fetch, urls = self.make_fetch({(5980, 5980): 1500})
+                pages, total, seen, leaves, inc = sw.ys_collect_category(
+                    68080, 5980, 5980, fetch=fetch, distributed=distributed, brand_id=1058)
+                self.assertEqual((pages, total, len(seen), inc), (50, 1500, 1500, []))
+                self.assertTrue(all(self.q_of(u)["X"] == ["2"] for u in urls))
+                self.assertFalse(any("[YS RECOMMEND]" in m for m in self.logs()))
+
+    def test_boundary_1501_reads_recommended_order(self):
+        for distributed in (True, False):
+            with self.subTest(distributed=distributed):
+                self.print.reset_mock()
+                fetch, urls = self.make_fetch({(5980, 5980): 1501})
+                pages, total, seen, leaves, inc = sw.ys_collect_category(
+                    68080, 5980, 5980, fetch=fetch, distributed=distributed, brand_id=1058)
+                self.assertEqual(len(urls), 51)
+                self.assertEqual(self.q_of(urls[0])["X"], ["2"])
+                self.assertEqual([int(self.q_of(u).get("b", ["1"])[0]) for u in urls[1:]], list(range(1, 1501, 30)))
+                for u in urls[1:]:
+                    q = self.q_of(u)
+                    self.assertNotIn("X", q)
+                    self.assertEqual((q["pf"], q["pt"]), (["5980"], ["5980"]))
+                    self.assertTrue(u.startswith("https://shopping.yahoo.co.jp/category/68080/1058/brand/?"))
+                self.assertEqual((pages, total, len(seen)), (51, 1501, 1500))
+                self.assertTrue(all(k.startswith("s_rec-5980-5980-") for k in seen))  # 価格順の商品を混ぜない
+                self.assertEqual(inc, [(5980, 5980, 1501)])
+                self.assertEqual(leaves, [(5980, 5980, 1501)])
+                log = self.logs()
+                self.assertEqual(sum("[YS INCOMPLETE]" in m for m in log), 1)
+                self.assertEqual(sum("[YS RECOMMEND]" in m for m in log), 1)
+
+    def test_multi_price_range_still_splits(self):
+        fetch, urls = self.make_fetch({(5978, 5980): 1600})
+        with self.assertRaises(sw.YsSplitRequired) as exc:
+            sw.ys_collect_category(68080, 5978, 5980, fetch=fetch, distributed=True, brand_id=1058)
+        self.assertEqual(exc.exception.args, (5978, 5980, 1600, 1))
+        self.assertEqual(len(urls), 1)
+        fetch, urls = self.make_fetch({(100, 101): 2000, (100, 100): 1600, (101, 101): 400})
+        pages, total, seen, leaves, inc = sw.ys_collect_category(22701, 100, 101, fetch=fetch)
+        self.assertEqual((total, inc), (2000, [(100, 100, 1600)]))
+        by = {}
+        for u in urls:
+            q = self.q_of(u)
+            by.setdefault((q["pf"][0], q["pt"][0]), []).append(q.get("X", [None])[0])
+        self.assertEqual(by[("100", "101")], ["2"])
+        self.assertEqual(by[("100", "100")], ["2"] + [None] * 50)
+        self.assertEqual(by[("101", "101")], ["2"] * 14)
+        self.assertEqual(len(seen), 1900)
+        self.assertFalse(any(k.startswith(("s_2-100-100-", "s_2-100-101-")) for k in seen))
+
+    def test_recommended_total_drops_to_limit_is_complete(self):
+        def fetch(url):
+            q = self.q_of(url)
+            total = 1501 if "X" in q else 1500
+            start = int(q.get("b", ["1"])[0])
+            n = min(30, total - start + 1)
+            return ys_html([ys_item("s", f"{q.get('X', ['rec'])[0]}-{start}-{i}") for i in range(n)], total)
+        pages, total, seen, leaves, inc = sw.ys_collect_category(1647, 5980, 5980, fetch=fetch, distributed=True)
+        self.assertEqual((pages, len(seen), inc), (51, 1500, []))
+
+    def test_zero_and_small_single_price_unchanged(self):
+        fetch, urls = self.make_fetch({(7261, 7261): 0})
+        self.assertEqual(sw.ys_collect_category(1647, 7261, 7261, fetch=fetch, distributed=True),
+                         (1, 0, {}, [(7261, 7261, 0)], []))
+        fetch, urls = self.make_fetch({(100, 100): 45})
+        pages, total, seen, leaves, inc = sw.ys_collect_category(1, 100, 100, fetch=fetch, distributed=True)
+        self.assertEqual((pages, len(seen), inc), (2, 45, []))
+        self.assertTrue(all(self.q_of(u)["X"] == ["2"] for u in urls))
+
+    def test_recommended_page_null_is_refetched_once(self):
+        """既存の途中ページ searchResults=null の1回再取得は、おすすめ順のページにもそのまま効く。"""
+        calls = {}
+
+        def fetch(url):
+            q = self.q_of(url)
+            start = int(q.get("b", ["1"])[0])
+            key = (q.get("X", ["rec"])[0], start)
+            calls[key] = calls.get(key, 0) + 1
+            if key == ("rec", 31) and calls[key] == 1:
+                return ys_zero_html()
+            return ys_html([ys_item("s", f"{key[0]}-{start}-{i}") for i in range(30)], 1501)
+        pages, total, seen, _, inc = sw.ys_collect_category(1647, 5980, 5980, fetch=fetch, distributed=True)
+        self.assertEqual((pages, len(seen), inc), (51, 1500, [(5980, 5980, 1501)]))
+        self.assertEqual(calls[("rec", 31)], 2)
+        self.assertTrue(any("[YS REFETCH OK] start=31" in m for m in self.logs()))
+
+    def test_recommended_first_page_zero_is_error(self):
+        """価格順で 1,501件の範囲のおすすめ順1ページ目が zeroMatchCategory でも、0件の完全な範囲にしない（2026-12-19）。"""
+        def fetch(url):
+            if "X" not in self.q_of(url):
+                return ys_zero_html()
+            return ys_html([ys_item("s", f"2-{i}") for i in range(30)], 1501)
+        for distributed in (True, False):
+            with self.subTest(distributed=distributed):
+                with self.assertRaises(ValueError):
+                    sw.ys_collect_category(1647, 5980, 5980, fetch=fetch, distributed=distributed)
 
 
 if __name__ == "__main__":
