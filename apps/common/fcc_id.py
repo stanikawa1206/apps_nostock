@@ -16,8 +16,9 @@ FCC ID を確かめられない無線対応の腕時計は出品しない（保�
   1) wireless_reason: 無線対応か（スマートウォッチの語・Bluetooth 等の語・無線のブランド・CASIO の Bluetooth 系の型番）
   2) candidate_models: 商品名（無ければ説明文）から型番の候補（Apple は A番号、Garmin は A0xxxx、他は販売型番とベース型番）
   3) マスターを完全一致で引き、FCC ID が1つに決まれば出品（eBay の Item Specifics「FCC ID」に入れる）。
-  4) マスターに1つも無ければ apps/common/fcc_lookup.research で自動確認（FCC_AUTO_LOOKUP=1 の時だけ。FCC の認証記録の
-     Model 欄に型番が明示されている時だけ。2026-12-17 時点で有効なのは Apple の認証型番 → マスター登録の経路だけ）。
+  4) マスターに1つも無ければ apps/common/fcc_lookup.research で自動確認（FCC_AUTO_LOOKUP=1 の時だけ。2026-12-18:
+     商品画像の現物の FCC 表示で型番と FCC ID が同じ表示に明瞭に読め、商品の型番と一致する時だけ。説明文の FCC ID・
+     外部サイトの Model 欄だけでは決めない。Apple・Garmin の認証型番はマスターに登録、それ以外はこの商品だけ）。
      決まらなければ保留（理由を 出品状況詳細 に記録）。DB の障害は保留も書かずに見送る（fail closed）。
 仕入先の説明文の「FCC ID: …」・画像の読み取り・AI の推測は、認証記録を引く候補にだけ使い、それだけでは決めない。
 """
@@ -108,6 +109,11 @@ _CASIO_BT_MODEL = re.compile(
     r"^(?:GBA|GBD|GBX|GBM|GBD-H|ECB|EQB|ABL|OCW-[ST]|DW-H|DW-B|"
     r"(?:G|GA|GM|GMA|GMD|GMW|GW|GWG|GWF|GWR|GST|GG|GR|GPR|GBR|MRG|MTG|MSG|GMS|GMC|BGA|BSA|MSA|GA|LWA|PRW|PRT|PRB|"
     r"WSD|OCW|EQW|ECW|BGD|GD)-B)-?\d", re.I)
+# 上の系列に入るが、無線（電波を出す機能）が無いと確認できたベース型番（完全一致だけ。2026-12-18 確認）。
+#   OCW-T2600: 電波受信だけ（Bluetooth 非搭載）。OCW-T200 は Bluetooth 搭載なので入れない。
+# OCW-S・OCW-T のその他の型番は不明なので従来どおり無線対応として扱い、マスターに無ければ保留する。
+# 商品名・説明文に Bluetooth 等の明記があれば、この表より明記を優先する（無線対応）。
+_CASIO_NON_WIRELESS_BASE = {"OCW-T2600"}
 _NO_WIRELESS = re.compile(r"(bluetooth|ブルートゥース|無線)\s*(機能)?\s*(なし|無し|非搭載|非対応|無)")
 
 
@@ -137,6 +143,8 @@ def wireless_reason(title_jp: Optional[str], description: Optional[str] = None, 
         return f"無線のブランド（{b}）"
     if b == "CASIO" or re.search(r"casio|カシオ|g-?shock|edifice|protrek|baby-?g", t):
         for base, _full in _sales_models(title_jp):
+            if base in _CASIO_NON_WIRELESS_BASE:   # 無線が無いと確認済み（説明文の Bluetooth の明記は下で見る）
+                continue
             if _CASIO_BT_MODEL.match(base):
                 return f"CASIO の Bluetooth 系の型番「{base}」"
     d = _clean_desc(description)
@@ -152,6 +160,7 @@ def wireless_reason(title_jp: Optional[str], description: Optional[str] = None, 
 # ------------------------------------------------------------------
 _APPLE_A = re.compile(r"(?<![A-Z0-9])A(\d{4})(?![A-Z0-9])")
 _GARMIN_A = re.compile(r"(?<![A-Z0-9])A(0\d{4})(?![A-Z0-9])")
+_FCC_ID_IN_TEXT = re.compile(r"(?<![A-Z0-9])(?:BCG|IPH)\s*-?\s*[A-Z0-9]+")
 # 販売型番（GBA-900-1AJF・GW-B5600HR-1JF・ECB-2000YDC-1BJF・EQB-1300D-2ADF）。末尾の「-数字+英数字」は色・地域の記号
 _SALES_MODEL = re.compile(
     r"(?<![A-Z0-9\-])([A-Z]{1,5}-?[A-Z]{0,2}\d{2,5}[A-Z]{0,4})(?:-(\d[A-Z0-9]{1,6}))?(?![A-Z0-9])")
@@ -195,6 +204,9 @@ def candidate_models(brand: Optional[str], title_jp: Optional[str], description:
         t = _nfkc_upper(text)
         if not t:
             continue
+        if b in ("APPLE", "GARMIN"):
+            # FCC ID（BCG-A2999・IPH-04452）の末尾を型番として拾わない（2026-12-18。末尾から型番を推測しない）
+            t = _FCC_ID_IN_TEXT.sub(" ", t)
         if b == "APPLE":
             ms = list(dict.fromkeys("A" + x for x in _APPLE_A.findall(t)))
             groups = [[m] for m in ms]

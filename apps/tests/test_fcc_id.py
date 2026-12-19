@@ -83,6 +83,13 @@ class CandidateTest(unittest.TestCase):
         c = fcc.candidate_models("Apple", "Apple Watch Series 10 46mm", "モデル番号 A2999 です")
         self.assertEqual((c.models, c.where), (["A2999"], "説明文"))
 
+    def test_fcc_id_suffix_not_model(self):
+        # 2026-12-18: 説明文の FCC ID の末尾（BCG-A2978 の A2978）を型番として拾わない
+        c = fcc.candidate_models("Apple", "Apple Watch", "型番 A2980 FCC ID: BCG-A2978")
+        self.assertEqual(c.models, ["A2980"])
+        self.assertEqual(fcc.candidate_models("Apple", "Apple Watch", "FCC ID: BCG-A2980").models, [])
+        self.assertEqual(fcc.candidate_models("Garmin", "Forerunner", "FCC ID IPH-04714").models, [])
+
     def test_apple_name_only(self):
         self.assertEqual(fcc.candidate_models("Apple", "Apple Watch Series 9 45mm", "美品").models, [])
 

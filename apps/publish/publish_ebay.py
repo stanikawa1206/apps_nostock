@@ -2083,10 +2083,10 @@ def heavy_check_detail(
     # （178893）、それ以外は従来のカテゴリーのまま。決まらなければ「保留(FCC ID未確認)」にして出品しない
     # （出品不可flg は立てない。確保を外し、TAKE_ONE_SQL で再確認の期間まで候補から外す）。
     # マスターを照合できない（DB の障害等）時は保留も書かずに見送る（確保は残すので当日は取り直さない。fail closed）。
-    # 機能フラグ FCC_AUTO_LOOKUP=1 の時だけ（既定 OFF。OFF ならマスターに無い型番は保留で、通信・登録をしない）、
-    # マスターに無い型番は fcc_lookup.research で FCC の認証記録を1回だけ引いて自動確認する（2026-12-17 時点で有効なのは
-    # Apple の認証型番 → 記録の Model 欄で確かめてマスターに登録、の経路だけ。Garmin・CASIO 等・画像の読み取りは無効で、
-    # 通信せず保留。fcc_lookup.MASTER_ROUTE_BRANDS・ITEM_ROUTE_ENABLED）。
+    # 機能フラグ FCC_AUTO_LOOKUP=1（dryrun は判定だけ）の時だけ（既定 OFF。OFF ならマスターに無い型番は保留で、
+    # 通信・登録をしない）、マスターに無い型番は fcc_lookup.research で自動確認する（2026-12-18: 商品画像の現物の
+    # FCC 表示で型番と FCC ID が同じ表示に明瞭に読め、商品の型番と一致する時だけ。Apple・Garmin の認証型番は
+    # マスターに登録、それ以外はこの商品だけ。画像の読み取りは FCC_VISION=1 の時だけ）。
     smartwatch_specifics = None
     fcc_value = None
     if category_group == watch_check.WATCH_CATEGORY_GROUP:

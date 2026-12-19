@@ -216,6 +216,40 @@ _DESC_BODY = re.compile(
 _DEDICATED_PART = re.compile(r"\S{0,4}?(ベルト|バンド|ブレス|ケース|ボックス|box|箱|工具|ツール|ストラップ|カバー|充電器|尾錠|バックル)")
 
 
+# Apple Watch 用の交換ストラップ・純正スポーツバンド等のバンドだけの商品（2026-12-18）。
+# 「Apple Watch」の語が本体の印（_STRONG_BODY）になるので、上の規則では除外されず FCC ID の保留に回っていた。
+# バンドだけと明確な時だけ除外する: Apple Watch の語 + バンドの語 + バンドだけの印（〜用・対応・交換・替え・純正のバンド・
+# バンドのみ）があり、本体の印（本体・GPS・セルラー・A番号・ケースの素材・バッテリー・稼働・充電器 等）が無いこと。
+# 本体の正式名（「… アルミニウムケース … スポーツバンド」）・本体＋バンドのセットは除外しない。
+_APPLE_WATCH_WORD = re.compile(r"apple ?watch|アップル ?ウォッチ|アップル ?ウオッチ")
+_AW_BAND_WORD = r"(?:スポーツ ?バンド|スポーツ ?ループ|バンド|ストラップ|ベルト|ループ|ブレスレット|band|strap|loop)"
+_AW_BAND_ONLY = re.compile(
+    r"(?:apple ?watch|アップル ?ウォッチ|アップル ?ウオッチ)\s*(?:用|対応|専用)"
+    rf"|交換用|(?:交換|替え|取り?替え|付け替え)\s*{_AW_BAND_WORD}"   # 「バンド交換済み」（本体の整備）は数えない
+    rf"|純正[^。\n]{{0,12}}?{_AW_BAND_WORD}"
+    rf"|{_AW_BAND_WORD}\s*(?:のみ|だけ|単品|単体)"
+)
+_AW_BODY = re.compile(
+    r"本体|gps|セルラー|cellular|(?<![a-z0-9])a\d{4}(?![0-9])"
+    r"|(?:アルミ|アルミニウム|ステンレス|ステンレススチール|チタン|チタニウム|セラミック|aluminum|aluminium|titanium|"
+    r"stainless|ceramic)\s*(?:ケース|case)"
+    r"|バッテリー|bt\s?\d+%|稼働|稼動|動作|充電器|充電ケーブル|初期化|ペアリング解除|アクティベーション"
+)
+
+
+def apple_watch_band_reason(title: Optional[str], description: Optional[str] = None) -> Optional[str]:
+    """Apple Watch 用のバンドだけの商品と明確に分かればその理由（本体の印が商品名・説明文にあれば None）。"""
+    t = _norm(title)
+    if not _APPLE_WATCH_WORD.search(t) or not re.search(_AW_BAND_WORD, t):
+        return None
+    m = _AW_BAND_ONLY.search(t)
+    if not m or _AW_BODY.search(t):
+        return None
+    if description and _DESC_BODY.search(_norm_desc(description)):
+        return None
+    return f"Apple Watch のバンドだけ「{m.group(0)}」"
+
+
 def _part_hits(regex, t: str):
     out = []
     for m in regex.finditer(t):
@@ -238,7 +272,7 @@ def non_watch_reason(title: Optional[str], category_id: Optional[int] = None,
                      description: Optional[str] = None) -> Optional[str]:
     """
     商品名（と説明文の本体の記載）から時計本体ではない（部品・付属品だけ）と明確に分かる場合はその理由、それ以外は None。
-      1) 本体以外の明記（〜のみ・空箱・ムーブメントの部品取り）
+      1) 本体以外の明記（〜のみ・空箱・ムーブメントの部品取り）。Apple Watch 用のバンドだけの商品（apple_watch_band_reason）
       2) 部品であることがはっきりした語（部品・パーツ・〜用・替えベルト 等）: 商品名に稼働・電池等の本体の記載が無ければ
       3) コマ・尾錠・風防・保証書 等: 2) に加え、説明文に稼働・電池等の記載も無ければ
       4) ベルト・バンド・箱・ケース 等: 商品名に時計の語・型番も無く、説明文に本体の記載も無ければ
@@ -249,6 +283,9 @@ def non_watch_reason(title: Optional[str], category_id: Optional[int] = None,
         if "本体" in t[max(0, m.start() - 8):m.start()]:   # 「本体とベルトのみ」は本体の商品
             continue
         return f"本体以外の明記「{m.group(0)}」"
+    r = apple_watch_band_reason(title, description)
+    if r:
+        return r
     # 石数（17石・24石）は本体の印。リューズ・竜頭の部品（「クロノメーター31石Cマークリューズ」）は除く
     strong = bool(_STRONG_BODY.search(t)) or bool(_JEWELS.search(t) and not re.search(r"リューズ|竜頭|りゅうず", t))
     desc_body = bool(description) and bool(_DESC_BODY.search(_norm_desc(description)))

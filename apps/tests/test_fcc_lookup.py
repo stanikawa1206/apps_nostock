@@ -123,6 +123,10 @@ class IsolationSelfTest(unittest.TestCase):
             self.assertFalse(fl.enabled())
         with mock.patch.dict(os.environ, {"FCC_AUTO_LOOKUP": "1"}):
             self.assertTrue(fl.enabled())
+            self.assertFalse(fl.dry_run())
+        with mock.patch.dict(os.environ, {"FCC_AUTO_LOOKUP": "dryrun"}):
+            self.assertTrue(fl.enabled())
+            self.assertTrue(fl.dry_run())
 
     def test_publish_passes_researcher_only_when_enabled(self):
         import inspect
@@ -166,10 +170,27 @@ class FetchRecordTest(NoNetworkBase):
 
     def test_record_proves(self):
         rec = fl.fetch_record("BCG-A2980", FakeHttp({"BCG-A2980": APPLE_A2980}))
-        self.assertTrue(fl.record_proves(rec, "APPLE", "A2980"))
+        # 2026-12-18: Model 欄の A2980 は FCC ID の末尾と同じ（転記の可能性）で独立した根拠にならない
+        self.assertFalse(fl.record_proves(rec, "APPLE", "A2980"))
         self.assertFalse(fl.record_proves(rec, "APPLE", "A298"))             # 単語として一致
         self.assertFalse(fl.record_proves(rec, "GARMIN", "A2980"))           # 申請者が違う
         self.assertFalse(fl.record_proves(rec, "SEIKO", "A2980"))            # 申請者が分からないブランド
+
+    def test_record_proves_model_independent_of_fcc_id(self):
+        # Model 欄の型番が FCC ID の末尾と別の値の時だけ、欄の照合として数える（形の確認。実在の記録ではない）
+        html = record("BCG-E9999", "Apple Inc.", "A2980", "Apple Watch")
+        rec = fl.fetch_record("BCG-E9999", FakeHttp({"BCG-E9999": html}))
+        self.assertTrue(fl.record_proves(rec, "APPLE", "A2980"))
+        self.assertFalse(fl.record_proves(rec, "APPLE", "E9999"))
+
+    def test_product_codes(self):
+        self.assertEqual(fl.product_codes("BCG-A2980"), ["A2980"])
+        self.assertEqual(fl.product_codes("BBQGB6900"), ["GB6900"])
+        self.assertEqual(fl.product_codes("2ABCD-X100"), ["CDX100", "X100"])   # 5文字の申請者コード（両方の切り方）
+        self.assertTrue(fl.model_is_fcc_suffix("BBQGB6900", "GB-6900"))        # ハイフンを除いて比較
+        self.assertTrue(fl.model_is_fcc_suffix("IPH-04714", "04714"))
+        self.assertFalse(fl.model_is_fcc_suffix("BBQS40W", "GBD-200"))
+        self.assertFalse(fl.model_is_fcc_suffix("", "A2980"))
 
     def test_fields_parsed(self):
         f = fl.record_fields(APPLE_A2770)
@@ -220,7 +241,7 @@ class FetchRecordTest(NoNetworkBase):
         rec = fl.fetch_record("BBQGB6900", FakeHttp({"BBQGB6900": CASIO_GB6900}))
         self.assertEqual(rec.state, fl.FOUND)
         self.assertFalse(fl.record_proves(rec, "CASIO", "GB-6900"))
-        self.assertTrue(fl.record_proves(rec, "CASIO", "GB6900"))
+        self.assertFalse(fl.record_proves(rec, "CASIO", "GB6900"))   # FCC ID の末尾と同じ（独立した根拠でない）
 
 
 class RegisterMasterTest(NoNetworkBase):
@@ -268,153 +289,268 @@ def cands(brand, title, desc=""):
     return fcc.candidate_models(brand, title, desc)
 
 
+IMG = "https://img.example.test/back.jpg"
+
+
+def lab(fid, model, source="screen", url=IMG, legible=True):
+    """画像の読み取り（vision_labels）の1件の形。"""
+    return {"fcc_id": fid, "model": model, "source": source, "image_url": url, "both_legible": legible}
+
+
 class ResearchTest(NoNetworkBase):
-    def run_research(self, brand, title, desc="", pages=None, images=(), vision=None, registered=None):
+    """2026-12-18 現物表示の経路。画像の読み取りは偽の関数（OpenAI に接続しない）。"""
+
+    def run_research(self, brand, title, desc="", pages=None, labels=None, registered=None, images=(IMG,),
+                     vision=True):
         http = FakeHttp(pages)
+        vis = mock.MagicMock(return_value=list(labels or [])) if vision else None
         reg = mock.patch.object(fl, "register_master",
                                 side_effect=lambda c, b, m, f, u: (registered in (None, f), registered or f))
         with reg as rm:
             r = fl.research(mock.MagicMock(), cands(brand, title, desc), title, desc, images, "Bluetooth",
-                            http_get=http, vision=vision)
-        return r, http, rm
+                            http_get=http, vision=vis)
+        return r, http, rm, vis
 
-    def test_apple_registers_master(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch Series 9 45mm", "A2980", {"BCG-A2980": APPLE_A2980})
-        self.assertEqual((r.status, r.fcc_id, r.model), (fcc.OK, "BCG-A2980", "A2980"))
-        rm.assert_called_once_with(mock.ANY, "APPLE", "A2980", "BCG-A2980", "https://fccid.io/BCG-A2980")
+    # ---- 使う場合 ----
+    def test_apple_label_registers_master_with_image_url(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch Series 9 45mm", "A2980",
+                                             {"BCG-A2980": APPLE_A2980}, [lab("BCG-A2980", "A2980")])
+        self.assertEqual((r.status, r.fcc_id, r.model, r.source_url), (fcc.OK, "BCG-A2980", "A2980", IMG))
+        rm.assert_called_once_with(mock.ANY, "APPLE", "A2980", "BCG-A2980", IMG)     # 根拠URL は画像の URL
         self.assertIn("マスター登録", r.reason)
+        self.assertIn("矛盾なし", r.reason)
 
-    def test_apple_unregistered_real_record(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch Series 8 41mm", "型番 A2770", {"BCG-A2770": APPLE_A2770})
-        self.assertEqual((r.status, r.fcc_id, r.model), (fcc.OK, "BCG-A2770", "A2770"))
-        rm.assert_called_once_with(mock.ANY, "APPLE", "A2770", "BCG-A2770", "https://fccid.io/BCG-A2770")
+    def test_record_403_does_not_block_clear_label(self):
+        # 外部サイトが 403 で確認できないだけなら、現物表示を根拠に使う
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": 403},
+                                             [lab("BCG-A2980", "A2980")])
+        self.assertEqual((r.status, r.fcc_id), (fcc.OK, "BCG-A2980"))
+        self.assertIn("確認できず", r.reason)
+        rm.assert_called_once()
 
-    def test_apple_ambiguous_300_held(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch Ultra 2", "A2987", {"BCG-A2987": 300})
-        self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("300", r.reason)
+    def test_record_300_does_not_block_clear_label(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch Ultra 2", "A2987", {"BCG-A2987": 300},
+                                             [lab("BCG-A2987", "A2987")])
+        self.assertEqual(r.status, fcc.OK)
+
+    def test_garmin_label_registers_master(self):
+        r, http, rm, vis = self.run_research("Garmin", "Forerunner 165 A04714", "", {"IPH-04714": GARMIN_04714},
+                                             [lab("IPH-04714", "A04714", "caseback")])
+        self.assertEqual((r.status, r.fcc_id, r.model), (fcc.OK, "IPH-04714", "A04714"))
+        rm.assert_called_once_with(mock.ANY, "GARMIN", "A04714", "IPH-04714", IMG)
+
+    def test_casio_label_item_only(self):
+        # CASIO の型番（地域・モジュールで変わりうる）はこの商品だけ。マスターに入れない
+        r, http, rm, vis = self.run_research("CASIO", "G-SHOCK GBD-200-1JF Bluetooth", "",
+                                             {"BBQS40W": CASIO_S40W}, [lab("BBQS40W", "GBD-200", "caseback")])
+        self.assertEqual((r.status, r.fcc_id, r.model), (fcc.OK, "BBQS40W", "GBD-200"))
+        self.assertIn("この商品だけ", r.reason)
         rm.assert_not_called()
 
-    def test_apple_phone_a_number_held(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch", "iPhone A2848 で確認",
-                                        {"BCG-A2848": record("BCG-A2848", "Apple Inc.", "A2848", "Phone")})
-        self.assertEqual(r.status, fcc.HOLD)
+    def test_non_https_image_item_only(self):
+        url = "http://img.example.test/back.jpg"
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "A2980", url=url)])
+        self.assertEqual((r.status, r.source_url), (fcc.OK, url))
+        self.assertIn("この商品だけ", r.reason)
         rm.assert_not_called()
 
-    def test_garmin_route_disabled_no_fetch(self):
-        r, http, rm = self.run_research("Garmin", "Forerunner 165 A04714", "", {"IPH-04714": GARMIN_04714})
+    def test_desc_id_matching_label_used(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980 FCC ID: BCG-A2980",
+                                             {"BCG-A2980": APPLE_A2980}, [lab("BCG-A2980", "A2980")])
+        self.assertEqual(r.status, fcc.OK)
+
+    def test_dry_run_holds_and_does_not_register(self):
+        with mock.patch.dict(os.environ, {"FCC_AUTO_LOOKUP": "dryrun"}):
+            r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                                 [lab("BCG-A2980", "A2980")])
         self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("経路が無効", r.reason)
+        self.assertIn("試行:使用可 BCG-A2980", r.reason)
+        rm.assert_not_called()
+
+    # ---- 使わない場合（保留） ----
+    def test_record_suffix_alone_not_used(self):
+        # 外部サイトの Model 欄（FCC ID の末尾の転記の場合がある）だけでは決めない。現物表示が無ければ保留
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch Series 9 45mm", "A2980", {"BCG-A2980": APPLE_A2980})
+        self.assertEqual(r.status, fcc.HOLD)
         self.assertEqual(http.urls, [])
         rm.assert_not_called()
 
-    def test_garmin_real_record_held_even_if_enabled(self):
-        with mock.patch.object(fl, "MASTER_ROUTE_BRANDS", ("APPLE", "GARMIN")):
-            r, http, rm = self.run_research("Garmin", "Forerunner 165 A04714", "", {"IPH-04714": GARMIN_04714})
+    def test_desc_id_alone_not_used(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980 FCC ID: BCG-A2980",
+                                             {"BCG-A2980": APPLE_A2980})
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("だけでは使わない", r.reason)
+        rm.assert_not_called()
+
+    def test_desc_id_differs_from_label_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980 FCC ID: BCG-A2978",
+                                             {"BCG-A2980": APPLE_A2980}, [lab("BCG-A2980", "A2980")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("違う", r.reason)
+        rm.assert_not_called()
+
+    def test_desc_multiple_ids_held(self):
+        r, http, rm, vis = self.run_research("CASIO", "GBD-200 Bluetooth", "FCC ID: BBQS40W / FCC ID: BBQS41W",
+                                             {"BBQS40W": CASIO_S40W}, [lab("BBQS40W", "GBD-200")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("複数", r.reason)
+        vis.assert_not_called()
+
+    def test_desc_id_wrong_grantee_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980 FCC ID: IPH-04714",
+                                             labels=[lab("BCG-A2980", "A2980")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("申請者コード", r.reason)
+
+    def test_label_model_mismatch_held(self):
+        # 現物表示の型番が商品の型番と違う（別製品・別の写真）
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2978": APPLE_A2980},
+                                             [lab("BCG-A2978", "A2978")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("一致しない", r.reason)
+        rm.assert_not_called()
+
+    def test_label_suffix_guess_not_used(self):
+        # 現物表示に FCC ID だけ（型番が読めない）: FCC ID の末尾から型番を推測しない
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "")])
         self.assertEqual(r.status, fcc.HOLD)
         rm.assert_not_called()
 
-    def test_item_route_disabled_no_fetch_no_vision(self):
-        vision = mock.MagicMock(return_value=["BBQS40W"])
-        r, http, rm = self.run_research("CASIO", "G-SHOCK GBD-200-1JF Bluetooth", "裏蓋 FCC ID: BBQS40W",
-                                        {"BBQS40W": CASIO_S40W}, images=["https://example.test/1.jpg"], vision=vision)
+    def test_multiple_label_ids_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "A2980"), lab("BCG-A2978", "A2980")])
         self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("経路が無効", r.reason)
-        self.assertEqual(http.urls, [])
-        vision.assert_not_called()
+        self.assertIn("FCC ID が複数", r.reason)
 
-    def test_master_conflict_held(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
-                                        registered="BCG-ZZZZ1")
+    def test_multiple_label_models_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "A2980"), lab("BCG-A2980", "A2978", url=IMG + "?2")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("型番が複数", r.reason)
+
+    def test_unclear_or_box_label_held(self):
+        for bad in (lab("BCG-A2980", "A2980", legible=False), lab("BCG-A2980", "A2980", source="box"),
+                    lab("BCG-A2980", "A2980", url="")):
+            fl.reset_state()
+            r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980}, [bad])
+            self.assertEqual(r.status, fcc.HOLD, bad)
+            rm.assert_not_called()
+
+    def test_label_wrong_grantee_code_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", labels=[lab("XYZA2980", "A2980")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("申請者コード", r.reason)
+        self.assertEqual(http.urls, [])
+
+    def test_record_404_held(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {}, [lab("BCG-A2980", "A2980")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("記録が無い", r.reason)
+        rm.assert_not_called()
+
+    def test_record_other_grantee_held(self):
+        other = record("BCG-A2980", "Other Corp", "A2980", "Watch")
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": other},
+                                             [lab("BCG-A2980", "A2980")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("申請者", r.reason)
+
+    def test_record_device_not_watch_held(self):
+        # Apple の A番号は iPhone 等にもある。記録の機器が腕時計でなければ使わない
+        phone = record("BCG-A2848", "Apple Inc.", "A2848", "Phone")
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2848", {"BCG-A2848": phone},
+                                             [lab("BCG-A2848", "A2848")])
+        self.assertEqual(r.status, fcc.HOLD)
+        self.assertIn("腕時計でない", r.reason)
+        rm.assert_not_called()
+
+    def test_long_image_url_item_only(self):
+        url = "https://img.example.test/" + "x" * fl.SOURCE_URL_MAX
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "A2980", url=url)])
+        self.assertEqual(r.status, fcc.OK)
+        rm.assert_not_called()                                  # source_url に入らないのでマスターに入れない
+
+    def test_casio_module_number_held(self):
+        # CASIO の裏蓋はモジュール番号のことが多い。商品名の型番と一致しなければ使わない
+        r, http, rm, vis = self.run_research("CASIO", "G-SHOCK GBD-200-1JF Bluetooth", "",
+                                             {"BBQS40W": CASIO_S40W}, [lab("BBQS40W", "3482", "caseback")])
+        self.assertEqual(r.status, fcc.HOLD)
+
+    def test_master_conflict_not_overwritten(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             [lab("BCG-A2980", "A2980")], registered="BCG-ZZZZ1")
         self.assertEqual(r.status, fcc.HOLD)
         self.assertIn("上書きしない", r.reason)
 
-    def test_record_without_model_held(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch", "A2980",
-                                        {"BCG-A2980": page("FCC ID BCG-A2980", "Apple Inc.", "Model: A2981")})
+    def test_two_models_no_vision(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980 または A2978",
+                                             labels=[lab("BCG-A2980", "A2980")])
         self.assertEqual(r.status, fcc.HOLD)
-        rm.assert_not_called()
-
-    def test_two_a_numbers_no_fetch(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch", "A2980 または A2978", {"BCG-A2980": APPLE_A2980})
-        self.assertEqual(r.status, fcc.HOLD)
+        vis.assert_not_called()
         self.assertEqual(http.urls, [])
 
-    def test_unavailable_held(self):
-        r, http, rm = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": 403})
+    def test_unknown_brand_no_vision_no_fetch(self):
+        r, http, rm, vis = self.run_research("SEIKO", "SEIKO SBEP001 Bluetooth", "FCC ID: XYZ12345",
+                                             labels=[lab("XYZ12345", "SBEP001")])
         self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("403", r.reason)
-        rm.assert_not_called()
+        vis.assert_not_called()
+        self.assertEqual(http.urls, [])
 
-
-class ItemRouteEnabledTest(NoNetworkBase):
-    """B の経路（既定は無効）を有効にした時の動作（有効化の判断の材料。本番は ITEM_ROUTE_ENABLED=False）。"""
-    run_research = ResearchTest.run_research
-
-    def setUp(self):
-        super().setUp()
-        p = mock.patch.object(fl, "ITEM_ROUTE_ENABLED", True)
-        p.start()
-        self.addCleanup(p.stop)
-
-    def test_real_casio_record_hyphen_held(self):
-        r, http, rm = self.run_research("CASIO", "G-SHOCK GB-6900AA Bluetooth", "FCC ID: BBQGB6900",
-                                        {"BBQGB6900": CASIO_GB6900})
+    def test_vision_off_held_without_fetch(self):
+        r, http, rm, vis = self.run_research("Apple", "Apple Watch", "A2980", {"BCG-A2980": APPLE_A2980},
+                                             vision=False)
         self.assertEqual(r.status, fcc.HOLD)
-        self.assertEqual(http.urls, ["https://fccid.io/BBQGB6900"])
+        self.assertIn("FCC_VISION", r.reason)
+        self.assertEqual(http.urls, [])
 
-    def test_casio_seller_id_verified_item_only(self):
-        r, http, rm = self.run_research("CASIO", "G-SHOCK GBD-200-1JF Bluetooth", "裏蓋 FCC ID: BBQS40W",
-                                        {"BBQS40W": CASIO_S40W})
-        self.assertEqual((r.status, r.fcc_id, r.model), (fcc.OK, "BBQS40W", "GBD-200"))
-        self.assertIn("この商品だけ", r.reason)
-        rm.assert_not_called()                                              # ベース型番はマスターに入れない
 
-    def test_casio_seller_id_record_other_model_held(self):
-        r, http, rm = self.run_research("CASIO", "G-SHOCK GW-B5600HR-1JF", "FCC ID: BBQS40W", {"BBQS40W": CASIO_S40W})
-        self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("明示が無い", r.reason)
-
-    def test_casio_seller_id_not_in_fcc_held(self):
-        r, http, rm = self.run_research("CASIO", "G-SHOCK GBD-200 Bluetooth", "FCC ID: BBQS99W")
-        self.assertEqual(r.status, fcc.HOLD)
-        self.assertEqual(http.urls, ["https://fccid.io/BBQS99W"])
-
-    def test_two_verified_ids_held(self):
-        other = record("BBQS41W", "Casio Computer Co., Ltd.", "GBD-200", "Wrist Watch", product_code="S41W")
-        r, http, rm = self.run_research("CASIO", "GBD-200 Bluetooth", "FCC ID: BBQS40W / FCC ID: BBQS41W",
-                                        {"BBQS40W": CASIO_S40W, "BBQS41W": other})
-        self.assertEqual(r.status, fcc.HOLD)
-        self.assertIn("複数", r.reason)
-
-    def test_fetch_limit_per_item(self):
-        desc = " ".join(f"FCC ID: BBQS{n}W" for n in range(50, 56))
-        r, http, rm = self.run_research("CASIO", "GBD-200 Bluetooth", desc)
-        self.assertEqual(len(http.urls), fl.MAX_FETCH_PER_ITEM)
-
-    def test_vision_candidate_verified(self):
-        vision = mock.MagicMock(return_value=["BBQS40W"])
-        r, http, rm = self.run_research("CASIO", "GBD-200-1JF Bluetooth", "美品", {"BBQS40W": CASIO_S40W},
-                                        images=["https://example.test/1.jpg"], vision=vision)
-        self.assertEqual((r.status, r.fcc_id), (fcc.OK, "BBQS40W"))
-        vision.assert_called_once()
-        rm.assert_not_called()
-
-    def test_vision_misread_held(self):
-        # AI の読み取り（誤読・推測）だけでは決めない: 記録に商品名の型番が無ければ保留
-        vision = mock.MagicMock(return_value=["BBQS10W"])
-        r, http, rm = self.run_research("CASIO", "GBD-200 Bluetooth", "",
-                                        {"BBQS10W": record("BBQS10W", "Casio Computer", "GBA-900", "Wrist Watch")},
-                                        images=["https://example.test/1.jpg"], vision=vision)
-        self.assertEqual(r.status, fcc.HOLD)
+class VisionLabelsTest(NoNetworkBase):
+    """画像の読み取りの解析（OpenAI・画像の取得は偽の関数）。"""
 
     def test_vision_off_by_default(self):
-        self.assertEqual(fl.vision_fcc_candidates(["https://example.test/1.jpg"]), [])
+        self.assertEqual(fl.vision_labels(["https://example.test/1.jpg"]), [])
 
-    def test_unknown_brand_held_no_fetch(self):
-        r, http, rm = self.run_research("SEIKO", "SEIKO SBEP001 Bluetooth", "FCC ID: XYZ12345")
-        self.assertEqual(r.status, fcc.HOLD)
-        self.assertEqual(http.urls, [])
+    def test_parse_maps_image_index_to_sent_urls(self):
+        def b64(u, size):
+            if "bad" in u:
+                raise IOError("画像の取得の失敗（テスト）")
+            return "eA=="
+        out = ('{"labels":[{"image_index":1,"source":"caseback","model":"A2980","fcc_id":"BCG-A2980",'
+               '"both_legible":true},{"image_index":9,"source":"label","model":"A1","fcc_id":"BCG-A1",'
+               '"both_legible":true},{"image_index":true,"source":"label","model":"A2","fcc_id":"BCG-A2",'
+               '"both_legible":true}]}')
+        client = mock.MagicMock()
+        client.responses.create.return_value = mock.MagicMock(output_text=out)
+        urls = ["https://x.test/1.jpg", "https://x.test/bad.jpg", "https://x.test/3.jpg"]
+        with mock.patch.dict(os.environ, {"FCC_VISION": "1"}), \
+                mock.patch("apps.common.utils.get_openai_client", return_value=client), \
+                mock.patch("apps.publish.material_check._image_b64", side_effect=b64):
+            got = fl.vision_labels(urls)
+        self.assertEqual(client.responses.create.call_args.kwargs["model"], fl.VISION_MODEL)   # 既存のモデル
+        self.assertEqual(got[0]["image_url"], "https://x.test/3.jpg")     # 読み込めた画像の順（2枚目は除外）
+        self.assertEqual([g["image_url"] for g in got[1:]], ["", ""])     # 範囲外・bool の番号は URL なし
+        self.assertEqual(len(fl.valid_labels(got)), 1)                    # URL の無いものは使わない
+
+    def test_vision_failure_empty(self):
+        client = mock.MagicMock()
+        client.responses.create.return_value = mock.MagicMock(output_text="not json")
+        with mock.patch.dict(os.environ, {"FCC_VISION": "1"}), \
+                mock.patch("apps.common.utils.get_openai_client", return_value=client), \
+                mock.patch("apps.publish.material_check._image_b64", return_value="eA=="), \
+                mock.patch("builtins.print"):
+            self.assertEqual(fl.vision_labels(["https://x.test/1.jpg"]), [])
+
+    def test_valid_labels_and_grantee_code(self):
+        got = fl.valid_labels([lab("bcg-a2980", "a 2980"), lab("BCG-A2980", "A2980"), lab("??", "A2980")])
+        self.assertEqual(got, [{"fcc_id": "BCG-A2980", "model": "A2980", "source": "screen", "image_url": IMG}])
+        self.assertTrue(fl.grantee_code_ok("APPLE", "BCG-A2980"))
+        self.assertTrue(fl.grantee_code_ok("CASIO", "BBQS40W"))
+        self.assertFalse(fl.grantee_code_ok("APPLE", "IPH-04714"))
+        self.assertFalse(fl.grantee_code_ok("SEIKO", "BCG-A2980"))
+        self.assertFalse(fl.grantee_code_ok("APPLE", "BCG"))
 
 
 class ResolveWithResearchTest(NoNetworkBase):
