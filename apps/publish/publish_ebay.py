@@ -1595,83 +1595,30 @@ def _ys_pause_path(day):
     return _PROJECT_ROOT / "logs" / f"ys_publish_489_{day.isoformat()}.flag"
 
 
-def _ys_recovery_state(path):
-    if not path.exists():
-        return "open"
-    if path.with_suffix(".stop").exists():
-        return "paused"
-    if path.with_suffix(".ok").exists():
-        return "open"
-    age = time.time() - path.stat().st_mtime
-    if age >= 3600 and not path.with_suffix(".hour").exists():
-        return "hour"
-    if 300 <= age < 3600 and not path.with_suffix(".five").exists():
-        return "five"
-    return "paused"
-
-
-def _ys_publish_state(path):
-    _, retry_until = ys.access_pauses(path.parent / "ys_remaining_last_489.flag")
-    if time.time() < retry_until:
-        return "paused"
-    if os.environ.get("YS_PUBLISH_VPS") == "1":
-        return "paused" if path.exists() else "open"
-    if socket.gethostname().casefold() == "mouse":
-        return "open"
-    return _ys_recovery_state(path)
+def ys_pause_is_final() -> bool:
+    """出品489は端末ごとに日本時間の当日限り。再起動しても維持する。"""
+    return _ys_pause_path(ys.jst_today()).exists()
 
 
 def ys_publish_paused():
-    return _ys_publish_state(_ys_pause_path(ys.jst_today())) == "paused"
-
-
-def _ys_recovery_ok(response, url):
-    if response.status_code != 200:
-        return False
-    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', response.text, re.S)
-    if not m:
-        return False
-    try:
-        pp = json.loads(m[1])["props"]["pageProps"]
-        item, seller = pp["item"], pp["seller"]
-        stock = item["stock"]
-        return (not pp.get("error") and not pp.get("redirect")
-                and ys_item_url(f"{seller['id']}_{item['srid']}") == url
-                and type(stock.get("isAvailable")) is bool and type(stock.get("quantity")) is int)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return False
+    path = _ys_pause_path(ys.jst_today())
+    _, retry_until = ys.access_pauses(path.parent / "ys_remaining_last_489.flag")
+    return path.exists() or time.time() < retry_until
 
 
 def _ys_get(url: str) -> requests.Response:
     global _ys_last_access
-    path = _ys_pause_path(ys.jst_today())
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
-    state = _ys_publish_state(path)
-    probe = state in ("five", "hour")
-    if state == "paused" or (probe and not ys.claim_flag(path.with_suffix("." + state))):
-        if os.environ.get("YS_PUBLISH_VPS") == "1":
-            raise YsPublishPaused("YS HTTP 489 休止中")
-        raise RuntimeError("YS HTTP 489 休止中")
+    if ys_publish_paused():
+        raise YsPublishPaused("YS 出品休止中")
     try:
-        if probe:
-            print(f"[YS 489 PROBE] {state} {url}", flush=True)
         response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
-        ys.record_access_pause(path.parent / "ys_remaining_last_489.flag", response)
-        if probe:
-            ok = _ys_recovery_ok(response, url)
-            if ok:
-                ys.claim_flag(path.with_suffix(".ok"))
-            print(f"[YS 489 PROBE] {state} HTTP {response.status_code} 復旧={ok}", flush=True)
-            if not ok:
-                raise RuntimeError(f"YS 復旧未確認 HTTP {response.status_code}")
-        elif socket.gethostname().casefold() != "mouse" and response.status_code == 489:
-            if os.environ.get("YS_PUBLISH_VPS") != "1" and path.with_suffix(".ok").exists():
-                ys.claim_flag(path.with_suffix(".stop"))
-            else:
-                ys.claim_flag(path)
+        if response.status_code == 489:
+            ys.claim_flag(_ys_pause_path(ys.jst_today()))
             print(f"[YS 489] {socket.gethostname()} {url}", flush=True)
+        ys.record_access_pause(_ys_pause_path(ys.jst_today()).parent / "ys_remaining_last_489.flag", response)
         return response
     finally:
         _ys_last_access = time.time()
@@ -1692,7 +1639,7 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
     """
     url = ys_item_url(sku)
     resp = _ys_get(url)
-    if resp.status_code == 489 and os.environ.get("YS_PUBLISH_VPS") == "1":
+    if resp.status_code == 489:
         raise YsPublishPaused(f"YS 商品ページ HTTP 489: {url}")
     if resp.status_code == 404:
         raise YsItemUnavailableError(f"商品ページなし(404): {url}", state="削除")
@@ -4180,14 +4127,7 @@ WHERE EXISTS (
       AND v.last_checked_at >= @fcc_master_at
 );
 
--- ①''' YS の順番（2026-12-16 端末ごとの YS の割当）。@ys_pref = 1: YS を先（YS を処理できる mouse・hp-pc）、
--- 2: YS を最後（VPS・YS 停止中の端末は R/Y 等を先）、0: 仕入先の publish_priority のまま。YS 以外の順番は変えない。
--- 確保する前の残りの件数（YS／YS 以外。商品単位）を返し、担当の切り替えの判断に使う。
-DECLARE @ys_pref INT = 0;
-IF @ys_pref = 1
-    UPDATE @all SET prio = -2147483647 WHERE vendor_name = N'Yahoo!ショッピング';
-ELSE IF @ys_pref = 2
-    UPDATE @all SET prio = 2147483647 WHERE vendor_name = N'Yahoo!ショッピング';
+-- 仕入先の優先度は全端末で mst.vendors.publish_priority をそのまま使用する。
 DECLARE @ys_left INT = (SELECT COUNT(DISTINCT vendor_item_id) FROM @all WHERE vendor_name = N'Yahoo!ショッピング');
 DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, vendor_item_id FROM @all
                                                  WHERE vendor_name <> N'Yahoo!ショッピング') o);
@@ -4196,7 +4136,7 @@ DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, ve
 -- 出品日時は vendor_created_at。ラクマ・Yahoo!フリマは検索結果に出品日時が無く NULL なので、
 -- この仕組みで最初に取り込んだ日時（created_at）で代える。同じ日時は仕入先・商品IDの順。
 -- 2026-11-15 までは商品IDの順で、古い（仕入先で削除済みの多い）商品から確認していた。
--- 優先度は仕入先の mst.vendors.publish_priority（R → Y → MS → M）だけで、同じ優先度に別の仕入先の商品が混ざることはない。
+-- 優先度は仕入先の mst.vendors.publish_priority（YS → R → Y → MS → M）だけで、同じ優先度に別の仕入先の商品が混ざることはない。
 -- 同じ仕入先の中はカテゴリーを区別せず新しい順（2026-11-17 までは presets_price_ranges.category_priority も
 -- 加えていて、谷川② はペン・製図用品=1、カメラ系=2 のため、ペン系の候補が残る間はカメラ系が選ばれなかった。列は削除済み）。
 -- 2026-11-19 同じ優先度の中は、初回出品（このアカウントで trx.listings に行が無い商品）を先にし、初回出品は新しい順、
@@ -4298,19 +4238,7 @@ TAKE_ONE_NO_YS_SQL = TAKE_ONE_SQL.replace("DECLARE @skip_ys BIT = 0;", "DECLARE 
 TAKE_YS_PAUSED = "YS_PAUSED"
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
 
-# ===== 2026-12-16 端末ごとの YS の割当 =====
-# 12/16 は川島の残りの候補（非Collectibles 3,459件）が YS だけで、川島の担当の VPS 3台は 489 でその日の YS を止めていたため、
-# ログを出さずに 60秒待ちを繰り返して数時間ほぼ出品しなかった。一方 YS を処理できる mouse・hp-pc は BUZZ から離れなかった。
-#   ・YS を処理できる端末（VPS 以外で YS を止めていない。mouse・hp-pc）: YS を先に取る。担当を選ぶときは、
-#     出品できる YS の候補が未達の区分にあるアカウントを先にする。担当の YS が尽き、他のアカウントに YS があれば移る。
-#     どこにも YS が無ければ従来の順番（R/Y 等）。
-#   ・VPS・YS を止めている端末: R/Y 等を先に取る（YS は最後）。489 によるその端末の当日の YS 停止は従来どおり。
-#     停止が当日中続く（VPS の 489・hp-pc の復旧後の再 489）ときに区分に YS しか残っていなければ、EMPTY を書かずに
-#     担当を解放して他のアカウントへ移る（YS は mouse・hp-pc が出品する）。hp-pc の一時停止（5分・1時間後の復旧確認）は従来どおり待つ。
-TAKE_ONE_YS_FIRST_SQL = TAKE_ONE_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 1;")
-TAKE_ONE_YS_LAST_SQL = TAKE_ONE_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 2;")
-TAKE_ONE_NO_YS_SQL = TAKE_ONE_NO_YS_SQL.replace("DECLARE @ys_pref INT = 0;", "DECLARE @ys_pref INT = 2;")
-
+# 全端末で YS 候補のある担当を優先。出品489後は当日中、YSだけの担当を解放する。
 # アカウントの区分ごとの、出品できる YS／YS 以外の候補の件数（読み取りだけ。確保しない）。TAKE_ONE_SQL の ① 〜 ①'' と
 # 同じ条件で両区分を1回で数える。引数: @account, preset_group, ラクマ障害の判定のワーカー名, FCC ID の保留の2つ（fcc_take_params）。
 _TAKE_ONE_HEAD = TAKE_ONE_SQL.split("-- 最小優先度の候補を、")[0]
@@ -4326,7 +4254,7 @@ GROUP BY ISNULL(CAST(is_collectibles AS int), 0);
 
 YS_BRAND_ONLY_OFF = "DECLARE @ys_brand_only BIT = 0;"
 YS_BRAND_ONLY_ON = "DECLARE @ys_brand_only BIT = 1;"
-for _sql in (TAKE_ONE_SQL, TAKE_ONE_NO_YS_SQL, TAKE_ONE_YS_FIRST_SQL, TAKE_ONE_YS_LAST_SQL, YS_PROBE_SQL):
+for _sql in (TAKE_ONE_SQL, TAKE_ONE_NO_YS_SQL, YS_PROBE_SQL):
     assert _sql.count(YS_BRAND_ONLY_OFF) == 1
 
 
@@ -4344,21 +4272,7 @@ _ys_probe_cache: Dict[str, Tuple[float, Dict[str, int]]] = {}
 
 
 def ys_worker_mode() -> str:
-    """'ys': YS を先に取る（VPS 以外で、この端末が YS を止めていない）。'other': R/Y 等を先に取る（VPS・YS 停止中）。"""
-    if os.environ.get("YS_PUBLISH_VPS") == "1" or ys_publish_paused():
-        return "other"
-    return "ys"
-
-
-def ys_pause_is_final() -> bool:
-    """この端末の YS の停止が当日中続くか（VPS の 489、hp-pc の復旧後の再 489。mouse は止めない）。
-    hp-pc の 5分・1時間後の復旧確認を待つ間や、YS の Retry-After による短い停止は False（従来どおり待つ）。"""
-    path = _ys_pause_path(ys.jst_today())
-    if os.environ.get("YS_PUBLISH_VPS") == "1":
-        return path.exists()
-    if socket.gethostname().casefold() == "mouse":
-        return False
-    return path.with_suffix(".stop").exists()
+    return "other" if ys_publish_paused() else "ys"
 
 
 SQL_SELECT_YS_ELIGIBLE_ACCOUNTS = f"""
@@ -4441,9 +4355,9 @@ def ys_accounts_with_candidates(current_pc, exclude=()) -> Optional[Dict[str, in
 def account_route(current_pc, avoid_until, now=None):
     """
     担当を選ぶ前に、この端末の (mode, prefer, avoid) を決める（fetch_next_account_and_lock の引数。2026-12-16）。
-      mode  : ys_worker_mode()（'ys' = YS を処理できる / 'other' = VPS・YS 停止中）
+      mode  : ys_worker_mode()（'ys' = YS を処理できる / 'other' = YS 停止中）
       prefer: mode='ys' のとき、未達の区分に出品できる YS の候補があるアカウントを順位0に（どこにも無い・確認できない
-              ときは None = 従来の順番）。mode='other' は None（従来の順番。候補の中で R/Y 等を先に取る）。
+              ときは None = 従来の順番）。mode='other' は None（従来の順番。YS を除外する）。
       avoid : 期限内の取り直さないアカウント（RELEASE で解放した担当）。期限切れは消す。
     """
     now = time.time() if now is None else now
@@ -4481,13 +4395,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         t_start = time.time()
         try:
             with conn.cursor() as cur:
-                # YS 停止中は YS を外す。それ以外は端末ごとの YS の順番（2026-12-16。ys_worker_mode 参照）
-                if ys_publish_paused():
-                    sql = TAKE_ONE_NO_YS_SQL
-                elif os.environ.get("YS_PUBLISH_VPS") == "1":
-                    sql = TAKE_ONE_YS_LAST_SQL
-                else:
-                    sql = TAKE_ONE_YS_FIRST_SQL
+                sql = TAKE_ONE_NO_YS_SQL if ys_publish_paused() else TAKE_ONE_SQL
                 sql = take_one_sql_for_group(sql, preset_group)
                 cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                                            *fcc_take_params(account_name),
@@ -4569,7 +4477,7 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
       ("FINISHED", None, None)    … 両区分とも終了（DONE・EMPTY・LIMIT など）
       ("WAIT", None, 秒数)        … 他workerの処理中で枠が空いていない／ラクマの障害中。待って取り直す
       ("RELEASE", None, 理由)     … 未達の区分に YS しか残っておらず、この端末は当日 YS を出品できない。
-                                    EMPTY を書かずに担当を解放する（YS は mouse・hp-pc が出品する。2026-12-16）
+                                    EMPTY を書かずに担当を解放する（他の稼働可能な端末に任せる）
       ("SWITCH", None, 理由)      … YS を処理できる端末で、担当の未達の区分の YS が尽き、他のアカウントに YS がある。
                                     取った YS 以外の候補は手放し済み。担当を解放して YS のあるアカウントへ移る（2026-12-16）
 

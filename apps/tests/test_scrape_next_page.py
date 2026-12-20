@@ -534,8 +534,7 @@ class YsCategoryCollectTest(unittest.TestCase):
     def test_brand_groups_drop_plain_ys_candidates_only(self):
         # 2026-12-16 川島・貴文・谷川③・谷川④ は YS のブランドなしの preset を新規の候補にしない。BUZZ 等は従来どおり
         from apps.publish import publish_ebay as pe
-        all_sqls = (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.TAKE_ONE_YS_FIRST_SQL, pe.TAKE_ONE_YS_LAST_SQL,
-                    pe.YS_PROBE_SQL)
+        all_sqls = (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.YS_PROBE_SQL)
         for sql in all_sqls:
             self.assertEqual(sql.count(pe.YS_BRAND_ONLY_OFF), 1)
             self.assertNotIn(pe.YS_BRAND_ONLY_ON, sql)
@@ -653,7 +652,7 @@ class YsShopCheckTest(unittest.TestCase):
 
 
 class YsPublishPauseTest(unittest.TestCase):
-    def test_non_vps_recovery_windows_and_daily_reset(self):
+    def test_daily_stop_all_windows_hosts(self):
         from apps.publish import publish_ebay as pe
         from datetime import date
         from pathlib import Path
@@ -675,31 +674,15 @@ class YsPublishPauseTest(unittest.TestCase):
             self.assertIs(pe.take_one_vendor_item(conn, "川島", "vps", "川島"), pe.TAKE_YS_PAUSED)
             self.assertIn("DECLARE @skip_ys BIT = 1;", cur.execute.call_args.args[0])
             self.assertIn("DECLARE @skip_ys BIT = 0;", pe.TAKE_ONE_SQL)
-            import json
-            import time
-            url = "https://store.shopping.yahoo.co.jp/shop/1.html"
-            path = pe._ys_pause_path(day.return_value)
-            for age, expected in [(299, "paused"), (300, "five"), (3600, "hour")]:
-                with mock.patch.object(pe.time, "time", return_value=path.stat().st_mtime + age):
-                    self.assertEqual(pe._ys_recovery_state(path), expected)
-            os.utime(path, (time.time()-301, time.time()-301))
-            with mock.patch.object(pe.time, "sleep"):
-                with self.assertRaises(RuntimeError):
-                    pe._ys_get(url)
-                self.assertTrue(pe.ys_publish_paused())
-                os.utime(path, (time.time()-3601, time.time()-3601))
-                pp = {"seller": {"id": "shop"}, "item": {"srid": "1", "stock": {"quantity": 1, "isAvailable": True}}}
-                get.return_value = mock.Mock(status_code=200, text='<script id="__NEXT_DATA__">'+json.dumps(
-                    {"props":{"pageProps":pp}})+'</script>')
-                self.assertFalse(pe._ys_recovery_ok(get.return_value, url.replace("/1.", "/2.")))
-                pe._ys_get(url)
-                self.assertFalse(pe.ys_publish_paused())
-                get.return_value = mock.Mock(status_code=489)
-                pe._ys_get(url)
-                self.assertTrue(pe.ys_publish_paused())
-            host.return_value = "MOUSE"
-            self.assertFalse(pe.ys_publish_paused())
-            host.return_value = "hp-pc"
+            for name in ("MOUSE", "hp-pc"):
+                host.return_value = name
+                with mock.patch.object(pe.time, "sleep"):
+                    for age in (300, 3600, 7200):
+                        with mock.patch.object(pe.time, "time", return_value=pe.time.time() + age):
+                            self.assertTrue(pe.ys_pause_is_final())
+                            with self.assertRaises(pe.YsPublishPaused):
+                                pe._ys_get("https://example.invalid/")
+            get.assert_called_once()
             day.return_value = date(2026, 12, 13)
             self.assertFalse(pe.ys_publish_paused())
 

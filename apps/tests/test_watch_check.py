@@ -759,7 +759,7 @@ class FccTakeParamsTest(unittest.TestCase):
         from apps.publish import publish_ebay as pe
         n = len(pe.fcc_take_params())
         self.assertEqual(pe.YS_PROBE_SQL.count("?"), 3 + n)      # @account, preset_group, ワーカー名 + FCC の2つ
-        for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.TAKE_ONE_YS_FIRST_SQL, pe.TAKE_ONE_YS_LAST_SQL):
+        for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL):
             self.assertEqual(sql.count("?"), 8)
         src = inspect.getsource(pe)
         self.assertNotIn("smartwatch_take_params", src)

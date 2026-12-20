@@ -1,15 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-2026-12-16 端末ごとの YS（Yahoo!ショッピング）の割当のテスト（publish_ebay）。
-
-12/16 は川島の残りの候補（非Collectibles）が YS だけで、川島の担当の VPS 3台は 489 でその日の YS を止めていたため、
-60秒待ちを繰り返して数時間ほぼ出品しなかった。一方 YS を処理できる mouse・hp-pc は BUZZ から離れなかった。
-  - YS を処理できる端末（mouse・YS を止めていない hp-pc）: 区分の中で YS を先に取る。担当を選ぶときは
-    未達の区分に YS の候補があるアカウントを先にする。担当の YS が尽き、他のアカウントに YS があれば移る（SWITCH）。
-    どこにも YS が無ければ従来の順番。
-  - VPS: R/Y 等を先に取る（YS は最後）。489 の後に区分に YS しか残っていなければ、EMPTY を書かずに担当を解放し（RELEASE）、
-    しばらく取り直さずに他のアカウントへ移る。hp-pc の一時停止（5分・1時間後の復旧確認）は従来どおり待つ。
-  - 8台の上限・未達の条件・区分の処理枠は従来どおり。
+全端末でYS候補のある担当を優先し、仕入先マスター順で出品する。489後は当日YSのみ停止。
 
 テスト専用DB（test_account_listing_block と同じ nostock_test_blocked。最後に削除）で、本物の TAKE_ONE_SQL・
 fetch_next_account_and_lock・pick_next_item・main() を実行する（base 関数は test_take_one_order と同じ代わりの関数）。
@@ -88,7 +79,7 @@ class RoutingDbBase(SplitDbBase):
         self.addCleanup(p.stop)
 
     def flag_489(self, stop=False):
-        """この端末の当日の 489 フラグ（VPS は当日停止。hp-pc は .stop があれば当日停止、無ければ復旧確認待ち）。"""
+        """この端末の当日の489フラグ。"""
         path = pe._ys_pause_path(pe.ys.jst_today())
         path.write_text("489")
         if stop:
@@ -155,18 +146,24 @@ class TakeOneYsOrderTest(RoutingDbBase):
         self.y2 = self.cand("川島", YS, ys_prio)
 
     def test_ys_first_on_ys_worker(self):
-        # mouse・hp-pc: YS を先（仕入先の優先度より先）。YS の中は従来どおり新しい順。残りの件数は取る前の商品数
+        # mouse・hp-pc: YS を先（マスターの優先度0）。YS の中は従来どおり新しい順。残りの件数は取る前の商品数
         self.host("mouse")
-        self.seed(ys_prio=5)
+        self.seed(ys_prio=0)
         got, last = self.take_all()
         self.assertEqual([g[0] for g in got], [self.y2, self.y1, self.r1, self.m1])
         self.assertEqual([(g[1], g[2]) for g in got], [(2, 2), (1, 2), (0, 2), (0, 1)])
         self.assertIsNone(last)
 
-    def test_ys_last_on_vps(self):
-        # VPS（489 前）: R/Y 等を先に取り、YS は最後（YS の優先度が高くても）
+    def test_vps_follows_master(self):
         self.host("vps1", vps=True)
         self.seed(ys_prio=0)
+        got, last = self.take_all()
+        self.assertEqual([g[0] for g in got], [self.y2, self.y1, self.r1, self.m1])
+        self.assertIsNone(last)
+
+    def test_master_change_is_respected(self):
+        self.host("hp-pc")
+        self.seed(ys_prio=5)
         got, last = self.take_all()
         self.assertEqual([g[0] for g in got], [self.r1, self.m1, self.y2, self.y1])
         self.assertIsNone(last)
@@ -175,8 +172,8 @@ class TakeOneYsOrderTest(RoutingDbBase):
         # VPS（489 後）: YS を外す。YS しか無ければ枯渇（None）ではなく YS_PAUSED。YS は確保しない
         self.host("vps1", vps=True)
         self.flag_489()
-        self.cand("川島", YS, 5)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
+        self.cand("川島", YS, 0)
         got, last = self.take_all()
         self.assertEqual(got, [])
         self.assertIs(last, pe.TAKE_YS_PAUSED)
@@ -255,7 +252,7 @@ class PickRouteTest(RoutingDbBase):
         self.host("vps1", vps=True)
         self.flag_489()
         for _ in range(3):
-            self.cand("川島", YS, 5)
+            self.cand("川島", YS, 0)
         paused, state = {}, {}
         kind, _, reason = self.pick("川島", paused, state)
         self.assertEqual(kind, "RELEASE")
@@ -270,38 +267,25 @@ class PickRouteTest(RoutingDbBase):
         self.add_account("川島", post_target=500)
         self.host("vps1", vps=True)
         self.flag_489()
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         m = self.cand("川島", "メルカリ", 4)
         kind, row, _ = self.pick("川島", {}, {})
         self.assertEqual((kind, row["vendor_item_id"]), ("ROW", m))
 
-    def test_hp_pc_temporary_pause_still_waits(self):
-        # hp-pc の 489 直後（5分・1時間後の復旧確認を待つ間）は従来どおり待つ（担当を手放さない・EMPTY にしない）
+    def test_hp_pc_489_releases(self):
         self.add_account("川島", post_target=500)
         self.host("hp-pc")
         self.flag_489()
-        self.cand("川島", YS, 5)
-        kind, _, wait = self.pick("川島", {}, {})
-        self.assertEqual(kind, "WAIT")
-        self.assertGreater(wait, 0)
-        self.assertEqual(self.cls_state("川島"), (None, "DONE"))
-
-    def test_hp_pc_stop_releases(self):
-        # hp-pc の復旧後の再 489（.stop = 当日停止）は VPS と同じく解放する
-        self.add_account("川島", post_target=500)
-        self.host("hp-pc")
-        self.flag_489(stop=True)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         self.assertEqual(self.pick("川島", {}, {})[0], "RELEASE")
         self.assertEqual(self.cls_state("川島"), (None, "DONE"))
 
-    def test_mouse_ignores_489_and_takes_ys(self):
+    def test_mouse_489_releases(self):
         self.add_account("川島", post_target=500)
         self.host("mouse")
         self.flag_489()
-        y = self.cand("川島", YS, 5)
-        kind, row, _ = self.pick("川島", {}, {})
-        self.assertEqual((kind, row["vendor_item_id"]), ("ROW", y))
+        self.cand("川島", YS, 0)
+        self.assertEqual(self.pick("川島", {}, {})[0], "RELEASE")
 
     def test_mouse_switches_when_own_ys_runs_out(self):
         # 担当（BUZZ）の YS が尽き、川島に YS がある → 取った YS 以外の候補は手放して SWITCH
@@ -309,9 +293,9 @@ class PickRouteTest(RoutingDbBase):
             self.add_account(a, post_target=500)
         self.ys_range("BUZZ", "川島")
         self.host("mouse")
-        yb = self.cand("BUZZ", YS, 5)
+        yb = self.cand("BUZZ", YS, 0)
         self.cand("BUZZ", "メルカリ", 4)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         state = {}
         kind, row, _ = self.pick("BUZZ", {}, state)
         self.assertEqual((kind, row["vendor_item_id"]), ("ROW", yb))   # 自分の YS はまだ出品する
@@ -330,7 +314,7 @@ class PickRouteTest(RoutingDbBase):
         self.ys_range("BUZZ", "川島")
         self.host("hp-pc")
         m = self.cand("BUZZ", "メルカリ", 4)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         kind, row, _ = self.pick("BUZZ", {}, {"avoid": {"川島"}})
         self.assertEqual((kind, row["vendor_item_id"]), ("ROW", m))
         # 取り直さない期限が切れた後（avoid に無い）は従来どおり移る
@@ -368,7 +352,7 @@ class AccountRouteTest(RoutingDbBase):
     def test_ys_worker_prefers_accounts_with_ys(self):
         self.host("mouse")
         self.cand("BUZZ", "メルカリ", 4)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         mode, prefer, avoid = pe.account_route(self.PC, {})
         self.assertEqual((mode, prefer, avoid), ("ys", {"川島": 0}, []))
         a = pe.fetch_next_account_and_lock(self.conn, self.PC, prefer=prefer, avoid=avoid)
@@ -379,14 +363,14 @@ class AccountRouteTest(RoutingDbBase):
         self.cand("BUZZ", "メルカリ", 4)
         self.assertEqual(pe.account_route(self.PC, {}), ("ys", None, []))
         # 途中で YS が増えた: 確認結果の使い回しの期限（YS_PROBE_TTL_SEC）の後に数え直して優先する
-        self.cand("貴文", YS, 5)
+        self.cand("貴文", YS, 0)
         self.assertEqual(pe.account_route(self.PC, {})[1], None)  # 期限内は使い回す（DB の負荷を抑える）
         with mock.patch.object(pe, "YS_PROBE_TTL_SEC", 0):
             self.assertEqual(pe.account_route(self.PC, {})[1], {"貴文": 0})
 
     def test_ys_in_done_class_or_full_account_is_not_preferred(self):
         self.host("mouse")
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         self.sql("UPDATE mst.ebay_accounts SET close_reason = 'DONE' WHERE account = N'川島'")
         self.conn.commit()
         self.assertIsNone(pe.account_route(self.PC, {})[1])
@@ -397,9 +381,11 @@ class AccountRouteTest(RoutingDbBase):
         pe._ys_probe_cache.clear()
         self.assertIsNone(pe.account_route(self.PC, {})[1])
 
-    def test_vps_and_paused_worker_keep_existing_order_without_probe(self):
+    def test_vps_prefers_ys_then_stops_after_489(self):
         self.host("vps1", vps=True)
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
+        self.assertEqual(pe.account_route(self.PC, {}), ("ys", {"川島": 0}, []))
+        self.flag_489()
         with mock.patch.object(pe, "ys_accounts_with_candidates") as probe:
             self.assertEqual(pe.account_route("vps1", {}), ("other", None, []))
             probe.assert_not_called()
@@ -413,7 +399,7 @@ class AccountRouteTest(RoutingDbBase):
 
     def test_probe_failure_falls_back(self):
         self.host("mouse")
-        self.cand("川島", YS, 5)
+        self.cand("川島", YS, 0)
         with mock.patch.object(pe, "get_sql_server_connection", side_effect=RuntimeError("db down")):
             self.assertEqual(pe.account_route(self.PC, {}), ("ys", None, []))
 
@@ -475,7 +461,7 @@ class MainRouteTest(RoutingDbBase):
         # 川島を先に割り当てさせる（他の稼働中: 川島 2台・貴文 3台）
         for pc, a in (("vps2", "川島"), ("vps3", "川島"), ("vps4", "貴文"), ("vps5", "貴文"), ("vps6", "貴文")):
             self.add_pc(pc, a)
-        ys_skus = [self.cand("川島", YS, 5) for _ in range(3)]
+        ys_skus = [self.cand("川島", YS, 0) for _ in range(3)]
         m = [self.cand("貴文", "メルカリ", 4) for _ in range(2)]
         calls = self.run_main("vps1")
         self.assertEqual(calls["post"], [("貴文", m[1]), ("貴文", m[0])])
@@ -500,9 +486,9 @@ class MainRouteTest(RoutingDbBase):
         self.add_account("川島", post_target=2)
         self.ys_range("BUZZ", "川島")
         self.add_pc("mouse")
-        yb = self.cand("BUZZ", YS, 5)
+        yb = self.cand("BUZZ", YS, 0)
         mb = [self.cand("BUZZ", "メルカリ", 4) for _ in range(3)]
-        yk = [self.cand("川島", YS, 5) for _ in range(2)]
+        yk = [self.cand("川島", YS, 0) for _ in range(2)]
         calls = self.run_main("mouse")
         # 最初は両方に YS がある → 従来の順（BUZZ）。BUZZ の YS が尽きたら川島（YS）へ SWITCH。その後 BUZZ のメルカリ
         self.assertEqual(calls["post"], [("BUZZ", yb), ("川島", yk[1]), ("川島", yk[0]), ("BUZZ", mb[2]), ("BUZZ", mb[1])])
@@ -519,7 +505,7 @@ class MainRouteTest(RoutingDbBase):
         self.ys_range("BUZZ", "川島")
         self.add_pc("mouse")
         mb = self.cand("BUZZ", "メルカリ", 4)
-        yk = self.cand("川島", YS, 5)
+        yk = self.cand("川島", YS, 0)
         calls = self.run_main("mouse")
         self.assertEqual(calls["post"], [("川島", yk), ("BUZZ", mb)])
 
