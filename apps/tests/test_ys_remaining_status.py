@@ -152,7 +152,8 @@ class BackOrderTest(Base):
             "BackOrder だが isBackOrder=false": dict(shipping="BackOrder", back=False, qty=0),
             "BackOrder だが isBackOrder 不明": dict(shipping="BackOrder", back=None, qty=0),
             "isBackOrder=true だが shippingType 不明": dict(shipping=None, back=True, qty=0),
-            "isBackOrder=true だが別の shippingType": dict(shipping="Waiting", back=True, qty=0),
+            # 2026-12-20: Waiting は入荷待ちとして終了対象になったため、未知の値で確認する
+            "isBackOrder=true だが別の shippingType": dict(shipping="Unknown", back=True, qty=0),
             "取り寄せでも販売中の表示でない": dict(shipping="BackOrder", back=True, on_sale=False),
             "取り寄せでも isOnSale 不明": dict(shipping="BackOrder", back=True, on_sale=None),
         }
@@ -378,6 +379,86 @@ class MadeToOrderTest(Base):
         # 「[YS SKIP] l-co_43-1597 在庫なし・取り寄せ・予約 hasMadeToOrder」を確認（import 時の副作用があるためここでは読まない）
         self.assertTrue(cr.ys.variant_reason({"individualItemList": [
             {"skuId": "x", "stock": {"isAvailable": True}, "delivery": {"shippingType": "MadeToOrder"}}],
+            "applicablePrice": 1}, check_sku_stock=False))
+
+
+# ---------- 2026-12-20: 入荷待ち（谷川④ 138016813027 10keiya_169707） ----------
+K_URL = f"{HOST}/10keiya/169707.html"
+
+
+def waiting_page(**kw):
+    kw.setdefault("seller", "10keiya")
+    kw.setdefault("code", "169707")
+    kw.setdefault("shipping", "Waiting")
+    kw.setdefault("back", True)
+    kw.setdefault("qty", 28)
+    return item_page(**kw)
+
+
+class WaitingTest(Base):
+    def test_real_case_is_lead_time_over(self):
+        # 12/20 実測: isAvailable=True quantity=28 shippingType=Waiting isBackOrder=True
+        self.assertEqual(self.run_check({K_URL: [waiting_page()]}, detail={})[0], ("納期超過", None))
+        self.assertEqual(self.run_check({K_URL: [waiting_page()]})[0], ("納期超過", None))
+
+    def test_sold_out_has_priority(self):
+        # 12/07 turuya783/325564: Waiting・isBackOrder=true でも isAvailable=false なら売り切れ（従来どおり）
+        self.assertEqual(self.run_check({K_URL: [waiting_page(available=False, qty=0)]})[0], ("売り切れ", None))
+
+    def test_not_explicit_waiting_is_not_ended(self):
+        cases = {
+            "Waiting だが isBackOrder=false": dict(back=False),
+            "Waiting だが isBackOrder 不明": dict(back=None),
+            "Waiting だが isBackOrder が文字列": dict(back="true"),
+            "販売中の表示でない": dict(on_sale=False),
+            "isOnSale 不明": dict(on_sale=None),
+            "isAvailable 不明": dict(available=None),
+            "大文字小文字違い": dict(shipping="waiting"),
+            "壊れた値（list）": dict(shipping=["Waiting"]),
+            "ストア営業中でない": dict(is_open=False),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_check({K_URL: [waiting_page(**kw)]})[0], ("判定不可", None))
+
+    def test_network_failure_is_not_ended(self):
+        for name, resp in {"5xx": Resp(503), "429": Resp(429), "タイムアウト": requests.Timeout("t"),
+                           "通信エラー": requests.ConnectionError("down"), "__NEXT_DATA__ なし": Resp(200)}.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_check({K_URL: [resp]})[0], ("判定不可", None))
+
+    def test_existing_results_unchanged(self):
+        self.assertEqual(self.run_check({K_URL: [waiting_page(shipping="InStock", back=False)]})[0],
+                         ("販売中", 11000))
+        for st in ("BackOrder", "MadeToOrder"):
+            with self.subTest(st):
+                self.assertEqual(self.run_check({K_URL: [waiting_page(shipping=st)]})[0], ("納期超過", None))
+
+    def test_recheck_flow_same_as_back_order(self):
+        # 初回は後回し（RETRY_WAIT_SEC=60秒以上あとの再取得）、再取得でも 納期超過 の時だけ既存の終了処理
+        self.assertGreaterEqual(cr.RETRY_WAIT_SEC, 60)
+        sync = SyncFlowTest("test_back_order_first_pass_is_deferred")
+        calls, cur = sync.run_sync("納期超過", sku="10keiya_169707")
+        calls.delete.assert_not_called()
+        calls.update.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_LT)
+        calls, _ = sync.run_sync("納期超過", retry_reason=cr.YS_WAIT_LT, sku="10keiya_169707")
+        self.assertEqual(calls.delete.call_args.args[1:], ("10keiya_169707", cr.YS_VENDOR_NAME, "納期超過"))
+        # 再取得で判定不可・別の原因なら終了しない（在庫品への復帰は test_existing_results_unchanged の 販売中）
+        for status in ("判定不可", cr.YS_NOLT_STATUS):
+            with self.subTest(status):
+                calls, _ = sync.run_sync(status, retry_reason=cr.YS_WAIT_LT, sku="10keiya_169707")
+                calls.delete.assert_not_called()
+
+    def test_new_listing_is_blocked(self):
+        # 新規・再出品は既存の経路（InStock 以外は 配送条件NG）で除外済み。変更なしの回帰テスト
+        from apps.publish import publish_ebay as pe
+        rec = {"item_condition_id": None, "ys_shipping_type": "Waiting", "ys_back_order": True}
+        self.assertEqual(pe.ys_listing_ng_reason(rec, None)[0], "配送条件NG")
+        rec = {"item_condition_id": None, "ys_shipping_type": "Waiting", "ys_back_order": False}
+        self.assertEqual(pe.ys_listing_ng_reason(rec, None)[0], "配送条件NG")
+        self.assertTrue(cr.ys.variant_reason({"individualItemList": [
+            {"skuId": "x", "stock": {"isAvailable": True}, "delivery": {"shippingType": "Waiting"}}],
             "applicablePrice": 1}, check_sku_stock=False))
 
 

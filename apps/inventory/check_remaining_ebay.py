@@ -459,7 +459,9 @@ def _ys_nolt_reason(it: dict, text: str) -> Optional[str]:
 
 
 # 明示的に仕入対象外の配送区分（isBackOrder=true と両方そろった時だけ。check_ys_item_status の最後）
-YS_UNSOURCEABLE_SHIPPING = {"BackOrder": "取り寄せ", "MadeToOrder": "受注生産"}
+# 2026-12-20: 入荷待ち（Waiting）も追加。実例: 谷川④ 138016813027 10keiya_169707（isAvailable=True quantity=28
+# shippingType=Waiting isBackOrder=True）。在庫数量が正でも仕入対象外（売り切れ・isOnSale/isBackOrder の確認は従来どおり）。
+YS_UNSOURCEABLE_SHIPPING = {"BackOrder": "取り寄せ", "MadeToOrder": "受注生産", "Waiting": "入荷待ち"}
 
 
 def _ys_variant_detail(it: dict) -> str:
@@ -592,6 +594,7 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     ストアトップが正規の営業ページでも可。上のコメント）。
     明示的な取り寄せ（shippingType=BackOrder かつ isBackOrder=true）は 納期超過（2026-12-16）。
     明示的な受注生産（shippingType=MadeToOrder かつ isBackOrder=true）も 納期超過（2026-12-18）。
+    明示的な入荷待ち（shippingType=Waiting かつ isBackOrder=true）も 納期超過（2026-12-20）。
     明示的な予約商品（ys.preorder_release_date: 配送方法が予約商品だけ・未来の発売予定日）も 納期超過（2026-12-17）。
     それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・予約・
     購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
@@ -710,7 +713,9 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     # isBackOrder=True）は「YS 在庫品か確定できない」の判定不可が続いていた。
     st = delivery.get("shippingType")
     label = YS_UNSOURCEABLE_SHIPPING.get(st) if isinstance(st, str) else None   # 壊れた値（list 等）で例外にしない
-    if it.get("isOnSale") is True and label and delivery.get("isBackOrder") is True:
+    # 2026-12-20: 入荷待ちは在庫ありの表示（isAvailable=true）が確かな時だけ（不明・不正値は判定不可のまま）
+    if (it.get("isOnSale") is True and label and delivery.get("isBackOrder") is True
+            and (st != "Waiting" or available is True)):
         print(f"[YS BACKORDER] {url} {label}（shippingType={delivery.get('shippingType')}・isBackOrder=true）"
               f"→ 納期超過（仕入対象外）", flush=True)
         return "納期超過", None
