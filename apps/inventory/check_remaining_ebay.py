@@ -122,9 +122,10 @@ YS_MULTI_STATUS = "複数バリエーション"
 # 商品データから確かめられた時だけ、同じく再取得で確認して終了（_ys_link_variants）。複数SKU とは状態・印を分ける。
 YS_WAIT_LINKV = "retry_ys_link"   # 既存の印の最長（13文字）を超えない
 YS_LINKV_STATUS = "別ページ選択肢"
+YS_PERIOD_STATUS, YS_WAIT_PERIOD = "販売期間終了", "retry_ys_end"
 YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI,
-                       YS_LINKV_STATUS: YS_WAIT_LINKV}
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI, YS_WAIT_LINKV)
+                       YS_LINKV_STATUS: YS_WAIT_LINKV, YS_PERIOD_STATUS: YS_WAIT_PERIOD}
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI, YS_WAIT_LINKV, YS_WAIT_PERIOD)
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -585,6 +586,64 @@ def _ys_hold(url: str, cause: str) -> tuple[Status, Optional[int]]:
     return "判定不可", None
 
 
+def _ys_reload_signature(it):
+    """単一の選択可能なSKUと商品本体が同じ価格・納期で仕入れ可能な場合のみ比較用の値を返す。"""
+    variants = it.get("individualItemList")
+    if not isinstance(variants, list) or len(variants) != 1 or not isinstance(variants[0], dict):
+        return None
+    sku = variants[0]
+    sid = sku.get("skuId")
+    if not isinstance(sid, str) or not sid.strip() or type(sku.get("needsReload")) is not bool:
+        return None
+    stock, delivery = sku.get("stock"), sku.get("delivery")
+    base, ship = it.get("stock"), it.get("delivery")
+    if not all(isinstance(x, dict) for x in (stock, delivery, base, ship)):
+        return None
+    price = it.get("applicablePrice")
+    if (it.get("isOnSale") is not True or it.get("isNormalPurchaseDisable") is not False
+            or it.get("isAfterSalePeriod") or it.get("isBeforeSalePeriod") or it.get("multipleVariations")
+            or base.get("isAvailable") is not True or base.get("isReserveOverdraft")
+            or (base.get("quantity") is not None and base["quantity"] != stock.get("quantity"))
+            or stock.get("isAvailable") is not True or stock.get("isReserveOverdraft") is not False
+            or type(stock.get("quantity")) is not int or stock["quantity"] <= 0
+            or sku.get("isPreOrder") is not False or type(price) is not int or price <= 0
+            or "price" not in sku or sku["price"] not in (None, price)
+            or any(d.get("shippingType") != "InStock" or d.get("isBackOrder") is not False for d in (delivery, ship))
+            or not delivery.get("messageText") or delivery["messageText"] != ship.get("messageText")
+            or _ys_delivery_schema_error(it) or ys.preorder_release_date(it) is not None):
+        return None
+    # SKU価格がnullの時は、唯一の選択肢に追加料金がないことも確認する。
+    opts = it.get("individualItemOptionList")
+    if not isinstance(opts, list) or len(opts) != 1 or not isinstance(opts[0], dict):
+        return None
+    choices = opts[0].get("choiceList")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    name, value = opts[0].get("name"), choice.get("name")
+    if (not name or not value or choice.get("isSelectable") is not True or choice.get("charge", -1) not in (None, 0)
+            or sku.get("optionList") != [{"name": name, "choiceName": value}]
+            or it.get("skuIdList") != [{sid: [{"choiceName": value}]}]):
+        return None
+    days, _ = ys.detail_days(it)
+    if days is None or not 0 <= days <= ys.MAX_DAYS:
+        return None
+    return sid, name, value, price, days, delivery["messageText"]
+
+
+def _ys_confirm_single_sku(url, it):
+    try:
+        sig = _ys_reload_signature(it)
+        if not sig or it["individualItemList"][0]["needsReload"] is not True:
+            return False
+        kind, pp, _ = _ys_classify(url)  # 同じ店舗・同じ商品。既存のアクセス間隔・489停止を守る
+        seller = pp.get("seller") or {}
+        return (kind == YS_OK and seller.get("isOpen") is True and not seller.get("isSuspend")
+                and not seller.get("isClose") and _ys_reload_signature(pp["item"]) == sig)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int]]:
     """
     (status, price_jpy)。
@@ -656,6 +715,13 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         ops_stats.note_cause(f"YS ストア営業中でない isOpen={seller.get('isOpen')} isSuspend={seller.get('isSuspend')} "
                              f"isClose={seller.get('isClose')}")
         return "判定不可", None
+    if it.get("isAfterSalePeriod") is True:
+        end = it.get("salePeriodEnd")
+        if (it.get("isOnSale") is False and it.get("isBeforeSalePeriod") is False
+                and type(end) is int and 0 < end <= time.time()):
+            print(f"[YS_PERIOD] {url} 販売期間終了 end={end}", flush=True)
+            return YS_PERIOD_STATUS, None
+        return _ys_hold(url, "販売期間情報の矛盾")
     if available is False:
         return "売り切れ", None
     # 2026-12-17: 明示的な予約商品（配送方法が「予約商品」だけ・未来の発売予定日。InStock 表示でも）は仕入対象外。
@@ -676,6 +742,14 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
                 return _ys_hold(url, f"納期を確認できない（配送データの形式が不正: {bad}）")
             days, text = ys.detail_days(it)
             detail.update(days=days, text=text, lt=ys.handling_days(days))
+            variants = it.get("individualItemList")
+            if (isinstance(variants, list) and len(variants) == 1 and isinstance(variants[0], dict)
+                    and variants[0].get("needsReload") and not it.get("multipleVariations")):
+                if _ys_confirm_single_sku(url, it):
+                    print(f"[YS_SKU] {url} 単一SKUの在庫・価格・納期を再取得で確認", flush=True)
+                    return "販売中", price
+                print(f"[YS_VARIANT] {url} 再確認できない {_ys_variant_detail(it)}", flush=True)
+                return _ys_hold(url, "選択肢・SKUの再確認が必要")
             if days is None:
                 # 2026-12-17: 納期の表示が空・なし・日数を特定できない文言なら 納期不明（後回しの再取得でも同じ時に
                 # 終了）。到着日の形式の異常・項目の欠け・否定の語・確定した納期の書き方は終了しない（_ys_nolt_reason）。
@@ -1369,7 +1443,7 @@ def process_status_and_sync(
         # 5. 終了系ステータス → eBay削除
         # =====================
         if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS,
-                      YS_MULTI_STATUS, YS_LINKV_STATUS}:
+                      YS_MULTI_STATUS, YS_LINKV_STATUS, YS_PERIOD_STATUS}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)

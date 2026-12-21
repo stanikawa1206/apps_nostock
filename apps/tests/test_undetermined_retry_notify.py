@@ -130,9 +130,11 @@ class PullRemainingTargetsTest(unittest.TestCase):
 
     def test_sql_defers_marked_rows(self):
         sql = self.pull(None)[1]
-        self.assertIn(f"v.remaining_check_by = N'{cr.RETRY_WAIT_MARK}'", sql)
+        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_PERIOD):
+            self.assertIn(f"N'{mark}'", cr.RETRY_MARKS_SQL)
+        self.assertIn(f"OR (v.remaining_check_by IN ({cr.RETRY_MARKS_SQL})", sql)
         self.assertIn(f"DATEADD(SECOND, -{cr.RETRY_WAIT_SEC}, SYSDATETIME())", sql)
-        self.assertIn(f"ORDER BY CASE WHEN v.remaining_check_by = N'{cr.RETRY_WAIT_MARK}' THEN 1 ELSE 0 END", sql)
+        self.assertIn(f"ORDER BY CASE WHEN v.remaining_check_by IN ({cr.RETRY_MARKS_SQL}) THEN 1 ELSE 0 END", sql)
         self.assertIn("deleted.remaining_check_by", sql)
         self.assertEqual(cr.RETRY_WAIT_SEC, 60)
 
