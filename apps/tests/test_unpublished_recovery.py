@@ -370,6 +370,11 @@ class OrphanPendingDbTest(unittest.TestCase):
             cur.execute("IF OBJECT_ID('trx.vendor_item') IS NULL CREATE TABLE trx.vendor_item ("
                         "vendor_item_id NVARCHAR(200) PRIMARY KEY, [出品状況] NVARCHAR(100), "
                         "[出品状況詳細] NVARCHAR(1000), 出品不可flg BIT)")
+            cur.execute("IF SCHEMA_ID('mst') IS NULL EXEC('CREATE SCHEMA mst')")
+            cur.execute("ALTER TABLE trx.vendor_item ADD vendor_name NVARCHAR(100) DEFAULT N'メルカリ', "
+                        "preset NVARCHAR(200), title_jp NVARCHAR(512)")
+            cur.execute("CREATE TABLE mst.presets_lookup(preset NVARCHAR(200), vendor_name NVARCHAR(100), default_brand_en NVARCHAR(100))")
+            cur.execute("CREATE TABLE mst.presets_brand(default_brand_en NVARCHAR(100), brand_name_ja NVARCHAR(100), is_publish_blocked BIT)")
             cur.execute(SQL_FILE.read_text(encoding="utf-8"))
             cur.execute(SQL_FILE_RECREATE.read_text(encoding="utf-8"))
             cur.execute(SQL_FILE_STREAK.read_text(encoding="utf-8"))
@@ -417,6 +422,23 @@ class OrphanPendingDbTest(unittest.TestCase):
                                           publish_code=publish_code)
         rec = {"vendor_item_id": "SKU1", "vendor_name": "メルカリ"}
         pe.mark_listing_state_unknown(self.conn, rec, "BUZZ②", "SKU1", err, True)
+
+    def test_blocked_brand_never_republishes(self):
+        self._pending()
+        cur = self.conn.cursor()
+        cur.execute("INSERT mst.presets_brand VALUES ('FOSSIL',N'フォッシル',1)")
+        cur.execute("INSERT mst.presets_lookup VALUES ('p',N'メルカリ','FOSSIL')")
+        cur.execute("UPDATE trx.vendor_item SET preset='p'")
+        self.conn.commit()
+        try:
+            with mock.patch.object(pe, "retry_orphan_republish") as retry:
+                pe._retry_one_orphan(self.conn, dict(account="BUZZ②", vendor_item_id="SKU1",
+                    vendor_name="メルカリ", attempts=0, offer_fail_streak=0))
+                retry.assert_not_called()
+            self.assertEqual(self._row()[0][0], "stopped")
+        finally:
+            cur.execute("DELETE mst.presets_brand; DELETE mst.presets_lookup")
+            self.conn.commit()
 
     def _row(self):
         cur = self.conn.cursor()

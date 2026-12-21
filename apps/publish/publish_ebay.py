@@ -1632,6 +1632,27 @@ def _ys_html_to_text(s: str) -> str:
     return "\n".join(ln for ln in lines if ln).strip()
 
 
+def ys_product_information(item):
+    """同じ商品レスポンス内の本文を優先順に読む。ストアの案内だけなら保留を続ける。"""
+    primary = _ys_html_to_text(item.get("information") or "")
+    if primary:
+        return primary
+    for field in ("caption", "freeSpace1", "freeSpace2", "freeSpaceSmartPhone"):
+        raw = item.get(field)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        raw = re.sub(r"(?is)<!--.*?-->|<(script|style|iframe)\b[^>]*>.*?</\1\s*>", " ", raw)
+        raw = re.sub(r"(?i)</(?:tr|p|li|div|h[1-6])\s*>", "<br>", raw)
+        text = _ys_html_to_text(raw)
+        text = re.split(r"■送料・発送・同梱について|■並行販売について|【問い合わせ先】", text, 1)[0]
+        text = re.sub(r"(?i)https?://[^\s<>]+|[\w.+-]+@[\w.-]+\.\w+", " ", text)
+        text = "\n".join(line for line in text.splitlines()
+                         if not re.search(r"店舗並行販売|ご注文後.{0,12}在庫|ご注文をキャンセル|マイ・オークション|お気に入り登録|お問い合わせ先", line))
+        if re.search(r"仕様|素材|型番|ブランド|商品名|状態|ランク|サイズ|付属|実寸|商品番号|品番|カラー|レザー|寸法|[0-9]\s*(?:cm|mm)|material|condition|measurements", text, re.I):
+            return text.strip()
+    return ""
+
+
 def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict[str, Any]:
     """
     parse_detail_personal / parse_detail_rakuma と同じ形の rec dict を返す（YS 固有の値は ys_* に入れる）。
@@ -1690,7 +1711,7 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
     postage = pp.get("postage") or {}
     genre_ids = [int(x.get("id")) for x in ((it.get("genreCategory") or {}).get("categoryPathsIgnoreShopping") or [])
                  if str(x.get("id") or "").isdigit()]
-    info = _ys_html_to_text(it.get("information") or "")
+    info = ys_product_information(it)
     brand_field = re.search(r"(?:\[ブランド名\]|【ブランド(?:名)?】|(?:^|\n)ブランド(?:名)?[：:])[ \t]*([^\n\[【]+)", info)
     condition = YS_PAGE_CONDITIONS.get(it.get("usedCondition"))
     if condition is None:
@@ -1808,6 +1829,23 @@ def ys_resolve_brand(conn, rec: Dict[str, Any]) -> Tuple[Optional[str], str]:
         if brand_check.norm(inferred) in brand_check.norm(title + "\n" + description):
             return canonical(inferred), "商品名・説明でブランド表記を確認"
     return "Unbranded", "商品ページ・商品名・説明からブランドを特定できず"
+
+
+def blocked_listing_brand(conn, brand, rec):
+    """全仕入先共通。英訳の化石等を拾わないよう、ブランド欄と仕入元の原題を使う。"""
+    names = {brand_check.norm(x).strip() for x in [brand, *(rec.get("ys_brand_names") or [])] if x}
+    title = brand_check.norm(rec.get("title_jp") or "")
+    with conn.cursor() as cur:
+        cur.execute("SELECT default_brand_en, brand_name_ja FROM mst.presets_brand WHERE is_publish_blocked=1")
+        for en, ja in cur.fetchall():
+            for alias in (en, ja):
+                if not alias or not alias.strip():
+                    continue
+                if brand_check.norm(alias).strip() in names or (
+                    not rec.get("is_collectibles") and re.search(brand_check._alias_re(alias), title)
+                ):
+                    return en or ja
+    return None
 
 
 def heavy_check_detail(
@@ -1977,7 +2015,7 @@ def heavy_check_detail(
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
     # === Yahoo!ショッピング: 在庫品・送料無料・納期・状態・メンズ区分・ブランド（2026-12-07） ===
-    # プリセットはショップ単位でブランドが無い（default_brand_en = ''）ので、商品ページのブランドを
+    # プリセットはカテゴリー単位でブランドが無い（default_brand_en = ''）ので、商品ページのブランドを
     # mst.presets_brand に照合して Item Specifics の Brand とブランド判定（5.9・6.2）に使う。決まらなければ出品しない。
     if vendor_name == YS_VENDOR_NAME:
         if rec.get("item_condition_id") is None:
@@ -1999,6 +2037,16 @@ def heavy_check_detail(
             writes_since_commit += 1
             writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
             return None, debug_unavailable_dump, writes_since_commit, 1, 0
+
+    # A方式では商品詳細で初めてわかるブランドもある。DB照合エラーは出品に進めない。
+    blocked = blocked_listing_brand(conn, default_brand_en, dict(rec, is_collectibles=category_group in card_listing_check.CARD_CATEGORY_GROUPS))
+    if blocked:
+        print(f"[BRAND BLOCK] sku={sku} brand={blocked}", flush=True)
+        rec["listing_head"] = "保留(ブランド出品停止)"
+        rec["listing_detail"] = blocked
+        upsert_vendor_item(conn, rec)
+        writes_since_commit = _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT)
+        return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
     # === 出品できない商品として控えてある商品・その同じ商品（2026-12-02 apps/common/listing_block.py） ===
     # vendor_item の整理で出品不可flg が消えた SKU と、eBay が偽物関連で削除した商品を別の仕入先から出すのを止める。
@@ -3312,6 +3360,14 @@ def retry_pending_orphan_republishes(conn, acct: str) -> None:
 
 def _retry_one_orphan(conn, row: dict) -> None:
     acct, sku = row["account"], row["vendor_item_id"]
+    with conn.cursor() as cur:
+        cur.execute("""SELECT p.default_brand_en, v.title_jp FROM trx.vendor_item v
+            LEFT JOIN mst.presets_lookup p ON p.preset=v.preset AND p.vendor_name=v.vendor_name
+            WHERE v.vendor_name=? AND v.vendor_item_id=?""", row["vendor_name"], sku)
+        item = cur.fetchone()
+    if not item or blocked_listing_brand(conn, item[0], {"title_jp": item[1], "is_collectibles": row.get("is_collectibles")}):
+        _finish_orphan_retry(conn, row, "stopped", error="出品停止ブランドまたは商品未確認")
+        return
     res = retry_orphan_republish(acct, sku, row["offer_id"], row["orphan_listing_id"], row["since_utc"],
                                  recreate_payload=_orphan_recreate_payload(conn, row))
     new_offer_id = res.get("offer_id")
@@ -4081,18 +4137,11 @@ WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
   )
 OPTION (MAXDOP 1);
 
--- ①⁰ YS のカテゴリー×ブランド（2026-12-16。@ys_brand_only = 1 は apps/common/yahoo_shopping.BRAND_PRESET_GROUPS の
--- 川島・貴文・谷川③・谷川④ だけ。take_one_sql_for_group で置き換える）。YS は、ブランド別の preset（lookup の brand_id <> 0 かつ
--- default_brand_en あり）の商品だけを新規の候補にする。従来のブランドなしの preset（スカーフmenYS 等）は既存出品の管理用で、
--- 新規の候補にしない。他のアカウント（BUZZ 等）は従来どおり（同じカテゴリーグループのブランド別の preset の商品も候補になる）。
-DECLARE @ys_brand_only BIT = 0;
-IF @ys_brand_only = 1
-    DELETE a FROM @all a
-    WHERE a.vendor_name = N'Yahoo!ショッピング'
-      AND NOT EXISTS (
-          SELECT 1 FROM mst.presets_lookup pl
-          WHERE pl.preset = a.preset AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en, N'') <> N''
-      );
+-- 旧Bは既存出品の管理専用。収集前の古いジョブが残る期間も全アカウントでAだけを使う。
+DELETE a FROM @all a
+WHERE a.vendor_name = N'Yahoo!ショッピング'
+  AND EXISTS (SELECT 1 FROM mst.presets_lookup pl WHERE pl.preset = a.preset
+              AND pl.vendor_name=a.vendor_name AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en,N'') <> N'');
 
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
@@ -4252,17 +4301,6 @@ FROM @all
 GROUP BY ISNULL(CAST(is_collectibles AS int), 0);
 """
 
-YS_BRAND_ONLY_OFF = "DECLARE @ys_brand_only BIT = 0;"
-YS_BRAND_ONLY_ON = "DECLARE @ys_brand_only BIT = 1;"
-for _sql in (TAKE_ONE_SQL, TAKE_ONE_NO_YS_SQL, YS_PROBE_SQL):
-    assert _sql.count(YS_BRAND_ONLY_OFF) == 1
-
-
-def take_one_sql_for_group(sql, preset_group):
-    """YS をカテゴリー×ブランドに切り替えたグループ（ys.BRAND_PRESET_GROUPS）は、ブランドなしの YS の preset を候補から外す版。"""
-    return sql.replace(YS_BRAND_ONLY_OFF, YS_BRAND_ONLY_ON) if ys.is_brand_preset_group(preset_group) else sql
-
-
 # 担当の選び直し・切り替えのための YS の候補の確認結果を使い回す秒数（アカウントごとに base 関数を1回評価する。数秒/件）
 YS_PROBE_TTL_SEC = 300
 # 区分に YS しか残っておらず当日中 YS を出品できない端末が担当を解放したとき、そのアカウントを取り直さない秒数
@@ -4331,7 +4369,7 @@ def ys_accounts_with_candidates(current_pc, exclude=()) -> Optional[Dict[str, in
             cached = _ys_probe_cache.get(account)
             if not cached or time.time() - cached[0] >= YS_PROBE_TTL_SEC:
                 t0 = time.time()
-                cur.execute(take_one_sql_for_group(YS_PROBE_SQL, group),
+                cur.execute(YS_PROBE_SQL,
                             (account, group, get_processing_by(), *fcc_take_params(account)))
                 counts = {listing_class.COLLECTIBLES if r[0] else listing_class.NON_COLLECTIBLES: int(r[1] or 0)
                           for r in cur.fetchall()}
@@ -4396,7 +4434,6 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         try:
             with conn.cursor() as cur:
                 sql = TAKE_ONE_NO_YS_SQL if ys_publish_paused() else TAKE_ONE_SQL
-                sql = take_one_sql_for_group(sql, preset_group)
                 cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                                            *fcc_take_params(account_name),
                                            TAKE_ONE_CANDIDATE_LIMIT, processing_by))

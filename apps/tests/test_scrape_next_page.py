@@ -450,7 +450,7 @@ class YsDistributedTest(unittest.TestCase):
         self.assertEqual((sw.json.loads(ids), vn, p1, p2), (["s_1", "s_2"], sw.YS_VENDOR_NAME, "スカーフmenYS", "スカーフmenYS"))
         self.assertEqual(sw.ys_existing_brand_presets(self.conn, sw.YS_VENDOR_NAME, "x", []), {})
 
-    def test_fetch_active_sets_ys_brand_id_only_for_brand_presets(self):
+    def test_fetch_active_skips_brand_presets(self):
         from apps.inventory import fetch_active_ebay as fa
         self.cur.fetchall.return_value = [(sw.YS_VENDOR_NAME,)]
         base = {k: v for k, v in self.payload.items() if k not in ("ys_distributed", "ys_search")}
@@ -467,7 +467,7 @@ class YsDistributedTest(unittest.TestCase):
                 for c in self.cur.execute.call_args_list if "INSERT INTO trx.scrape_job" in c.args[0]}
         self.assertNotIn("ys_brand_id", jobs["スカーフmenYS"])
         self.assertNotIn("ys_brand_id", jobs["旧YS"])
-        self.assertEqual(jobs["エルメススカーフmenYS"]["ys_brand_id"], 77)
+        self.assertNotIn("エルメススカーフmenYS", jobs)
 
     def test_timeout_kills_only_child_and_marks_error(self):
         with mock.patch.object(sw.multiprocessing, "get_context") as context, \
@@ -531,33 +531,12 @@ class YsCategoryCollectTest(unittest.TestCase):
             self.assertEqual(pe.publish_one_sku("test", "s_" + "a" * 49), 2)
             connect.assert_not_called()
 
-    def test_brand_groups_drop_plain_ys_candidates_only(self):
-        # 2026-12-16 川島・貴文・谷川③・谷川④ は YS のブランドなしの preset を新規の候補にしない。BUZZ 等は従来どおり
+    def test_only_category_for_all_accounts(self):
         from apps.publish import publish_ebay as pe
-        all_sqls = (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.YS_PROBE_SQL)
-        for sql in all_sqls:
-            self.assertEqual(sql.count(pe.YS_BRAND_ONLY_OFF), 1)
-            self.assertNotIn(pe.YS_BRAND_ONLY_ON, sql)
-            for group in ("BUZZ", "BUZZ②", None, ""):
-                self.assertEqual(pe.take_one_sql_for_group(sql, group), sql)
-            for group in ("川島", "貴文", "谷川③", "谷川④"):
-                on = pe.take_one_sql_for_group(sql, group)
-                self.assertEqual(on.count(pe.YS_BRAND_ONLY_ON), 1)
-                # 引数の数・順番は変えない（? の数が同じ）
-                self.assertEqual(on.count("?"), sql.count("?"))
-        self.assertEqual(pe.TAKE_ONE_SQL.count("?"), 8)   # 2026-12-17 スマートウォッチの4つ → FCC ID の保留の2つ
-        block = pe.TAKE_ONE_SQL.split(pe.YS_BRAND_ONLY_OFF)[1].split("-- ①'")[0]
-        self.assertIn("a.vendor_name = N'Yahoo!ショッピング'", block)
-        self.assertIn("pl.brand_id <> 0", block)
-        self.assertIn("default_brand_en", block)
-        # 候補を読んだ（INSERT INTO @all）後、YS の件数（@ys_left）を数える前に外す
-        sql = pe.TAKE_ONE_SQL
-        self.assertLess(sql.index("INSERT INTO @all"), sql.index(pe.YS_BRAND_ONLY_OFF))
-        self.assertLess(sql.index(pe.YS_BRAND_ONLY_OFF), sql.index("DECLARE @ys_left"))
-
-    def test_take_one_uses_group_variant(self):
-        from apps.publish import publish_ebay as pe
-        for group, flag in (("川島", pe.YS_BRAND_ONLY_ON), ("BUZZ", pe.YS_BRAND_ONLY_OFF)):
+        for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.YS_PROBE_SQL):
+            self.assertIn("pl.brand_id <> 0", sql)
+            self.assertNotIn("@ys_brand_only", sql)
+        for group, flag in (("川島","pl.brand_id <> 0"), ("BUZZ","pl.brand_id <> 0")):
             conn = mock.MagicMock()
             cur = conn.cursor.return_value.__enter__.return_value
             cur.description = [("cand_count",), ("rakuma_paused_count",)]

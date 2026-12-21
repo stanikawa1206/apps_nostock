@@ -29,6 +29,7 @@ inventory_loop.py
 """
 
 import json
+import re
 import logging
 import os
 import sys
@@ -370,6 +371,34 @@ def outage_covered_vendors(since: datetime) -> set:
     return out
 
 
+# Aではカテゴリーとプリセットが1対1。既知の5組と通知済みの組は再通知しない。
+YS_CAP_HISTORY = LOG_PATH.with_name("ys_category_caps.json")
+YS_KNOWN_CAPS = {"腕時計YS/5980", "腕時計menYS/5980", "腕時計menYS/7260",
+                 "ネックレスYS/19800", "ブレスレットYS/29424"}
+
+
+def notify_new_ys_caps(expected):
+    if not expected:
+        return
+    try:
+        seen = set(json.loads(YS_CAP_HISTORY.read_text(encoding="utf-8"))) if YS_CAP_HISTORY.exists() else set()
+        new = {}
+        for jid, _, _, preset, msg in expected:
+            m = re.match(r"\[YS INCOMPLETE\] (\d+)[〜～]([0-9]+)円", msg)
+            if not m or m[1] != m[2]:
+                log(f"[YS] 上限の価格を取得できません: {msg}")
+                continue
+            key = f"{preset}/{m[1]}"
+            if key not in seen and key not in YS_KNOWN_CAPS:
+                new[key] = f"job_id={jid} {preset} {msg}"
+        if new and send_mail("【YS】初めて1,500件を超えたカテゴリーと価格", "\n".join(new.values())):
+            tmp = YS_CAP_HISTORY.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(seen.union(new)), ensure_ascii=False), encoding="utf-8")
+            tmp.replace(YS_CAP_HISTORY)
+    except (OSError, ValueError, TypeError) as exc:
+        log(f"[YS] 上限通知履歴エラー: {exc}")
+
+
 def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_started: Optional[datetime]):
     """
     このサイクルで投入したジョブのうち error で終わったものを記録し、同じ処理（ジョブ種別・仕入先・プリセット）が
@@ -388,11 +417,12 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
 
     incomplete = [r for r in rows if (r[4] or "").startswith("[YS INCOMPLETE]")]
     if incomplete:
-        # 2026-12-19: 同一価格 1,500件超をおすすめ順で上限まで正常に読んだ想定内の部分取得（印あり）はログだけ。
+        # 2026-12-19: 同一価格 1,500件超をおすすめ順で上限まで正常に読んだ想定内の部分取得（印あり）は新規の組のみ通知。
         # 印のないもの（上限までの取得が確認できない・異常な取得不足）は従来どおり初回からメールする。
         expected = [r for r in incomplete if YS_CAPPED_EXPECTED_MARK in (r[4] or "")]
+        notify_new_ys_caps(expected)
         for jid, _, _, preset, msg in expected:
-            log(f"[サイクル {cycle_no}] YS 取得上限（想定内のためメールしない）: job_id={jid} {preset} {msg}")
+            log(f"[サイクル {cycle_no}] YS 取得上限（想定内・新規の組のみ通知）: job_id={jid} {preset} {msg}")
         abnormal = [r for r in incomplete if r not in expected]
         if abnormal:
             details = "\n".join(f"job_id={jid} {preset} {msg}" for jid, _, _, preset, msg in abnormal)

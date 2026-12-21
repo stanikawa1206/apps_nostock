@@ -2,7 +2,7 @@
 """
 2026-12-19 YS の想定内の部分取得の都度メールを止める変更のテスト（inventory_loop.notify_error_jobs 側。モックのみ）。
 
-- [YS INCOMPLETE] に想定内の印（apps.common.yahoo_shopping.YS_CAPPED_EXPECTED_MARK）があるものはログだけ・メールしない。
+- [YS INCOMPLETE] に想定内の印（apps.common.yahoo_shopping.YS_CAPPED_EXPECTED_MARK）があるものは初出の組だけメールする。
 - 印のない [YS INCOMPLETE]（旧形式・異常な取得不足）は従来どおり初回からメール。
 - 実際の取得失敗（traceback 等）は従来どおり「2サイクル連続」の判定でメール。
 
@@ -57,7 +57,7 @@ class NotifyErrorJobsTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def ok_row(self, jid=21):
-        return (jid, "fetch_active_ebay", self.YS, "Citizen腕時計YS",
+        return (jid, "fetch_active_ebay", self.YS, "腕時計YS",
                 f"[YS INCOMPLETE] 5980〜5980円 総件数=3298 取得=1500 保存=0 {ys.YS_CAPPED_EXPECTED_MARK}")
 
     def ng_row(self, jid=22):
@@ -67,13 +67,23 @@ class NotifyErrorJobsTest(unittest.TestCase):
     def notify(self, rows, prev_keys=(), prev=None):
         il.notify_error_jobs(_FakeErrorJobConn(rows, prev_keys), 3, self.STARTED, prev)
 
+    def test_new_price_once_even_after_restart(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(il, "YS_CAP_HISTORY", Path(d)/"caps.json"):
+            row = (*self.ok_row()[:3], "長財布menYS", self.ok_row()[4])
+            self.notify([row, row])
+            self.notify([row])
+            self.assertEqual(len(self.mails), 1)
+            self.assertIn("長財布menYS", self.mails[0][1])
+
     def test_mark_is_shared(self):
         self.assertEqual(il.YS_CAPPED_EXPECTED_MARK, ys.YS_CAPPED_EXPECTED_MARK)
 
     def test_expected_is_logged_without_mail(self):
         self.notify([self.ok_row()])
         self.assertEqual(self.mails, [])
-        self.assertTrue(any("想定内のためメールしない" in s and "job_id=21" in s and "5980" in s for s in self.logs))
+        self.assertTrue(any("想定内・新規の組のみ通知" in s and "job_id=21" in s and "5980" in s for s in self.logs))
 
     def test_unmarked_incomplete_still_mails_on_first_cycle(self):
         self.notify([self.ok_row(), self.ng_row()])

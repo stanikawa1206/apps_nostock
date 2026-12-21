@@ -11,20 +11,7 @@ MAX_SKU_LENGTH = 50  # 暫定: 店IDを含む商品IDをそのままeBayのSKU�
 # （scrape_worker が error_message に付け、inventory_loop は印のあるものだけ都度メールを送らずログに残す）
 YS_CAPPED_EXPECTED_MARK = "[想定内: おすすめ順で上限まで取得]"
 
-# ===== 2026-12-16 YS の新規収集をカテゴリー×ブランドに切り替えるアカウント（mst.ebay_accounts.preset_group） =====
-# ユーザー指示: 川島・貴文・谷川③・谷川④ だけ。BUZZ 等の他のアカウントは従来のカテゴリー単位（ブランドなし）のまま。
-#   - lookup: この4グループが YS の価格帯を持つカテゴリーグループに、ブランド別の preset（ブランド名＋カテゴリー名＋(men)＋YS。
-#     brand_id は Yahoo!ショッピングのブランドID = mst.vendor_brand_map の vendor_brand_id）を作る（daily_check）。
-#     従来のブランドなしの preset（スカーフmenYS 等）は、他のアカウントが新規出品に使う間か、既存出品が残る間だけ残す
-#     （既存出品の価格改定・価格範囲外の終了・売切の終了の管理用）。
-#   - 出品候補: この4グループは YS のブランドなしの preset の商品を新規の候補にしない（publish_ebay の TAKE_ONE_SQL）。
-#   - 同じ商品をブランドなしのジョブとブランド別のジョブの両方が見たときは、ブランド別の preset を残す（scrape_worker）。
-BRAND_PRESET_GROUPS = ("川島", "貴文", "谷川③", "谷川④")
-
-
-def is_brand_preset_group(preset_group) -> bool:
-    return (preset_group or "").strip() in BRAND_PRESET_GROUPS
-
+# YSの新規収集は全アカウントでカテゴリー単位。旧ブランド別は在庫管理用。
 
 def category_list_url(mall_base, category_id, brand_id, query) -> str:
     """モール全体のカテゴリー一覧の URL。brand_id があればブランドで絞った一覧（/category/{cid}/{brandid}/brand/。
@@ -61,8 +48,7 @@ def brand_mismatch(item, brand_id, children=()):
 
 
 def preset_to_write(job_preset, job_is_brand, existing_preset, existing_is_brand) -> str:
-    """vendor_item.preset に書く preset。ブランドなしのジョブは、ブランド別の preset が付いた商品の preset を
-    書き換えない（同じ商品が両方の一覧に出るため。書き換えると対象4アカウントの候補から外れる）。それ以外はジョブの preset。"""
+    """既存出品で参照中の旧ブランド別presetだけ維持する。"""
     if not job_is_brand and existing_preset and existing_is_brand:
         return existing_preset
     return job_preset

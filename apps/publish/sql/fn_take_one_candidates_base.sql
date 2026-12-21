@@ -103,7 +103,8 @@ RETURN
             -- 1ブランド名につき1行に集約してから結合する（is_high_risk_brandはOR的にMAXで合成）。
             SELECT
                 default_brand_en,
-                MAX(CAST(is_high_risk_brand AS INT)) AS is_high_risk_brand
+                MAX(CAST(is_high_risk_brand AS INT)) AS is_high_risk_brand,
+                MAX(CAST(is_publish_blocked AS INT)) AS is_publish_blocked
             FROM mst.presets_brand
             WHERE default_brand_en IS NOT NULL AND default_brand_en <> N''
             GROUP BY default_brand_en
@@ -116,6 +117,15 @@ RETURN
             -- ① 基本条件（処理対象）
             -- ============================================================
             v.processing_at IS NULL
+            AND ISNULL(pb.is_publish_blocked, 0) = 0
+            -- A方式のブランド未確定商品は日本語商品名も確認。英訳のFossil（化石）には依存しない。
+            AND NOT EXISTS (
+                SELECT 1 FROM mst.presets_brand banned
+                WHERE banned.is_publish_blocked = 1
+                  AND NULLIF(pl.default_brand_en,N'') IS NULL
+                  AND (CHARINDEX(NULLIF(banned.brand_name_ja,N''), v.title_jp) > 0
+                       OR CHARINDEX(NULLIF(banned.default_brand_en,N''), v.title_jp) > 0)
+            )
             AND (v.status = N'販売中' OR v.status IS NULL)
             AND ISNULL(v.出品不可flg, 0) = 0
             -- YSの担当と価格帯は上のpresets_price_rangesで決定。店舗条件と同一presetの収集完了を確認。

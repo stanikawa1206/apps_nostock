@@ -2342,16 +2342,16 @@ SELECT v.vendor_item_id, v.preset
 FROM trx.vendor_item v
 JOIN OPENJSON(?) j ON j.value = v.vendor_item_id
 JOIN mst.presets_lookup pl ON pl.preset = v.preset AND pl.vendor_name = v.vendor_name
-WHERE v.vendor_name = ? AND v.preset <> ? AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en, N'') <> N''
+WHERE EXISTS (SELECT 1 FROM trx.listings l WHERE l.vendor_name=v.vendor_name
+              AND l.vendor_item_id=v.vendor_item_id AND l.is_deleted=0)
+  AND v.vendor_name = ? AND v.preset <> ? AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en, N'') <> N''
   AND pl.category_group = (SELECT TOP (1) category_group FROM mst.presets_lookup WHERE preset = ?)
 """
 
 
 def ys_existing_brand_presets(conn, vendor_name: str, job_preset: str, item_ids) -> Dict[str, str]:
     """
-    ブランドなしのジョブ（従来のカテゴリー単位の preset）が保存する商品のうち、同じカテゴリーグループのブランド別の
-    preset（lookup の brand_id <> 0 かつ default_brand_en あり）が既に付いている商品の {商品ID: その preset}。2026-12-16 カテゴリー×ブランドの切替:
-    同じ商品が両方の一覧に出るため、ブランドなしのジョブがブランド別の preset を上書きしない（ys.preset_to_write）。
+    未終了の出品だけ旧Bの参照を維持する。未出品の商品は再収集時にAへ移す。
     """
     found: Dict[str, str] = {}
     if not item_ids or SIMULATE:

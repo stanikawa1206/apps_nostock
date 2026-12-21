@@ -50,6 +50,7 @@ OBJECTS = [
         WHERE c.preset_group = @preset_group AND v.processing_at IS NULL)')""",
     # 2026-12-07 TAKE_ONE_SQL の ①''（スマートウォッチ）が読む本番の列（SQL Server は既存の表の列名をコンパイル時に確かめる）
     "IF COL_LENGTH('trx.vendor_item', N'出品状況') IS NULL ALTER TABLE trx.vendor_item ADD [出品状況] NVARCHAR(100) NULL",
+    "IF COL_LENGTH('mst.presets_lookup', 'brand_id') IS NULL ALTER TABLE mst.presets_lookup ADD brand_id INT NULL, default_brand_en NVARCHAR(200) NULL",
     "IF COL_LENGTH('mst.presets_lookup', 'vendor_name') IS NULL ALTER TABLE mst.presets_lookup ADD vendor_name NVARCHAR(100) NULL",
     # 2026-12-17 TAKE_ONE_SQL の ①''（無線対応の腕時計の FCC ID）が読む列と表
     "IF COL_LENGTH('trx.vendor_item', 'last_checked_at') IS NULL ALTER TABLE trx.vendor_item ADD last_checked_at DATETIME2 NULL",

@@ -27,9 +27,12 @@ YS_DISTRIBUTED = os.environ.get("YS_DISTRIBUTED") == "1"
 # 店を指定しないカテゴリー横断の検索にする（scrape_worker が商品ごとに店のインボイス・キャンセル率を確かめる。2026-12-08）。
 YS_VENDOR_CODE = "YS"
 YS_SEARCH_CATEGORY = "category"
-# 2026-12-10 応急処置。直列収集が30分を超えるため、定期実行だけ一時停止。
-YS_PAUSED_SCHEDULED_PRESETS = {"長財布menYS", "二つ折り財布menYS"}
 INLINE_MANUAL_TIMEOUT_SEC = 30 * 60
+
+
+def is_ys_brand_preset(p) -> bool:
+    """カテゴリー×ブランドの YS preset（ブランド名あり・brand_id = Yahoo!ショッピングのブランドID）。"""
+    return bool(p.get("default_brand_en")) and int(p.get("brand_id") or 0) > 0
 
 
 def run_inline_manual_jobs(job_ids):
@@ -129,14 +132,8 @@ def main(argv=None):
         with conn.cursor() as cur:
             cur.execute("SELECT vendor_name FROM mst.vendors WHERE vendor_code = ?", YS_VENDOR_CODE)
             ys_vendor_names = {r[0] for r in cur.fetchall()}
-        if not args.vendor and not YS_DISTRIBUTED:
-            scheduled = []
-            for preset in presets:
-                if preset["vendor_name"] in ys_vendor_names and preset["preset"] in YS_PAUSED_SCHEDULED_PRESETS:
-                    print(f"[YS] 定期収集を一時停止中: {preset['preset']}", flush=True)
-                    continue
-                scheduled.append(preset)
-            presets = scheduled
+        # A方式。旧Bは在庫確認専用。手動・定期ともブランド検索を投入しない。
+        presets = [p for p in presets if p["vendor_name"] not in ys_vendor_names or not is_ys_brand_preset(p)]
         inline_job_ids = []
 
         # === job 登録 ===
@@ -160,10 +157,6 @@ def main(argv=None):
                 is_ys = p["vendor_name"] in ys_vendor_names
                 if is_ys:
                     payload["ys_search"] = YS_SEARCH_CATEGORY
-                    # 2026-12-16 カテゴリー×ブランドの preset（ブランド名あり・brand_id = Yahoo!ショッピングのブランドID）だけ
-                    # ブランドで絞った一覧を読む。従来のブランドなしの preset には入れない（カテゴリー一覧のまま）。
-                    if p.get("default_brand_en") and int(p.get("brand_id") or 0) > 0:
-                        payload["ys_brand_id"] = int(p["brand_id"])
                     if YS_DISTRIBUTED and not args.vendor:
                         payload["ys_distributed"] = 1
 

@@ -53,6 +53,11 @@ class RoutingDbBase(SplitDbBase):
     def setUp(self):
         super().setUp()
         self.sql("DELETE FROM trx.test_cand; DELETE FROM mst.presets_price_ranges; DELETE FROM mst.control;")
+        # The candidate stub returns preset p. Match the production mode being tested.
+        brand = bool(getattr(pe, "YS_BRAND_ONLY_ON", None))
+        self.sql("DELETE FROM mst.presets_lookup WHERE preset=N'p'")
+        self.sql("INSERT mst.presets_lookup(preset,category_id,vendor_name,brand_id,default_brand_en) VALUES (N'p',1,?,?,?)",
+                 YS, 1 if brand else 0, "b" if brand else "")
         self.conn.commit()
         pe._ys_probe_cache.clear()
         self.addCleanup(pe._ys_probe_cache.clear)

@@ -1135,6 +1135,11 @@ def load_lookup_sources(cur):
         """),
         # 未終了のeBay出品（全アカウント）を アカウント×仕入先×preset で数える。
         # preset が NULL（商品データが無い・preset未設定）の出品も1行に数える。
+        # 既存の出品が参照する旧YSプリセットはブランドマスターが変わっても同じ内容で残す。
+        "ys_previous": q(f"""
+            SELECT {', '.join(LOOKUP_INSERT_COLUMNS)} FROM mst.presets_lookup
+            WHERE vendor_name = N'Yahoo!ショッピング'
+        """),
         "listings": q("""
             SELECT l.account, vd.vendor_code, v.preset, COUNT(*) AS cnt
             FROM trx.listings AS l
@@ -1316,7 +1321,9 @@ def generate_preset_rows(src):
     for v in vendors:
         if v.vendor_code != YS_VENDOR_CODE:
             continue
-        for group_name in YS_CATEGORY_GROUPS:
+        groups = dict.fromkeys(YS_CATEGORY_GROUPS)
+        groups.update((r.category_group, None) for r in src.get("price_ranges", ()) if r.vendor_code == YS_VENDOR_CODE)
+        for group_name in groups:
             cg = group_by_name.get(group_name)
             if not cg:
                 continue
@@ -1485,6 +1492,10 @@ def build_presets_lookup(src):
             "skip": p["skip"],
             "rows": p["rows"],
         })
+    referenced = {r.preset for r in src["listings"] if r.vendor_code == YS_VENDOR_CODE and r.cnt}
+    current = {r[0] for r in rows}
+    keep = referenced - current
+    rows.extend(tuple(r) for r in src.get("ys_previous", ()) if r[0] in keep)
     return rows, results
 
 
