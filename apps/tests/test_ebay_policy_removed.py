@@ -151,7 +151,8 @@ class PricePutFailureTest(unittest.TestCase):
         offer = {"status": "PUBLISHED", "listing": {"listingStatus": "ACTIVE", "listingId": "L1"},
                  "pricingSummary": {"price": {"value": "149.99"}}}
         conn = ng_conn or mock.MagicMock()
-        with mock.patch.object(ebay_api, "get_access_token_new", return_value="T"), \
+        with mock.patch.object(ebay_api.policy_event, "set_result"), \
+                mock.patch.object(ebay_api, "get_access_token_new", return_value="T"), \
                 mock.patch.object(ebay_api, "_inventory_find_offer_by_sku",
                                   return_value={"kind": "found", "offer_id": "O1"}), \
                 mock.patch.object(ebay_api, "_inventory_get_offer", return_value=offer), \
@@ -178,10 +179,38 @@ class PricePutFailureTest(unittest.TestCase):
         self.assertNotIn("ng_flag_error", out)
         delete.assert_called_once_with("谷川④", "SKU1", out["error"], "eBayポリシー削除(25097)")
 
+    def test_25097_deadlock_retries_only_flag_with_new_connection(self):
+        first, second = mock.MagicMock(), mock.MagicMock()
+        first.cursor.return_value.execute.side_effect = Exception("40001", "deadlock (1205) (SQLExecDirectW)")
+        with mock.patch.object(ebay_api, "get_sql_server_connection", side_effect=[first, second]), \
+                mock.patch.object(ebay_api.time, "sleep") as sleep, \
+                mock.patch.object(ebay_api, "_delete_listing_after_price_failure", return_value=True) as delete, \
+                mock.patch.object(ebay_api.policy_event, "set_result") as record:
+            out = ebay_api._end_after_policy_removal("A", "SKU1", "25097", "100")
+        first.close.assert_called_once()
+        first.commit.assert_not_called()
+        sleep.assert_called_once_with(0.5)
+        second.cursor.return_value.execute.assert_called_once_with(
+            first.cursor.return_value.execute.call_args.args[0], ("SKU1",))
+        second.commit.assert_called_once()
+        second.close.assert_called_once()
+        delete.assert_called_once()
+        record.assert_not_called()
+        self.assertNotIn("ng_flag_error", out)
+
+    def test_25097_repeated_deadlocks_still_report_and_end_once(self):
+        conn = mock.MagicMock()
+        conn.cursor.return_value.execute.side_effect = Exception("40001", "deadlock (1205)")
+        out, delete = self.put(POLICY_25097, ng_conn=conn)
+        self.assertEqual(conn.close.call_count, 3)
+        self.assertIn("(1205)", out["ng_flag_error"])
+        delete.assert_called_once()
+
     def test_25097_ng_flag_failure_is_reported_and_end_continues(self):
         conn = mock.MagicMock()
         conn.cursor.return_value.execute.side_effect = RuntimeError("timeout")
         out, delete = self.put(POLICY_25097, ng_conn=conn)
+        conn.close.assert_called_once()
         self.assertIn("RuntimeError: timeout", out["ng_flag_error"])
         delete.assert_called_once()   # 出品の終了・DB反映は続ける
         conn2 = mock.MagicMock()

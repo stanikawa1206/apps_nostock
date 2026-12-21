@@ -2082,23 +2082,34 @@ def _end_after_policy_removal(account: str, sku: str, error_message: str, old_pr
     GetItem で終了を確かめて DB を削除済みにする。出品不可にできなかった場合は ng_flag_error に内容を入れる
     （呼び出し元が通知する。DB の終了反映は続ける）。
     """
+    # SQL Server 1205 はトランザクションが取り消される。接続を閉じ、フラグ更新だけ再試行する。
     ng_flag_error = None
-    try:
-        conn = get_sql_server_connection()
+    for attempt in range(3):
         try:
-            cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE trx.vendor_item
-                SET 出品不可flg = 1
-                WHERE vendor_item_id = ?
-            """, (sku,))
-            if cursor.rowcount == 0:
+            conn = get_sql_server_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE trx.vendor_item
+                    SET 出品不可flg = 1
+                    WHERE vendor_item_id = ?
+                """, (sku,))
+                missing = cursor.rowcount == 0
+                conn.commit()
+            finally:
+                conn.close()
+            if missing:
                 ng_flag_error = "trx.vendor_item に該当の行がありません"
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception as e:
-        ng_flag_error = f"{type(e).__name__}: {e}"[:300]
+            break
+        except Exception as e:
+            if "(1205)" in str(e) and attempt < 2:
+                delay = 0.5 * (attempt + 1)
+                print(f"[POLICY_REMOVED_NG_FLAG_RETRY] account={account} sku={sku} "
+                      f"deadlock=1205 retry={attempt + 1} delay={delay}s", flush=True)
+                time.sleep(delay)
+                continue
+            ng_flag_error = f"{type(e).__name__}: {e}"[:300]
+            break
     if ng_flag_error:
         print(f"[POLICY_REMOVED_NG_FLAG_FAILED] account={account} sku={sku} {ng_flag_error}", flush=True)
 
