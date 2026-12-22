@@ -88,7 +88,7 @@ from apps.publish.material_check import (
     adjust_title_materials, check_material_with_cache, description_material_note, ensure_title_labels, material_labels,
 )
 from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en
-from apps.publish import card_listing_check
+from apps.publish import card_listing_check, source_checks
 from apps.publish import brand_check
 from apps.publish.novelty_check import novelty_reason
 from apps.publish import ivory_check
@@ -2032,6 +2032,14 @@ def heavy_check_detail(
                 print(f"  └─ [YS] Brand={default_brand_en}（革小物の登録ブランドID照合）", flush=True)
         else:
             ys_ng = ys_listing_ng_reason(rec, department, category_id_ebay)
+        if not ys_ng and category_group in ("デジカメ", "ビデオカメラ", "レンズ"):
+            problem = source_checks.camera_problem(category_group, type_ebay, rec)
+            if not problem and category_group == "レンズ":
+                type_ebay, reason = yahoo.lens_type_from_title(rec.get("title_jp"))
+                if not type_ebay:
+                    problem = reason
+            if problem:
+                ys_ng = ("保留(カメラ種別)", problem)
         if not ys_ng and not default_brand_en:
             ys_brand, ys_why = ys_resolve_brand(conn, rec)
             if ys_brand:
@@ -2135,7 +2143,11 @@ def heavy_check_detail(
     # 偽物疑いと同じく 出品不可flg=1 にして候補から外す（毎回の再判定をしない）。
     if category_group in card_listing_check.CARD_CATEGORY_GROUPS:
         card_attrs = rec.get("card_attributes") if vendor_name == "メルカリshops" else rec.get("item_attributes")
-        card_ng = card_listing_check.card_listing_ng(
+        card_ng = None
+        if vendor_name in (source_checks.R, yahoo.VENDOR_NAME, YS_VENDOR_NAME):
+            card_attrs, card_ng = source_checks.card_evidence(vendor_name, category_group, rec, CARD_GRADER_VALUE_IDS)
+            rec["item_attributes"] = card_attrs
+        card_ng = card_ng or card_listing_check.card_listing_ng(
             vendor_name, rec.get("title_jp"), card_attrs,
             parse_card_grade_text, CARD_GRADER_VALUE_IDS, CARD_GRADE_VALUE_IDS,
         )
@@ -2145,11 +2157,12 @@ def heavy_check_detail(
             rec["listing_head"] = ng_head
             rec["listing_detail"] = ng_reason
             upsert_vendor_item(conn, rec)
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE trx.vendor_item SET 出品不可flg = 1 WHERE vendor_name = ? AND vendor_item_id = ?",
-                    vendor_name, sku,
-                )
+            if ng_head != source_checks.HOLD:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE trx.vendor_item SET 出品不可flg = 1 WHERE vendor_name = ? AND vendor_item_id = ?",
+                        vendor_name, sku,
+                    )
             writes_since_commit += 1
             writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
             return None, debug_unavailable_dump, writes_since_commit, 1, 0
@@ -4180,6 +4193,13 @@ BEGIN
     DELETE FROM @all WHERE vendor_name = N'ラクマ';
     SET @rakuma_paused = @@ROWCOUNT;
 END
+
+-- 再確認待ちを同じ処理で取り直さない。仕入先が情報を更新した場合は再判定。
+DELETE a FROM @all a
+JOIN trx.vendor_item v ON v.vendor_name=a.vendor_name AND v.vendor_item_id=a.vendor_item_id
+WHERE v.出品状況 IN (N'保留(トレカ確認)',N'保留(カメラ種別)')
+  AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
+  AND (v.vendor_updated_at IS NULL OR v.vendor_updated_at <= v.last_checked_at);
 
 -- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
 -- 「保留(FCC ID未確認)」の商品は、最後の確認（last_checked_at）から @fcc_days 日の間は候補にしない（保留の商品で

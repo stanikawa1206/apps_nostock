@@ -1,0 +1,111 @@
+"""谷川②と貴文の追加仕入先。HTTP・DBにはアクセスしない。"""
+import re
+import unicodedata
+
+Y = "ＰａｙＰａｙフリマ"
+YS = "Yahoo!ショッピング"
+R = "ラクマ"
+HOLD = "保留(トレカ確認)"
+GRADE = re.compile(r"(?<![A-Z])([A-Z]{2,6})\s*(10|[1-9](?:\.5)?)(?![\d.])")
+RISK = re.compile(r"狙い|目指|相当|見込|未鑑定|未提出|鑑定なし|未グレード|グレードなし|非PSA|未開封パック|では無|でなく|では無く|ではござい|では有|狙う|を目標|取れる|獲得でき|狙える|狙え|狙っ|偽造|レプリカ|可能性|期待|候補|取れそう|では(?:ありま|な)|じゃな|非鑑定|鑑定用|鑑定前|鑑定に出|自己評価|鑑定予定|未取得|素体|NOT\s*PSA|LIKE\s*PSA|PSA\s*(?:9|10)\s*[～~〜/→?]|ケースのみ|空ケース")
+MULTI = re.compile(r"(?:[2-9]|\d{2,})\s*(?:枚|点|個|種)(?:組|入|まとめ|セッ?ト|のセット)|連番|まとめ売り|BOX販売|デッキ販売|バラ売り|複数枚|2枚目も付")
+OTHER = re.compile(r"ARS|SGC|CGC|BGS|GEM\s*MINT|グレーディング|鑑定|PSA|スラブ|未開封BOX|GRADED")
+def norm(text):
+    return unicodedata.normalize("NFKC", str(text or "")).upper().strip()
+
+
+def card_evidence(vendor, group, rec, graders):
+    """商品属性と本文を照合し、既存のeBay変換に渡す共通属性を作る。"""
+    title, desc = norm(rec.get("title_jp")), norm(rec.get("description"))
+    text = title + "\n" + desc
+    def hold(reason):
+        return [], (HOLD, reason)
+    # Yで単品属性が確認できる場合、収録元の「拡張パック」はパック販売とは区別する。
+    product = title.replace("拡張パック", "") if vendor == Y and "未開封" not in title and "パック販売" not in text else title
+    if not title or MULTI.search(text) or re.search(r"BOX|ボックス|デッキ|パック|セット|オリパ|まとめ|(?:[2-9]|\d{2,})枚", product):
+        return hold("単品を確認できない")
+    if (group == "トレカ" and re.search(r"遊戯王|YU-GI-OH", title)) or (
+        group == "遊戯王カード" and re.search(r"ポケモン|ポケカ|POK.MON|ラッシュデュエル", title)):
+        return hold("ゲーム不一致")
+    if vendor == YS and str(rec.get("ys_registered_brand_id") or "") in ("67473","67476"):
+        if str(rec["ys_registered_brand_id"]) != ("67473" if group == "トレカ" else "67476"):
+            return hold("商品ページのゲーム不一致")
+    if vendor == YS and 2420 not in (rec.get("ys_genre_ids") or []):
+        return hold("YSのカードカテゴリー不一致")
+    if vendor == Y and str(rec.get("yahoo_category_id")) != "2420":
+        return hold("フリマのカードカテゴリー不一致")
+    fields = {}
+    if vendor == Y:
+        for spec in rec.get("yahoo_specs") or []:
+            if not isinstance(spec, dict):
+                return hold("属性形式不明")
+            key = spec.get("name")
+            if key in ("種別", "枚数", "グレーディング"):
+                values = [norm(v.get("name")) for v in spec.get("specRefs") or []]
+                if len(values) != 1 or not values[0] or key in fields:
+                    return hold("属性不明・重複")
+                fields[key] = values[0]
+        if fields.get("種別") != "シングルカード" or fields.get("枚数") != "1枚":
+            return hold("単品1枚の属性なし")
+    raw = fields.get("グレーディング", "")
+    supported = set(graders) | {"ARS", "SGC", "CGC", "PSA", "BGS"}
+    def grades(t):
+        return {a+b for a,b in GRADE.findall(t) if a in supported}
+    t, d = grades(title), grades(desc)
+    grade = ""
+    if raw and raw != "なし":
+        match = GRADE.fullmatch(raw)
+        if not match or match[1] not in graders or (match[1] == "PSA" and match[2] == "9.5"):
+            return hold("鑑定属性を解析できない")
+        grade = match[1]+match[2]
+        if (t | d) - {grade}:
+            return hold("鑑定属性と表記が不一致")
+    elif t or d:
+        if raw == "なし" or title == desc or t != d or len(t) != 1 or not t <= {"PSA9", "PSA10"}:
+            return hold("鑑定情報が矛盾または裏付け不足")
+        grade = next(iter(t))
+    elif OTHER.search(text) or re.search(r"(?<![A-Z])(?:"+"|".join(map(re.escape,supported))+r")\s*[-:#]?\s*\d",text):
+        return hold("鑑定品の可能性あり")
+    if grade and any(code in text and not grade.startswith(code) for code in ("PSA","BGS","CGC","ARS","SGC")):
+        return hold("別の鑑定機関を併記")
+    if grade and (RISK.search(text) or re.search(r"(?:PSA|BGS|CGC|ARS)\s*(?:9|10)\s*(?:未満|以上|以下|風|級|程度|並|も可|なら|取|とれ|を狙|でない)",text)):
+        return hold("鑑定の否定・推測・比較表現")
+    attrs = [{"text":"種別","values":[{"text":"シングルカード 1枚"}]}]
+    if grade:
+        attrs.append({"text":"グレード","values":[{"text":grade}]})
+    return attrs,None
+
+
+CAMERA = {"Digital Single-Lens Reflex":47735, "Mirrorless Camera":47734,
+          "Compact Digital Camera":19801, "Camcorders":49429}
+KINDS = {
+    47735:r"(?<!ミラーレス)一眼レフ|DSLR|EOS\s*(?:KISS\s*X|[1-9]\d*D)|NIKON\s*D\d{2,4}\b",
+    47734:r"ミラーレス|EOS\s*[MR]\d*|OLYMPUS\s*PEN|E-P[LМ]?\d|ILCE-|NEX-|LUMIX\s*DC-G|α(?:6\d{3}|7[A-Z]*\d*)\b|FUJIFILM\s*X-[TEHS]",
+    19801:r"コンパクトデジタル|コンデジ|COOLPIX|IXY|CYBER-?SHOT|POWERSHOT|FINEPIX|DSC-|EXILIM|RICOH\s*GR",
+    49429:r"ビデオカメラ|ハンディカム|HANDYCAM|GOPRO|アクションカメラ|HDR-[A-Z]|FDR-[A-Z]|HC-[A-Z]",
+}
+ACCESSORY = re.compile(r"(?:バッテリー|電池|充電器|ケース|ポーチ|ストラップ|キャップ|フード|フィルター|アダプタ[ー]?|グリップ|リモコン|液晶保護|三脚|説明書|ケーブル|バッグ|ハウジング|BATTERY|CHARGER|ADAPTER|COVER)(?!\s*(?:付き|付属|付|同梱))")
+LENS = re.compile(r"交換レンズ|単焦点|ズームレンズ|[0-9]\s*MM\s*(?:[A-Z-]+\s*)?F/?\d|EF-S?\s*\d|NIKKOR|レンズ単体")
+def camera_problem(group, typ, rec):
+    expected = 2465 if group == "レンズ" else CAMERA.get(typ)
+    genres = rec.get("ys_genre_ids") or []
+    if not expected or not genres or genres[-1] != expected:
+        return "商品ページのカテゴリー不一致"
+    title = norm(rec.get("title_jp"))
+    desc = norm(rec.get("description"))
+    if not title or ACCESSORY.search(title) or (re.search(r"本体(?:は)?(?:なし|無し|付属しません)|付属品のみ|レンズのみの出品|本体は含",desc) and expected != 2465):
+        return "付属品または本体なし"
+    if re.search(r"(?:ケース|充電器|バッテリー|アダプター|付属品|箱)のみ(?:です|の出品)",desc):
+        return "付属品のみ"
+    kinds = {k for k,pat in KINDS.items() if re.search(pat,title)}
+    kit = re.search(r"レンズキット|ズームキット|レンズ付|ダブルズーム|レンズセット|ボディと",title)
+    if re.search(r"^(?:.*?)(?:用|対応)\s*(?:互換|純正)?\s*(?:交換部品|液晶|バッテリ|リモコン|部品|マウントアダプタ|充電)",title):
+        return "周辺機器"
+    if expected == 2465:
+        if kit or re.search(r"ボディ|本体|カメラ付", title) or (kinds and not LENS.search(title)):
+            return "交換レンズ単体でない"
+    elif kinds - {expected} or (LENS.search(title) and not kit):
+        return "カメラ種別違い・レンズ単体"
+    elif not kinds and not kit and not re.search(KINDS[expected],desc):
+        return "本体の種別・型番を確認できない"
+    return None

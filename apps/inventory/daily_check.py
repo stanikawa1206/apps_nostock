@@ -1293,12 +1293,23 @@ def generate_preset_rows(src):
             if cgc.vendor_group != pc.vendor_group:
                 continue
 
-            cg = group_by_name.get(cgc.category_group)
+            # R/Y/YSではポケモンと遊戯王が同じ商品カテゴリー。ブランド別のマスター行で分ける。
+            group = cgc.category_group
+            if group == "トレカ" and pc.category_name_ja in ("トレカ", "遊戯王カード"):
+                group = pc.category_name_ja
+            cg = group_by_name.get(group)
             if not cg:
                 continue
 
             for v in vendors:
-                if v.vendor_group != pc.vendor_group or v.vendor_code == YS_VENDOR_CODE:
+                if v.vendor_group != pc.vendor_group:
+                    continue
+                if v.vendor_code == YS_VENDOR_CODE:
+                    allowed = bcg_vendor_groups.get((brand.brand_id, group))
+                    if (group not in YS_BRAND_SOURCES or brand.is_publish_blocked
+                            or not brand.default_brand_en or (allowed and pc.vendor_group not in allowed)):
+                        continue
+                if group in ("トレカ", "遊戯王カード") and brand.is_publish_blocked:
                     continue
 
                 for out_brand_id, preset_suffix in resolve_vendor_brands(brand, v.vendor_group):

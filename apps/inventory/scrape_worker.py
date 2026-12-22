@@ -2001,11 +2001,17 @@ def ys_category_search_url(category_id: int, min_price: int, max_price: int, sta
     # brand_id は Yahoo!ショッピングのブランドID）。0 は従来のカテゴリー一覧。価格・並び順・ページの指定は同じ。
     # sort=YS_SORT_RECOMMENDED（None）は X を付けない（おすすめ順）。既定は従来どおり価格の安い順（X=2）。
     q = {"pf": min_price, "pt": max_price}
+    if int(category_id) in (47735, 47734, 19801, 49429, 2465, 68074, 68086, 2420):
+        q["used"] = 1
     if sort is not None:
         q["X"] = sort
     if start > 1:
         q["b"] = start
     url = ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
+    if int(category_id) == 2420:
+        if int(brand_id or 0) not in (67473, 67476):
+            raise ValueError("YSカードのゲームが未設定")
+        url = url.replace("/?", "/kspec-E366813/?", 1)
     if goods.SEARCH_TO_ITEM.get(int(category_id)) in goods.SHARED:
         url = url.replace("/?", "/kspec-E413/?", 1)
     return url

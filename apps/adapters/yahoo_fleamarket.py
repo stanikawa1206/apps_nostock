@@ -552,6 +552,7 @@ def parse_detail_yahoo(item_id: str, preset: str, vendor_name: str) -> Dict[str,
         "item_condition_id": ITEM_CONDITION_MAP.get(((js.get("condition") or {}).get("key") or "").lower()),
         "is_variant": False,
         "variants": [],
+        "yahoo_specs": js.get("specs") or [],
         "yahoo_category_id": ((js.get("categoryList") or [{}])[-1] or {}).get("id"),
     }
 
