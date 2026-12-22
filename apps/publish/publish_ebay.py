@@ -80,6 +80,7 @@ from apps.common import policy_event
 from apps.adapters.rakuma_outage import RakumaHttpError
 from apps.adapters import yahoo_fleamarket as yahoo
 from apps.common import yahoo_shopping as ys
+from apps.common import ys_mens_goods as goods
 from apps.publish import listing_class
 from apps.publish.listing_images import select_listing_images, upload_upscaled_image
 from apps.publish.ys_images import select_ys_images
@@ -1758,6 +1759,8 @@ def parse_detail_ys(sku: str, preset: str, vendor_name: str, today=None) -> Dict
         "ys_postage_free": bool(postage.get("isPostageFree")) and int(postage.get("fee") or 0) == 0,
         "ys_postage": f"{postage.get('prefecture') or ''} {postage.get('fee')}円",
         "ys_genre_ids": genre_ids,
+        "ys_registered_brand_id": str(it.get("brandId") or "") if not it.get("isNoRegisterBrand") else "",
+        "ys_mens_item": goods.preset_leaf(preset) is not None and goods.mens_item(it),
         "ys_brand_names": [b for b in ((it.get("brandName") or "").strip(),
                                        (brand_field.group(1).strip() if brand_field else "")) if b],
         "ys_cancel_ratio": seller.get("cancelRatio"),
@@ -1771,6 +1774,8 @@ def ys_listing_ng_reason(rec: Dict[str, Any], department: Optional[str], categor
         return "NG(商品状態)", f"usedCondition={rec.get('ys_used_condition')} → {cond}"
     if rec.get("ys_back_order") or rec.get("ys_shipping_type") != "InStock":
         return "配送条件NG", f"在庫品でない shippingType={rec.get('ys_shipping_type')} isBackOrder={rec.get('ys_back_order')}"
+    if cond not in (2, 3, 4):
+        return "保留(中古対象外)", f"usedCondition={rec.get('ys_used_condition')} → {cond}"
     if not rec.get("ys_postage_free"):
         return "配送条件NG", f"送料無料でない: {rec.get('ys_postage')}"
     days = rec.get("ys_lead_days")
@@ -2015,14 +2020,18 @@ def heavy_check_detail(
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
     # === Yahoo!ショッピング: 在庫品・送料無料・納期・状態・メンズ区分・ブランド（2026-12-07） ===
-    # プリセットはカテゴリー単位でブランドが無い（default_brand_en = ''）ので、商品ページのブランドを
-    # mst.presets_brand に照合して Item Specifics の Brand とブランド判定（5.9・6.2）に使う。決まらなければ出品しない。
+    # 一覧だけでなく詳細でも中古を確認する。詳細不明時は一覧の状態に戻さない。
     if vendor_name == YS_VENDOR_NAME:
-        if rec.get("item_condition_id") is None:
-            rec["item_condition_id"] = item_condition_id
         print(f"[YS_CONDITION] sku={sku} candidate={item_condition_id} "
               f"detail={rec.get('ys_used_condition')!r} final={rec.get('item_condition_id')}", flush=True)
-        ys_ng = ys_listing_ng_reason(rec, department, category_id_ebay)
+        if category_group == goods.GROUP or goods.preset_leaf(preset) is not None:
+            default_brand_en, ys_ng = goods.check_detail(conn, preset, rec)
+            if not ys_ng:
+                # 共用ジャンルは check_detail で性別を確認済み。送料・在庫・状態等は従来どおり。
+                ys_ng = ys_listing_ng_reason(rec, None, category_id_ebay)
+                print(f"  └─ [YS] Brand={default_brand_en}（革小物の登録ブランドID照合）", flush=True)
+        else:
+            ys_ng = ys_listing_ng_reason(rec, department, category_id_ebay)
         if not ys_ng and not default_brand_en:
             ys_brand, ys_why = ys_resolve_brand(conn, rec)
             if ys_brand:
@@ -4077,6 +4086,15 @@ DEADLOCK_SQLSTATE = "40001"
 # 候補がラクマだけでラクマの障害中のとき、取り直すまでの秒数
 RAKUMA_PAUSED_WAIT_SEC = 60
 
+# 定時処理・残候補確認・単品出品で同じ管理用プリセットを除外。
+_YS_GROUPS_SQL = ", ".join("N'" + g.replace("'", "''") + "'" for g in ys.BRAND_SOURCES)
+_YS_CURRENT_PRESET_SQL = f"""pl.is_active = 1 AND (
+    (pl.category_group IN ({_YS_GROUPS_SQL})
+     AND pl.brand_id > 0 AND pl.brand_id <> 38074 AND NULLIF(pl.default_brand_en,N'') IS NOT NULL)
+    OR (pl.category_group NOT IN ({_YS_GROUPS_SQL})
+        AND (ISNULL(pl.brand_id,0) = 0 OR ISNULL(pl.default_brand_en,N'') = N''))
+)"""
+
 TAKE_ONE_SQL = r"""
 SET NOCOUNT ON;
 
@@ -4131,17 +4149,21 @@ FROM dbo.fn_take_one_candidates_base(?) t
 -- 区分（Collectibles=1／非Collectibles=0）。区分ごとに目標・終了理由を持つので、指定の区分の候補だけを読む（2026-11-17）
 WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
   AND (t.vendor_name <> N'Yahoo!ショッピング' OR LEN(t.vendor_item_id) <= {YS_MAX_SKU_LENGTH})
+  AND (t.vendor_name <> N'Yahoo!ショッピング' OR t.item_condition_id BETWEEN 2 AND 4)
   AND NOT EXISTS (
       SELECT 1 FROM #ys_publish_attempted y
        WHERE t.vendor_name = N'Yahoo!ショッピング' AND y.vendor_item_id = t.vendor_item_id
   )
 OPTION (MAXDOP 1);
 
--- 旧Bは既存出品の管理専用。収集前の古いジョブが残る期間も全アカウントでAだけを使う。
+-- YSは現行の検索方式だけを使用。旧presetは在庫管理専用。
 DELETE a FROM @all a
 WHERE a.vendor_name = N'Yahoo!ショッピング'
-  AND EXISTS (SELECT 1 FROM mst.presets_lookup pl WHERE pl.preset = a.preset
-              AND pl.vendor_name=a.vendor_name AND pl.brand_id <> 0 AND ISNULL(pl.default_brand_en,N'') <> N'');
+  AND NOT EXISTS (
+      SELECT 1 FROM mst.presets_lookup pl
+      WHERE pl.preset = a.preset AND pl.vendor_name = a.vendor_name
+        AND {YS_CURRENT_PRESET}
+  );
 
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
@@ -4272,6 +4294,7 @@ LEFT JOIN (
 ) AS r ON 1 = 1;
 """
 # 障害中の判定は在庫管理と同じ条件（? = このワーカーの名前）。
+TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_CURRENT_PRESET}", _YS_CURRENT_PRESET_SQL)
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_MAX_SKU_LENGTH}", str(ys.MAX_SKU_LENGTH))
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
 
@@ -5146,7 +5169,8 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
             print(f"[ONE_SKU][STOP] trx.vendor_item に {sku}（{'/'.join(ONE_SKU_VENDORS)}）がない")
             return 2
         vendor_name = v["vendor_name"]
-        if (v["item_condition_id"] or 0) > YS_CONDITION_OK_MAX:
+        if ((v["item_condition_id"] or 0) > YS_CONDITION_OK_MAX
+                or (vendor_name == YS_VENDOR_NAME and v["item_condition_id"] not in (2, 3, 4))):
             print(f"[ONE_SKU][STOP] 商品状態が対象外 item_condition_id={v['item_condition_id']}")
             return 2
         if v["status"] not in (None, "販売中") or v["ng_flg"] or v["processing_at"] is not None:
@@ -5160,7 +5184,7 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
             print(f"[ONE_SKU][STOP] 出品済み account={listed['account']} listing_id={listed['listing_id']}")
             return 2
 
-        lk = _one_sku_row(conn, """
+        lk = _one_sku_row(conn, f"""
             SELECT pl.preset, pl.mode, pl.default_brand_en, pl.category_id_ebay, pl.department, pl.type_ebay,
                    pl.category_group, vd.vendor_code, r.low_jpy_target, r.high_jpy_target,
                    (SELECT CAST(MAX(CAST(pc.is_collectibles AS int)) AS bit) FROM mst.presets_categories pc
@@ -5170,7 +5194,8 @@ def publish_one_sku(account: str, sku: str, image_rights_ref: Optional[str] = No
               JOIN mst.presets_price_ranges r
                 ON r.preset_group = ? AND r.category_group = pl.category_group
                AND r.vendor_code = vd.vendor_code AND r.delete_flag = 0
-             WHERE pl.preset = ? AND pl.vendor_name = ?""", acct["preset_group"], v["preset"], vendor_name)
+             WHERE pl.preset = ? AND pl.vendor_name = ?
+               AND (vd.vendor_code <> 'YS' OR {_YS_CURRENT_PRESET_SQL})""", acct["preset_group"], v["preset"], vendor_name)
         if not lk:
             print(f"[ONE_SKU][STOP] {account} の担当（presets_lookup・presets_price_ranges）に preset={v['preset']} がない")
             return 2

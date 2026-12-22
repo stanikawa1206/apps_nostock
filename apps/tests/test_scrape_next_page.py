@@ -227,7 +227,7 @@ class YsDistributedTest(unittest.TestCase):
     def test_root_is_pending_and_wallet_is_enabled(self):
         from apps.inventory import fetch_active_ebay as fa
         self.cur.fetchall.return_value = [(sw.YS_VENDOR_NAME,)]
-        preset = dict(self.payload)
+        preset = dict(self.payload, category_group="財布メンズ", brand_id=744, default_brand_en="Coach", is_active=True, preset="コーチ長財布menYS")
         del preset["ys_distributed"], preset["ys_search"]
         with mock.patch.object(fa, "get_sql_server_connection", return_value=self.conn), \
              mock.patch.object(fa, "fetch_scrape_presets", return_value=[preset]), \
@@ -238,7 +238,7 @@ class YsDistributedTest(unittest.TestCase):
         inline.assert_not_called()
         sql, params = self.cur.execute.call_args.args
         self.assertIn("'pending'", sql)
-        self.assertEqual(sw.json.loads(params[1]), self.payload)
+        self.assertEqual(sw.json.loads(params[1]), dict(self.payload, preset="コーチ長財布menYS", brand_id=744, ys_brand_id=744))
 
     def test_split_first_page_only(self):
         fetch = mock.Mock(return_value=ys_html([ys_item("s", 1)], 1501))
@@ -450,12 +450,17 @@ class YsDistributedTest(unittest.TestCase):
         self.assertEqual((sw.json.loads(ids), vn, p1, p2), (["s_1", "s_2"], sw.YS_VENDOR_NAME, "スカーフmenYS", "スカーフmenYS"))
         self.assertEqual(sw.ys_existing_brand_presets(self.conn, sw.YS_VENDOR_NAME, "x", []), {})
 
-    def test_fetch_active_skips_brand_presets(self):
+    def test_fetch_active_separates_brand_and_category(self):
         from apps.inventory import fetch_active_ebay as fa
         self.cur.fetchall.return_value = [(sw.YS_VENDOR_NAME,)]
         base = {k: v for k, v in self.payload.items() if k not in ("ys_distributed", "ys_search")}
-        presets = [dict(base, preset="スカーフmenYS", brand_id=0, default_brand_en=""),
-                   dict(base, preset="エルメススカーフmenYS", brand_id=77, default_brand_en="HERMES"),
+        base.update(category_group="腕時計", is_active=True)
+        acc = dict(base, category_group="アクセサリー", brand_id=1219, default_brand_en="Tiffany & Co.")
+        presets = [dict(acc, preset="ティファニーピアスYS"),
+                   dict(acc, preset="ピアスYS", brand_id=0, default_brand_en=""),
+                   dict(acc, preset="旧ピアスYS", is_active=False),
+                   dict(base, preset="腕時計menYS", brand_id=0, default_brand_en=""),
+                   dict(base, preset="エルメス腕時計menYS", brand_id=77, default_brand_en="HERMES"),
                    dict(base, preset="旧YS", brand_id=5, default_brand_en="")]
         with mock.patch.object(fa, "get_sql_server_connection", return_value=self.conn), \
              mock.patch.object(fa, "fetch_scrape_presets", return_value=presets), \
@@ -465,9 +470,12 @@ class YsDistributedTest(unittest.TestCase):
             fa.main([])
         jobs = {sw.json.loads(c.args[1][1])["preset"]: sw.json.loads(c.args[1][1])
                 for c in self.cur.execute.call_args_list if "INSERT INTO trx.scrape_job" in c.args[0]}
-        self.assertNotIn("ys_brand_id", jobs["スカーフmenYS"])
+        self.assertEqual(jobs["ティファニーピアスYS"]["ys_brand_id"], 1219)
+        self.assertNotIn("ピアスYS", jobs)
+        self.assertNotIn("旧ピアスYS", jobs)
+        self.assertNotIn("ys_brand_id", jobs["腕時計menYS"])
         self.assertNotIn("ys_brand_id", jobs["旧YS"])
-        self.assertNotIn("エルメススカーフmenYS", jobs)
+        self.assertNotIn("エルメス腕時計menYS", jobs)
 
     def test_timeout_kills_only_child_and_marks_error(self):
         with mock.patch.object(sw.multiprocessing, "get_context") as context, \
@@ -531,12 +539,14 @@ class YsCategoryCollectTest(unittest.TestCase):
             self.assertEqual(pe.publish_one_sku("test", "s_" + "a" * 49), 2)
             connect.assert_not_called()
 
-    def test_only_category_for_all_accounts(self):
+    def test_used_only_and_brand_routing_for_all_accounts(self):
         from apps.publish import publish_ebay as pe
         for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.YS_PROBE_SQL):
-            self.assertIn("pl.brand_id <> 0", sql)
+            self.assertIn("t.item_condition_id BETWEEN 2 AND 4", sql)
+            self.assertIn("pl.brand_id > 0", sql)
+            self.assertIn("pl.category_group NOT IN (N'アクセサリー'", sql)
             self.assertNotIn("@ys_brand_only", sql)
-        for group, flag in (("川島","pl.brand_id <> 0"), ("BUZZ","pl.brand_id <> 0")):
+        for group, flag in (("川島","pl.brand_id > 0"), ("BUZZ","pl.brand_id > 0")):
             conn = mock.MagicMock()
             cur = conn.cursor.return_value.__enter__.return_value
             cur.description = [("cand_count",), ("rakuma_paused_count",)]

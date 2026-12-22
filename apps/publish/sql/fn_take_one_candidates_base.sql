@@ -133,7 +133,7 @@ RETURN
                 vd.vendor_code <> 'YS'
                 OR (
                     v.vendor_name = vd.vendor_name
-                    AND ISNULL(v.item_condition_id, 0) BETWEEN 0 AND 4
+                    AND v.item_condition_id BETWEEN 2 AND 4 AND pl.is_active = 1
                     AND s.vendor_name = v.vendor_name
                     AND s.invoice_registration_no LIKE N'T%'
                     AND s.cancel_ratio >= 0 AND s.cancel_ratio < 5

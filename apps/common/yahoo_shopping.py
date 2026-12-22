@@ -11,7 +11,13 @@ MAX_SKU_LENGTH = 50  # 暫定: 店IDを含む商品IDをそのままeBayのSKU�
 # （scrape_worker が error_message に付け、inventory_loop は印のあるものだけ都度メールを送らずログに残す）
 YS_CAPPED_EXPECTED_MARK = "[想定内: おすすめ順で上限まで取得]"
 
-# YSの新規収集は全アカウントでカテゴリー単位。旧ブランド別は在庫管理用。
+# B方式のカテゴリーと、対象ブランドを参照するカテゴリー。未指定はA方式。
+BRAND_SOURCES = {
+    "アクセサリー": "アクセサリー", "財布メンズ": "財布メンズ",
+    "スカーフ": "スカーフ", "スカーフメンズ": "スカーフメンズ",
+    "革小物メンズ": "財布メンズ",
+}
+
 
 def category_list_url(mall_base, category_id, brand_id, query) -> str:
     """モール全体のカテゴリー一覧の URL。brand_id があればブランドで絞った一覧（/category/{cid}/{brandid}/brand/。
@@ -39,6 +45,8 @@ def brand_mismatch(item, brand_id, children=()):
     bid = int(brand_id or 0)
     if bid <= 0:
         return None
+    if item.get("isNoRegisterBrand"):
+        return "ブランド未登録"
     got = item.get("brandId")
     try:
         got = int(got)

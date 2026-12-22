@@ -248,7 +248,7 @@ def fetch_active_presets(conn) -> List[Dict]:
             department,
             default_brand_en,
             type_ebay,
-            category_group
+            category_group, is_active
           FROM [mst].[presets_lookup] WITH (NOLOCK)
          ORDER BY preset
     """
@@ -271,5 +271,6 @@ def fetch_active_presets(conn) -> List[Dict]:
             "default_brand_en": (r[9] or "").strip(),
             "type_ebay":        (r[10] or "").strip() if r[10] is not None else "",
             "category_group":     (r[11] or "").strip(),
+            "is_active":          bool(r[12]),
         })
     return out

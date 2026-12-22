@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 import pyodbc
 from apps.common.utils import get_sql_server_connection
+from apps.common.yahoo_shopping import BRAND_SOURCES
 from apps.adapters.mercari_search import fetch_scrape_presets, fetch_active_presets
 
 # --vendor で積む手動ジョブの status。ワーカーの常駐ループ（SQL_PICK_JOBS: pending・pending2・retry_wait）と
@@ -33,6 +34,16 @@ INLINE_MANUAL_TIMEOUT_SEC = 30 * 60
 def is_ys_brand_preset(p) -> bool:
     """カテゴリー×ブランドの YS preset（ブランド名あり・brand_id = Yahoo!ショッピングのブランドID）。"""
     return bool(p.get("default_brand_en")) and int(p.get("brand_id") or 0) > 0
+
+
+def ys_search_options(p):
+    if not p["is_active"]:
+        return None
+    if p["category_group"] in BRAND_SOURCES:
+        if not is_ys_brand_preset(p) or int(p["brand_id"]) == 38074:
+            return None
+        return {"ys_search": YS_SEARCH_CATEGORY, "ys_brand_id": int(p["brand_id"])}
+    return None if is_ys_brand_preset(p) else {"ys_search": YS_SEARCH_CATEGORY}
 
 
 def run_inline_manual_jobs(job_ids):
@@ -132,8 +143,8 @@ def main(argv=None):
         with conn.cursor() as cur:
             cur.execute("SELECT vendor_name FROM mst.vendors WHERE vendor_code = ?", YS_VENDOR_CODE)
             ys_vendor_names = {r[0] for r in cur.fetchall()}
-        # A方式。旧Bは在庫確認専用。手動・定期ともブランド検索を投入しない。
-        presets = [p for p in presets if p["vendor_name"] not in ys_vendor_names or not is_ys_brand_preset(p)]
+        # 手動・定期で同じ条件を使用。旧方式の管理用presetは投入しない。
+        presets = [p for p in presets if p["vendor_name"] not in ys_vendor_names or ys_search_options(p)]
         inline_job_ids = []
 
         # === job 登録 ===
@@ -156,7 +167,7 @@ def main(argv=None):
 
                 is_ys = p["vendor_name"] in ys_vendor_names
                 if is_ys:
-                    payload["ys_search"] = YS_SEARCH_CATEGORY
+                    payload.update(ys_search_options(p))
                     if YS_DISTRIBUTED and not args.vendor:
                         payload["ys_distributed"] = 1
 

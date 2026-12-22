@@ -1084,7 +1084,7 @@ def load_lookup_sources(cur):
             FROM mst.vendors
         """),
         "brands": q("""
-            SELECT brand_id, brand_name_ja, default_brand_en, is_active
+            SELECT brand_id, brand_name_ja, default_brand_en, is_active, is_publish_blocked
             FROM mst.presets_brand
             WHERE is_active = 1
         """),
@@ -1153,12 +1153,9 @@ def load_lookup_sources(cur):
     }
 
 
-# Yahoo!ショッピング（YS）の preset はブランドなし・カテゴリー単位（カテゴリー名＋(men)＋YS。例: スカーフmenYS）。
-# 2026-12-08 から店を指定しないカテゴリー横断の Web 検索（scrape_worker.run_fetch_active_yahoo_shopping の
-# カテゴリー検索）。保存する店は商品ごとに mst.seller のインボイス・キャンセル率で決める（店の一覧は持たない）。
-# YS の preset を作るカテゴリーグループはここだけに書く（2026-12-08 ユーザー承認の範囲: スカーフメンズ）。
-# YS のカテゴリーは mst.presets_categories / mst.category_group_categories（vendor_group = YS の vendor_group）から引く。
-# 価格帯は他の仕入先と同じく mst.presets_price_ranges の (category_group, 'YS') の行。
+# YSはショップ横断。BRAND_SOURCESの対象はブランド別、それ以外はカテゴリー単位。
+# 基本グループに加え、仕入先別価格帯に登録されたグループを使う。
+from apps.common.yahoo_shopping import BRAND_SOURCES as YS_BRAND_SOURCES
 YS_VENDOR_CODE = "YS"
 YS_CATEGORY_GROUPS = ("スカーフメンズ", "スカーフ", "財布メンズ")
 
@@ -1166,7 +1163,7 @@ YS_CATEGORY_GROUPS = ("スカーフメンズ", "スカーフ", "財布メンズ"
 def generate_preset_rows(src):
     """
     ブランド・カテゴリー・仕入先の組み合わせから preset を作る（価格帯はまだ入れない）。
-    Yahoo!ショッピング（YS）は 4) のショップ単位の preset だけ（1)〜3) では作らない）。
+    YSは4)で作成。
     戻り値: dict の list（preset, vendor_code, category_group と INSERT 用の各列）
     """
     vendors = src["vendors"]
@@ -1247,8 +1244,6 @@ def generate_preset_rows(src):
                 # （異なる仕入先のcategory_idが混ざるのを防ぐ）
                 if v.vendor_group != cgc.vendor_group or v.vendor_code == YS_VENDOR_CODE:
                     continue
-
-                # このvendor向けのbrand_idが vendor_brand_map に無ければ preset は作らない
                 for out_brand_id, preset_suffix in resolve_vendor_brands(brand, v.vendor_group):
                     preset = (
                         (brand.brand_name_ja or "")
@@ -1317,7 +1312,7 @@ def generate_preset_rows(src):
                     add(preset, v, out_brand_id, pc, cg, brand.default_brand_en, brand.is_active)
 
     # 4) Yahoo!ショッピング: YS_CATEGORY_GROUPS のカテゴリーグループごと（店は名前に入れない）。
-    #    ブランドなし（default_brand_en は空。出品時に商品ページから決める。出品候補の関数は YS を除いている）
+    #    腕時計はカテゴリー単位、BRAND_SOURCESの対象はブランド別。
     for v in vendors:
         if v.vendor_code != YS_VENDOR_CODE:
             continue
@@ -1338,7 +1333,23 @@ def generate_preset_rows(src):
                     + ("men" if pc.department == "Men" else "")
                     + YS_VENDOR_CODE
                 )
-                add(preset, v, pc.brand_id, pc, cg, "", 1)
+                source = YS_BRAND_SOURCES.get(group_name)
+                if not source:
+                    add(preset, v, pc.brand_id, pc, cg, "", 1)
+                    continue
+                # B方式。仕入先制限も参照元に従い、対応IDがなくてもAには戻さない。
+                for bcg in src["bcg_rows"]:
+                    if bcg.category_group != source:
+                        continue
+                    brand = brand_by_id.get(bcg.brand_id)
+                    allowed = bcg_vendor_groups.get((bcg.brand_id, source))
+                    if allowed is not None and v.vendor_group not in allowed:
+                        continue
+                    if not brand or brand.is_publish_blocked or not brand.brand_name_ja or not brand.default_brand_en:
+                        continue
+                    for bid, suffix in resolve_vendor_brands(brand, v.vendor_group):
+                        if int(bid or 0) > 0 and int(bid) != 38074:
+                            add(brand.brand_name_ja + preset + suffix, v, bid, pc, cg, brand.default_brand_en, 1)
 
     return rows
 
@@ -1495,7 +1506,10 @@ def build_presets_lookup(src):
     referenced = {r.preset for r in src["listings"] if r.vendor_code == YS_VENDOR_CODE and r.cnt}
     current = {r[0] for r in rows}
     keep = referenced - current
-    rows.extend(tuple(r) for r in src.get("ys_previous", ()) if r[0] in keep)
+    for r in src.get("ys_previous", ()):
+        if r[0] in keep:
+            # 在庫確認用に残す旧プリセットは、新規収集・出品の対象外。
+            rows.append(tuple(r)[:-1] + (0,))  # 最終列 is_active
     return rows, results
 
 

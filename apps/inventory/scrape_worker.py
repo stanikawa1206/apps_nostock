@@ -35,6 +35,7 @@ from apps.adapters import search_api_block
 from apps.common.utils import compute_cost_range_jpy_from_usd_range
 from apps.adapters import yahoo_fleamarket as yahoo
 from apps.common import yahoo_shopping as ys
+from apps.common import ys_mens_goods as goods
 from apps.adapters.rakuma_search import (
     rakuma_page_url,
     fetch_rakuma_search_html,
@@ -1857,7 +1858,10 @@ def ys_check_list_item(it: dict, seller_id: str, category_id: int, min_price: in
     # モール全体のカテゴリー一覧では catid が最上位のジャンル（13457 等）で、商品のジャンルの経路は categoryIds
     # （例 "13457,2495,1695,22701"）にある（2026-12-08 実測）。どちらかで一致すればそのジャンルの商品とする
     path_ids = [c for c in str(it.get("categoryIds") or "").split(",") if c]
-    if not ((m and int(m.group(1)) == int(category_id)) or str(int(category_id)) in path_ids):
+    if int(category_id) in goods.SEARCH_TO_ITEM:
+        if not goods.matches_list_category(int(category_id), path_ids, it):
+            return None, "ジャンル不一致", "メンズ革小物の種類・性別を確認できない"
+    elif not ((m and int(m.group(1)) == int(category_id)) or str(int(category_id)) in path_ids):
         return None, "ジャンル不一致", (m.group(1) if m else "catid なし") + f" categoryIds={','.join(path_ids)}"
     labels = it.get("labels") or {}
     bad = [k for k in YS_UNAVAILABLE_LABELS if labels.get(k)]
@@ -2001,7 +2005,10 @@ def ys_category_search_url(category_id: int, min_price: int, max_price: int, sta
         q["X"] = sort
     if start > 1:
         q["b"] = start
-    return ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
+    url = ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
+    if goods.SEARCH_TO_ITEM.get(int(category_id)) in goods.SHARED:
+        url = url.replace("/?", "/kspec-E413/?", 1)
+    return url
 
 
 # 検索ページ単位の再取得（2026-12-17）。job 9350592（ネックレスYS 16ページ目 b=451 で searchResults が null）と
@@ -2301,6 +2308,11 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
         category_id, min_price, max_price, job_id, distributed=distributed, brand_id=brand_id)
     if conn is not None and not SIMULATE:
         ys_mark_excluded(conn, seen)
+    allowed = None
+    if int(category_id) in goods.SEARCH_TO_ITEM:
+        allowed = goods.brands(conn) if conn is not None else {}
+        if not allowed:
+            raise ValueError("YS革小物: 対象ブランドを取得できません")
     check_shop = ys_shared_shop_check if distributed else ys_shop_check
     candidates = {}
     shops: Dict[str, Tuple[str, str]] = {}
@@ -2309,6 +2321,8 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
         sid = it.get("storeId") or ""
         row, reason, detail = (ys_check_list_item(it, sid, category_id, min_price, max_price)
                                if sid else (None, "店ID なし", iid))
+        if row is not None and allowed is not None and not goods.list_brand(it, allowed):
+            row, reason, detail = None, "革小物ブランド対象外", str(it.get("brandId"))
         if row is not None:
             mismatch = ys.brand_mismatch(it, brand_id, {it.get("brandId")} if it.get("ysChildBrand") else ())
             if mismatch:
@@ -2331,8 +2345,8 @@ def ys_collect_category_items(conn, category_id: int, min_price: int, max_price:
             print(f"[YS SHOP {status}] {sid} {why}", flush=True)
             continue
         rows.extend(seller_rows)
-    ok_count = sum(r["item_condition_id"] is not None and r["item_condition_id"] <= YS_CONDITION_OK_MAX for r in rows)
-    ng_count = sum((r["item_condition_id"] or 0) > YS_CONDITION_OK_MAX for r in rows)
+    ok_count = sum(r["item_condition_id"] in (2, 3, 4) for r in rows)
+    ng_count = sum(r["item_condition_id"] is not None for r in rows) - ok_count
     print(f"[YS CONDITION] job_id={job_id} OK={ok_count} NG={ng_count} NULL={len(rows) - ok_count - ng_count}", flush=True)
     return pages, total, len(seen), rows, excluded, shops, incomplete
 
