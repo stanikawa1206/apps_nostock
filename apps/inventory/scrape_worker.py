@@ -7,6 +7,7 @@ import json
 import time
 import random
 import multiprocessing
+from pathlib import Path
 import traceback
 import socket
 import pyodbc
@@ -1739,17 +1740,33 @@ YS_UNAVAILABLE_LABELS = ("hasNoStock", "hasBackOrder", "hasOrder", "hasMadeToOrd
 _ys_last_access = 0.0
 
 
-def ys_get(url: str) -> requests.Response:
+def ys_get(url: str, *, invoice=False) -> requests.Response:
     """公開 Web を1件取る（前回のアクセスから YS_WEB_INTERVAL_SEC 以上あける）。"""
     global _ys_last_access
-    # VPSのHTTP 489対策。カテゴリ一覧は分散し、店舗側の確認はmouseに限定する。
-    if url.startswith(YS_STORE_BASE + "/") and socket.gethostname().casefold() != "mouse":
+    # インボイスの店舗情報だけ全端末で確認。商品詳細・キャンセル率は従来どおりmouseのみ。
+    if invoice and not re.fullmatch(re.escape(YS_STORE_BASE) + r"/[a-zA-Z0-9_-]+/info[.]html", url):
+        raise ValueError("YS店舗IDの形式が違う")
+    if url.startswith(YS_STORE_BASE + "/") and not invoice and socket.gethostname().casefold() != "mouse":
         raise requests.RequestException("YS店舗ページはmouseで確認")
     wait = YS_WEB_INTERVAL_SEC - (time.time() - _ys_last_access)
     if wait > 0:
         time.sleep(wait)
+    if invoice:
+        pause = Path(LOG_DIR) / "ys_invoice_489.flag"
+        last, retry = ys.access_pauses(pause)
+        _, shared_retry = ys.access_pauses(Path(LOG_DIR) / "ys_remaining_last_489.flag")
+        if time.time() < max(retry, shared_retry) or (last and
+                datetime.fromtimestamp(last, timezone(timedelta(hours=9))).date() == ys.jst_today()):
+            raise requests.RequestException("YSインボイス確認停止中")
     try:
-        r = requests.get(url, headers={"User-Agent": yahoo.USER_AGENT}, timeout=30)
+        r = requests.get(url, headers={"User-Agent": yahoo.USER_AGENT}, timeout=30,
+                         allow_redirects=not invoice)
+        if invoice:
+            ys.record_access_pause(pause, r, remaining_489=(r.status_code == 489))
+            if r.status_code == 489:
+                print(f"[YS INVOICE 489] {socket.gethostname()} {url}", flush=True)
+            if 300 <= r.status_code < 400:
+                raise requests.RequestException("YS店舗情報の転送は保留")
     finally:
         _ys_last_access = time.time()
     r.raise_for_status()
@@ -2205,7 +2222,7 @@ def ys_shop_judge(invoice_no, cancel_ratio) -> Tuple[str, str]:
 
 
 def ys_fetch_invoice(seller_id: str):
-    pp = ys_next_data(ys_get(f"{YS_STORE_BASE}/{seller_id}/info.html").text)["props"]["pageProps"]
+    pp = ys_next_data(ys_get(f"{YS_STORE_BASE}/{seller_id}/info.html", invoice=True).text)["props"]["pageProps"]
     seller, bcpf = pp.get("seller") or {}, pp.get("bcpf")
     if seller.get("id") != seller_id or not isinstance(bcpf, dict) or "registrationNo" not in bcpf:
         raise ValueError("店舗IDまたはインボイス項目を確認できない")

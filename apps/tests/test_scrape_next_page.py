@@ -563,6 +563,55 @@ class YsCategoryCollectTest(unittest.TestCase):
         self.assertEqual(reason, "ジャンル不一致")
 
 
+class YsInvoiceAccessTest(unittest.TestCase):
+    def setUp(self):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for patch in (mock.patch.object(sw, "LOG_DIR", stack.enter_context(tempfile.TemporaryDirectory())),
+                      mock.patch.object(sw, "YS_WEB_INTERVAL_SEC", 0),
+                      mock.patch.object(sw, "_ys_last_access", 0),
+                      mock.patch.object(sw.socket, "gethostname", return_value="x162-43-29-154")):
+            stack.enter_context(patch)
+        self.get = stack.enter_context(mock.patch.object(sw.requests, "get"))
+        self.response = self.get.return_value
+        self.response.status_code = 200
+        self.response.headers = {}
+        self.response.text = ('<script id="__NEXT_DATA__">{"props":{"pageProps":'
+                              '{"seller":{"id":"shop-1"},"bcpf":{"registrationNo":"T1234567890123"}}}}</script>')
+
+    def test_only_invoice_on_workers(self):
+        for host in ("Hp-PC", "x162-43-29-154", "mouse"):
+            with mock.patch.object(sw.socket, "gethostname", return_value=host):
+                self.assertEqual(sw.ys_fetch_invoice("shop-1")[1], "T1234567890123")
+                self.assertFalse(self.get.call_args.kwargs["allow_redirects"])
+                if host != "mouse":
+                    with self.assertRaises(sw.requests.RequestException):
+                        sw.ys_fetch_cancel_ratio("shop-1", "abc")
+        self.assertEqual(self.get.call_count, 3)
+        with self.assertRaises(ValueError):
+            sw.ys_fetch_invoice("../shop")
+        self.response.status_code = 302
+        with self.assertRaises(sw.requests.RequestException):
+            sw.ys_fetch_invoice("shop-1")
+
+    def test_invoice_pause(self):
+        self.response.status_code = 489
+        self.response.raise_for_status.side_effect = sw.requests.HTTPError()
+        with self.assertRaises(sw.requests.HTTPError):
+            sw.ys_fetch_invoice("shop-1")
+        with self.assertRaisesRegex(sw.requests.RequestException, "停止中"):
+            sw.ys_fetch_invoice("shop-2")
+        self.get.assert_called_once()
+
+    def test_retry_after(self):
+        self.response.headers = {"Retry-After": "60"}
+        sw.ys_fetch_invoice("shop-1")
+        with self.assertRaisesRegex(sw.requests.RequestException, "停止中"):
+            sw.ys_fetch_invoice("shop-2")
+        self.get.assert_called_once()
+
+
 class YsShopCheckTest(unittest.TestCase):
 
     def test_judge(self):
