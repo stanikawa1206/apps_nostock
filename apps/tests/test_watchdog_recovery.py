@@ -262,6 +262,35 @@ class CheckBrowserWaitsTest(unittest.TestCase):
 # ============================================================
 # 起動時のワーカー数（watchdog だけを再起動した場合）
 # ============================================================
+class WorkerProcessCountTest(unittest.TestCase):
+    def process(self, pid, parent, created, module="apps.inventory.scrape_worker", status="running"):
+        return mock.Mock(info=dict(pid=pid, ppid=parent, create_time=created, status=status,
+                                   cmdline=["python", "-u", "-m", module]))
+
+    def check_workers(self, processes, expected, platform="nt"):
+        with mock.patch.object(wd.os, "name", platform), \
+                mock.patch.object(wd.psutil, "process_iter", return_value=processes):
+            self.assertEqual(wd.list_live_workers(), expected)
+            self.assertEqual(wd.count_process(), len(expected))
+
+    def test_hp_venv_one_then_two(self):
+        hp = [self.process(5452, 18880, 10, "apps.inventory.watchdog"),
+              self.process(5860, 12940, 21), self.process(12940, 5452, 20)]
+        self.check_workers(hp, {5860: 21})
+        hp.extend([self.process(45, 5452, 30), self.process(46, 45, 30)])
+        self.check_workers(hp, {5860: 21, 46: 30})
+
+    def test_direct_workers_and_starting_launcher(self):
+        workers = [self.process(10, 1, 10), self.process(11, 1, 11),
+                   self.process(12, 11, 12, status=wd.psutil.STATUS_ZOMBIE)]
+        self.check_workers(workers, {10: 10, 11: 11})
+        self.check_workers(workers, {10: 10, 11: 11}, "posix")
+
+    def test_reused_parent_pid_and_linux(self):
+        self.check_workers([self.process(22, 21, 10), self.process(21, 1, 20)], {22: 10, 21: 20})
+        self.check_workers([self.process(1, 0, 10), self.process(2, 1, 11)], {1: 10, 2: 11}, "posix")
+
+
 class StartupTest(unittest.TestCase):
     class Stop(Exception):
         pass

@@ -113,15 +113,8 @@ def is_scrape_worker_cmdline(cmdline) -> bool:
 
 
 def count_process():
-    cnt = 0
-    for p in psutil.process_iter(['cmdline']):
-        try:
-            if is_scrape_worker_cmdline(p.info['cmdline']):
-                cnt += 1
-        except:
-            pass
+    return len(list_live_workers())
 
-    return cnt
 
 def start_worker():
     log_path = os.path.join(LOG_DIR, f"worker_{int(time.time())}.log")
@@ -142,14 +135,25 @@ def start_worker():
 def list_live_workers() -> dict:
     """このホストで生きている scrape_worker の {pid: create_time}。ゾンビは終了済みとして除く。"""
     live = {}
-    for p in psutil.process_iter(['pid', 'cmdline', 'status', 'create_time']):
+    parents = {}
+    for p in psutil.process_iter(['pid', 'ppid', 'cmdline', 'status', 'create_time']):
         try:
             if p.info['status'] == psutil.STATUS_ZOMBIE:
                 continue
             if is_scrape_worker_cmdline(p.info['cmdline']) and p.info['create_time'] is not None:
                 live[p.info['pid']] = p.info['create_time']
-        except Exception:
+                parents[p.info['pid']] = p.info['ppid']
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
+
+    # Windows venv は同じ -m 指定で実行用 Python を起動して待つ。
+    # 起動数とジョブ所有判定の両方で、status を書く子だけを残す。
+    # 親が先に終了し PID が再利用された場合は別のワーカーを除外しない。
+    if os.name == "nt":
+        launchers = {parent for pid, parent in parents.items()
+                     if parent in live and live[parent] <= live[pid]}
+        for pid in launchers:
+            del live[pid]
     return live
 
 
