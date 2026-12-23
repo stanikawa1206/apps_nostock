@@ -10,6 +10,15 @@ GRADE = re.compile(r"(?<![A-Z])([A-Z]{2,6})\s*(10|[1-9](?:\.5)?)(?![\d.])")
 RISK = re.compile(r"狙い|目指|相当|見込|未鑑定|未提出|鑑定なし|未グレード|グレードなし|非PSA|未開封パック|では無|でなく|では無く|ではござい|では有|狙う|を目標|取れる|獲得でき|狙える|狙え|狙っ|偽造|レプリカ|可能性|期待|候補|取れそう|では(?:ありま|な)|じゃな|非鑑定|鑑定用|鑑定前|鑑定に出|自己評価|鑑定予定|未取得|素体|NOT\s*PSA|LIKE\s*PSA|PSA\s*(?:9|10)\s*[～~〜/→?]|ケースのみ|空ケース")
 MULTI = re.compile(r"(?:[2-9]|\d{2,})\s*(?:枚|点|個|種)(?:組|入|まとめ|セッ?ト|のセット)|連番|まとめ売り|BOX販売|デッキ販売|バラ売り|複数枚|2枚目も付")
 OTHER = re.compile(r"ARS|SGC|CGC|BGS|GEM\s*MINT|グレーディング|鑑定|PSA|スラブ|未開封BOX|GRADED")
+# Yの単品属性とタイトルの等級が一致する場合のみ、鑑定の否定とは無関係な定型句を除く。
+Y_NOTICE = re.compile(
+    r"キャンセル(?:させて(?:頂く|いただく)|する|になる)可能性"
+    r"|(?:自身|自分)で(?:PSA)?鑑定に出しているワンオーナー品"
+    r"|(?:鑑定評価以上の状態を保証するもの|傷が全く無いことが保証される訳)ではありません"
+)
+Y_DECK_NAME = re.compile(r"構築スタンダードデッキ|スタートデッキ")
+
+
 def norm(text):
     return unicodedata.normalize("NFKC", str(text or "")).upper().strip()
 
@@ -22,6 +31,16 @@ def card_evidence(vendor, group, rec, graders):
         return [], (HOLD, reason)
     # Yで単品属性が確認できる場合、収録元の「拡張パック」はパック販売とは区別する。
     product = title.replace("拡張パック", "") if vendor == Y and "未開封" not in title and "パック販売" not in text else title
+    # カード番号と収録元が確認できる場合に限る。後続の単品属性・等級検査も必須。
+    deck = Y_DECK_NAME.search(title) if vendor == Y else None
+    deck_origin = (
+        deck and len(Y_DECK_NAME.findall(title)) == 1
+        and re.search(r"\d{2,3}/\d{2,3}", title)
+        and re.search(deck.group() + r"[^\n。]{0,50}に収録", desc)
+        and not re.search(r"未開封|シュリンク|デッキ(?:ごと|一式|付き|付属|本体)|全\d+枚|[2-9]\d*個", text)
+    )
+    if deck_origin:
+        product = Y_DECK_NAME.sub("", product)
     if not title or MULTI.search(text) or re.search(r"BOX|ボックス|デッキ|パック|セット|オリパ|まとめ|(?:[2-9]|\d{2,})枚", product):
         return hold("単品を確認できない")
     if (group == "トレカ" and re.search(r"遊戯王|YU-GI-OH", title)) or (
@@ -68,7 +87,12 @@ def card_evidence(vendor, group, rec, graders):
         return hold("鑑定品の可能性あり")
     if grade and any(code in text and not grade.startswith(code) for code in ("PSA","BGS","CGC","ARS","SGC")):
         return hold("別の鑑定機関を併記")
-    if grade and (RISK.search(text) or re.search(r"(?:PSA|BGS|CGC|ARS)\s*(?:9|10)\s*(?:未満|以上|以下|風|級|程度|並|も可|なら|取|とれ|を狙|でない)",text)):
+    risk_text = text
+    if vendor == Y and raw and grade and t == {grade}:
+        risk_text = title + "\n" + Y_NOTICE.sub(" ", desc)
+    elif deck_origin:
+        return hold("収録デッキの単品鑑定が確認できない")
+    if grade and (RISK.search(risk_text) or re.search(r"(?:PSA|BGS|CGC|ARS)\s*(?:9|10)\s*(?:未満|以上|以下|風|級|程度|並|も可|なら|取|とれ|を狙|でない)",text)):
         return hold("鑑定の否定・推測・比較表現")
     attrs = [{"text":"種別","values":[{"text":"シングルカード 1枚"}]}]
     if grade:

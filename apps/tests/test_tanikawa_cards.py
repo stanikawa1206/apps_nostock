@@ -31,6 +31,28 @@ class Cards(unittest.TestCase):
             self.assertIsNone(self.check_card(sc.Y,"PSA10 青眼の白龍",grade=grade))
         self.assertIsNone(self.check_card(sc.Y,"青眼",grade="PSA10",count="3枚"))
 
+    def test_y_graded_single(self):
+        def check(title, desc, grade="PSA9", count="1枚"):
+            return self.check_card(sc.Y,title,desc,grade,count,"トレカ")
+
+        title = "PSA9 シブヤのピカチュウ"
+        owner = "全て自身でPSA鑑定に出しているワンオーナー品です。カードに傷が全く無いことが保証される訳ではありません。"
+        cancel = "キャンセルさせて頂く可能性はあります。"
+        for note in (owner,cancel,"鑑定評価以上の状態を保証するものではありません。"):
+            self.assertEqual(check(title,note)[0],"2750")
+            self.assertIsNone(check(title,note+"PSA9ではありません"))
+        for phrase in ("PSA9の可能性","PSA鑑定に出す予定","2枚セット","未鑑定","PSA10"):
+            self.assertIsNone(check(title,cancel+phrase))
+        self.assertIsNone(check("ピカチュウ",cancel))
+        deck = "PSA10 アルセウス LV.X 008/017 構築スタンダードデッキ アルセウス"
+        desc = "構築スタンダードデッキ アルセウスに収録されていたカードです。"
+        self.assertEqual(check(deck,desc,"PSA10")[0],"2750")
+        self.assertIsNone(check(deck,desc,"PSA10","2枚"))
+        self.assertIsNone(check(deck,desc,"なし"))
+        self.assertIsNone(check(deck,"デッキ販売","PSA10"))
+        self.assertIsNone(check("未開封 "+deck,desc,"PSA10"))
+        self.assertIsNone(check(deck.replace("008/017",""),desc,"PSA10"))
+
     def test_two_sources(self):
         for vendor in [sc.Y,sc.R,sc.YS]:
             self.assertEqual(self.check_card(vendor,"遊戯王 ＰＳＡ９","【状態】psa 9")[1][1]["values"],["275022"])

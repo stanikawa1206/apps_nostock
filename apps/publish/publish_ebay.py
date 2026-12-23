@@ -4227,9 +4227,18 @@ DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, ve
 -- 出品日時は vendor_created_at。ラクマ・Yahoo!フリマは検索結果に出品日時が無く NULL なので、
 -- この仕組みで最初に取り込んだ日時（created_at）で代える。同じ日時は仕入先・商品IDの順。
 -- 2026-11-15 までは商品IDの順で、古い（仕入先で削除済みの多い）商品から確認していた。
--- 優先度は仕入先の mst.vendors.publish_priority（YS → R → Y → MS → M）だけで、同じ優先度に別の仕入先の商品が混ざることはない。
--- 同じ仕入先の中はカテゴリーを区別せず新しい順（2026-11-17 までは presets_price_ranges.category_priority も
--- 加えていて、谷川② はペン・製図用品=1、カメラ系=2 のため、ペン系の候補が残る間はカメラ系が選ばれなかった。列は削除済み）。
+-- 貴文の非Collectiblesのみ、仕入先よりスカーフ系を優先する。
+-- 障害・保留除外後に判定し、担当切替用の全候補数とYS_PROBE_SQLには影響させない。
+IF @account = N'貴文' AND EXISTS (
+    SELECT 1 FROM @all
+    WHERE ISNULL(is_collectibles, 0) = 0
+      AND category_group IN (N'スカーフ', N'スカーフメンズ')
+      AND prio IS NOT NULL
+)
+    DELETE FROM @all WHERE category_group NOT IN (N'スカーフ', N'スカーフメンズ')
+                        OR category_group IS NULL;
+
+-- 残った候補の中で mst.vendors.publish_priority の順（YS → R → Y → MS → M）。
 -- 2026-11-19 同じ優先度の中は、初回出品（このアカウントで trx.listings に行が無い商品）を先にし、初回出品は新しい順、
 -- 再出品（行がある商品。終了済みを含む。trx.listings は eBay の出品番号が返った出品だけを記録するので、出品失敗だけの商品は初回扱い）は
 -- フリマ側のいいね数（vendor_item.num_likes。NULL は0）の多い順。同じいいね数は新しい順。初回と再出品の比率の調整はしない。
@@ -4458,8 +4467,8 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
     """
     【TVF委譲版】
     区分（is_collectibles: Collectibles／非Collectibles）の候補から1件を取る（2026-11-17 区分ごとに管理）。
-    候補抽出は dbo.fn_take_one_candidates_for_account(@preset_group, @account) と同じ条件を
-    TAKE_ONE_SQL 内で1回だけ評価する（base関数の候補のうち、仕入先の優先度 publish_priority が最小のものだけ）。
+    貴文の非Collectiblesはスカーフ系を優先し、各候補群内は仕入先の publish_priority 順。
+    その他は従来どおり全カテゴリーから最小の publish_priority を選ぶ。
     （新規出品しない仕入先は mst.presets_price_ranges の delete_flag=1。base関数が除くので候補にならない）
     この関数は TVF が返した候補の中から1件だけをロック・確保して返す（詳細は TAKE_ONE_SQL のコメント）。
 

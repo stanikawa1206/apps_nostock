@@ -48,6 +48,16 @@ WHERE category_group = ?
 """
 
 
+def new_listing_high_usd(group, category, vendor, low, high):
+    # 2026-12-24から新規だけ縮小。既存出品の在庫確認は従来のUSD上限を使う。
+    # マスターが別の価格帯に変更されたら、この移行用上限は適用しない。
+    if category == "アクセサリー" and vendor in ("R", "Y", "YS"):
+        return {("BUZZ", 200, 600): 400, ("貴文", 400, 1000): 600}.get(
+            (group, low, high), high
+        )
+    return high
+
+
 def main():
     conn = get_sql_server_connection()
     cur = conn.cursor()
@@ -91,7 +101,9 @@ def main():
                     f"[presets] USDレンジNULL: category_group={category_group} preset_group={preset_group}"
                 )
 
-            # ★ mode は category_groups の mode を使う（仕様通り）
+            p_high_usd = new_listing_high_usd(
+                preset_group, category_group, vendor_code, p_low_usd, p_high_usd
+            )
             p_min_cost, p_max_cost = compute_cost_range_jpy_from_usd_range(
                 mode=mode,
                 low_usd_target=float(p_low_usd),
