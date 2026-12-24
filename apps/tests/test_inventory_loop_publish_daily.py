@@ -768,7 +768,7 @@ class FakeErrorJobConn(FakeConn):
 
     def __init__(self, rows, prev_keys=()):
         super().__init__()
-        self.results = [list(rows), [tuple(k) for k in prev_keys]]
+        self.results = [[(*r, "{}") for r in rows], [(1, *k, "error", "{}") for k in prev_keys]]
         self.executed = []
 
     def cursor(self):

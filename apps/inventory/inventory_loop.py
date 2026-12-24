@@ -92,22 +92,16 @@ FROM trx.scrape_job
 WHERE status IN ('pending', 'pending2', 'retry_wait') OR {YS_RUNNING_SQL}
 """
 
-SQL_SELECT_ERROR_JOBS = """
-SELECT job_id, job_kind, JSON_VALUE(job_payload, '$.vendor_name'), JSON_VALUE(job_payload, '$.preset'), error_message
+# 両サイクルとも同じ列で読み、取得上限の除外・価格帯の照合を共通にする。
+_SQL_ERROR_ROWS = """
+SELECT job_id, job_kind, JSON_VALUE(job_payload, '$.vendor_name'), JSON_VALUE(job_payload, '$.preset'),
+       error_message, job_payload
 FROM trx.scrape_job
 WHERE status = 'error'
   AND created_at >= ?
-ORDER BY job_id
 """
-
-# 前のサイクルで error になったジョブの (ジョブ種別, 仕入先, プリセット)。2サイクル連続の失敗を見つけるため
-SQL_SELECT_PREV_ERROR_KEYS = """
-SELECT DISTINCT job_kind, JSON_VALUE(job_payload, '$.vendor_name'), JSON_VALUE(job_payload, '$.preset')
-FROM trx.scrape_job
-WHERE status = 'error'
-  AND created_at >= ?
-  AND created_at < ?
-"""
+SQL_SELECT_ERROR_JOBS = _SQL_ERROR_ROWS + " ORDER BY job_id"
+SQL_SELECT_PREV_ERROR_JOBS = _SQL_ERROR_ROWS + " AND created_at < ?"
 
 # エラー通知メールに載せるジョブの例の件数
 ERROR_JOB_EXAMPLES = 20
@@ -399,9 +393,34 @@ def notify_new_ys_caps(expected):
         log(f"[YS] 上限通知履歴エラー: {exc}")
 
 
+def _ys_incomplete(row):
+    # 想定内も異常な不足も取得上限専用の通知で扱う。
+    return (row[4] or "").startswith("[YS INCOMPLETE]")
+
+
+def _error_job_key(row):
+    _, kind, vendor, preset, _, payload = row
+    key = (kind, vendor, preset)
+    if vendor != "Yahoo!ショッピング":
+        return key
+    data = json.loads(payload)
+    # 分割した検索と親の検索は別処理。毎回変わるjob_idや実行端末は比較しない。
+    if "ys_min_price" in data or "ys_max_price" in data:
+        return key + ("円", data.get("ys_min_price"), data.get("ys_max_price"))
+    return key + ("USD", data.get("search_low_usd_target"), data.get("search_high_usd_target"))
+
+
+def _error_job_example(row):
+    text = f"  job_id={row[0]} {row[1]} / {row[2]} / {row[3]}"
+    key = _error_job_key(row)
+    if len(key) == 6 and key[4] is not None and key[5] is not None:
+        text += f" / {key[4]}〜{key[5]}{key[3]}"
+    return text
+
+
 def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_started: Optional[datetime]):
     """
-    このサイクルで投入したジョブのうち error で終わったものを記録し、同じ処理（ジョブ種別・仕入先・プリセット）が
+    このサイクルで投入したジョブのうち error で終わったものを記録し、同じ処理（ジョブ種別・仕入先・プリセット、Yahoo!ショッピングは価格帯も一致）が
     前のサイクルでも error だったものだけメールする（2026-12-01）。
     以前は1サイクルで1件でも error ならメールしていた（10/28〜11/30 の21通のうち19通は1〜19件の一時的な失敗で、
     次のサイクルで取得できていた。大量の2通はラクマの障害で、広範囲な障害のメールと重複していた）。
@@ -415,7 +434,7 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
     if not rows:
         return
 
-    incomplete = [r for r in rows if (r[4] or "").startswith("[YS INCOMPLETE]")]
+    incomplete = [tuple(r[:5]) for r in rows if _ys_incomplete(r)]
     if incomplete:
         # 2026-12-19: 同一価格 1,500件超をおすすめ順で上限まで正常に読んだ想定内の部分取得（印あり）は新規の組のみ通知。
         # 印のないもの（上限までの取得が確認できない・異常な取得不足）は従来どおり初回からメールする。
@@ -428,11 +447,11 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
             details = "\n".join(f"job_id={jid} {preset} {msg}" for jid, _, _, preset, msg in abnormal)
             log(f"[サイクル {cycle_no}] YS 取得上限: {details}")
             send_mail("【要確認】Yahoo!ショッピングで同一価格の検索上限を超えました", details)
-        rows = [r for r in rows if r not in incomplete]
+        rows = [r for r in rows if not _ys_incomplete(r)]
         if not rows:
             return
 
-    breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg in rows)
+    breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg, _ in rows)
     summary_all = " / ".join(f"{kind} {vendor} {reason} {n}件" for (kind, vendor, reason), n in breakdown.most_common(10))
     log(f"[サイクル {cycle_no}] error のジョブ {len(rows)} 件: {summary_all}")
 
@@ -440,9 +459,9 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
         log(f"[サイクル {cycle_no}] 前のサイクルの開始時刻が分からないため、2サイクル連続の失敗は判定せずメールしない")
         return
     with conn.cursor() as cur:
-        cur.execute(SQL_SELECT_PREV_ERROR_KEYS, prev_cycle_started, cycle_started)
-        prev_keys = {tuple(r) for r in cur.fetchall()}
-    repeated = [r for r in rows if (r[1], r[2], r[3]) in prev_keys]
+        cur.execute(SQL_SELECT_PREV_ERROR_JOBS, prev_cycle_started, cycle_started)
+        prev_keys = {_error_job_key(r) for r in cur.fetchall() if not _ys_incomplete(r)}
+    repeated = [r for r in rows if _error_job_key(r) in prev_keys]
     if not repeated:
         log(f"[サイクル {cycle_no}] 前のサイクルから続けて失敗した処理はないためメールしない")
         return
@@ -456,21 +475,18 @@ def notify_error_jobs(conn, cycle_no: int, cycle_started: datetime, prev_cycle_s
     if not repeated:
         return
 
-    breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg in repeated)
+    breakdown = Counter((kind, vendor, error_reason(msg)) for _, kind, vendor, _, msg, _ in repeated)
     summary = "\n".join(
         f"  {n} 件  {kind} / {vendor} / {reason}" for (kind, vendor, reason), n in breakdown.most_common()
     )
-    examples = "\n".join(
-        f"  job_id={job_id} {kind} / {vendor} / {preset}"
-        for job_id, kind, vendor, preset, _ in repeated[:ERROR_JOB_EXAMPLES]
-    )
+    examples = "\n".join(_error_job_example(r) for r in repeated[:ERROR_JOB_EXAMPLES])
     log(f"[サイクル {cycle_no}] 2サイクル連続で失敗したジョブ {len(repeated)} 件 → メール")
     send_mail(
         f"【要確認】在庫管理で2サイクル続けて取得できなかった処理があります（{len(repeated)} 件）",
         f"サイクル {cycle_no}（{cycle_started:%m/%d %H:%M} 開始）で error で終わったジョブのうち、"
         f"{len(repeated)} 件は前のサイクル（{prev_cycle_started:%m/%d %H:%M} 開始）でも同じ処理"
-        "（ジョブ種別・仕入先・プリセット）が error でした（再試行でも回復しなかったもの）。\n"
-        "これらのプリセットは2サイクル続けて検索結果を取得できていません。"
+        "（ジョブ種別・仕入先・プリセット、Yahoo!ショッピングは価格帯も一致）が error でした（再試行でも回復しなかったもの）。\n"
+        "下記の処理で2サイクル続けて取得に失敗しました。"
         "次のサイクルでも改めて取得します（在庫管理は継続しています）。\n"
         "1サイクルだけの失敗と、広範囲な障害として通知済みの仕入先の失敗は、このメールに含めていません。\n\n"
         f"内訳（件数 / ジョブ種別 / 仕入先 / 理由）:\n{summary}\n\n"
