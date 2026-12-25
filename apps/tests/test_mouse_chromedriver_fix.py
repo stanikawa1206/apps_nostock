@@ -104,9 +104,47 @@ class KillOwnDescendantsTest(unittest.TestCase):
         ex.assert_called_once_with(2)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows console")
+class LocalCheckConsoleTest(unittest.TestCase):
+    def test_worker_disables_quick_edit_in_new_console(self):
+        # 実際の子コンソールで選択を有効にしてから起動。DB モジュールの手前で止める。
+        script = r'''
+import ctypes, msvcrt, runpy, sys
+from ctypes import wintypes
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+with open("CONIN$", "rb+", buffering=0) as console:
+    h = wintypes.HANDLE(msvcrt.get_osfhandle(console.fileno()))
+    mode = wintypes.DWORD()
+    assert kernel.GetConsoleMode(h, ctypes.byref(mode))
+    assert kernel.SetConsoleMode(h, mode.value | 0x00C0)
+    assert kernel.GetConsoleMode(h, ctypes.byref(mode))
+    before = mode.value
+    assert before & 0x0040
+    sys.modules["pyodbc"] = None
+    try:
+        runpy.run_path(sys.argv[1], run_name="__main__")
+    except ModuleNotFoundError as exc:
+        assert exc.name == "pyodbc"
+    else:
+        raise AssertionError("worker startup guard")
+    assert kernel.GetConsoleMode(h, ctypes.byref(mode))
+    assert mode.value == before & ~0x0040, (before, mode.value)
+'''
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        result = subprocess.run(
+            [sys.executable, "-S", "-c", script, str(BAT.with_suffix(".py"))],
+            creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 # ============================================================
 # 1. check_remaining_ebay: 終了時に自分の子孫だけ片付ける
 # ============================================================
+
 class CheckRemainingCleanupTest(unittest.TestCase):
     def test_cleanup_runs_on_normal_end(self):
         class _PW:
