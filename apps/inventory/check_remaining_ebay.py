@@ -62,6 +62,33 @@ import unicodedata
 from urllib.parse import urljoin
 from datetime import datetime
 
+
+def disable_console_quick_edit():
+    # LOCAL_CHECK は親とは別のコンソール。選択中は通常処理と監視の print が両方止まる。
+    if os.name != "nt":
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        # 標準入力がリダイレクトされていても、自分のコンソールだけを変更する。
+        with open("CONIN$", "rb+", buffering=0) as console:
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(console.fileno()))
+            mode = wintypes.DWORD()
+            if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            flags = (mode.value & ~0x0040) | 0x0080  # QuickEdit OFF, ExtendedFlags ON
+            if not kernel.SetConsoleMode(handle, flags):
+                raise ctypes.WinError(ctypes.get_last_error())
+    except OSError as exc:
+        print(f"[CONSOLE] QuickEdit 無効化をスキップ: {exc}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    disable_console_quick_edit()
+
 import pyodbc
 import requests
 from pathlib import Path

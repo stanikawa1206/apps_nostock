@@ -9,6 +9,7 @@
 実行: python -m unittest apps.tests.test_ys_capped_notify_loop -v
 """
 
+import json
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -18,10 +19,10 @@ from apps.inventory import inventory_loop as il
 
 
 class _FakeErrorJobConn:
-    """notify_error_jobs 用: 1つ目の SELECT は rows、2つ目は前のサイクルのキー"""
+    """notify_error_jobs 用: 1つ目の SELECT は rows、2つ目は前のサイクルのエラー行"""
 
-    def __init__(self, rows, prev_keys=()):
-        self.results = [list(rows), [tuple(k) for k in prev_keys]]
+    def __init__(self, rows, previous=()):
+        self.results = [list(rows), list(previous)]
         self.executed = []
 
     def cursor(self):
@@ -64,8 +65,8 @@ class NotifyErrorJobsTest(unittest.TestCase):
         return (jid, "fetch_active_ebay", self.YS, "ネックレスYS",
                 "[YS INCOMPLETE] 19800〜19800円 総件数=2165 取得=1200 保存=389")
 
-    def notify(self, rows, prev_keys=(), prev=None):
-        il.notify_error_jobs(_FakeErrorJobConn(rows, prev_keys), 3, self.STARTED, prev)
+    def notify(self, rows, previous=(), prev=None):
+        il.notify_error_jobs(_FakeErrorJobConn([(*r, "{}") for r in rows], previous), 3, self.STARTED, prev)
 
     def test_new_price_once_even_after_restart(self):
         import tempfile
@@ -102,7 +103,7 @@ class NotifyErrorJobsTest(unittest.TestCase):
     def test_real_failures_follow_existing_rules(self):
         """実際の取得失敗は想定内の部分取得と一緒でも、従来どおり2サイクル連続の判定へ進む。"""
         fail = (30, "fetch_active_ebay", self.YS, "SEIKO腕時計menYS", "Traceback\nValueError: YS: 一覧が途中で終了\n")
-        self.notify([self.ok_row(), fail], prev_keys=[("fetch_active_ebay", self.YS, "SEIKO腕時計menYS")],
+        self.notify([self.ok_row(), fail], previous=[(10, *fail[1:], "{}")],
                     prev=self.PREV)
         self.assertEqual(len(self.mails), 1)
         self.assertIn("2サイクル続けて", self.mails[0][0])
@@ -113,6 +114,29 @@ class NotifyErrorJobsTest(unittest.TestCase):
         self.mails.clear()
         self.notify([self.ok_row(), fail], prev=self.PREV)
         self.assertEqual(self.mails, [])
+
+    def test_only_same_price_range_repeats(self):
+        def failure(jid, **payload):
+            return (jid, "fetch_active_ebay", self.YS, "腕時計YS", "timeout", json.dumps(payload))
+
+        now = failure(10065405, ys_min_price=56260, ys_max_price=59630, parent_job_id=10)
+        root = failure(2, search_low_usd_target=100, search_high_usd_target=700)
+        cap = (*self.ok_row(), now[-1])
+        for previous in (cap, (*cap[:4], self.ng_row()[4], cap[-1]), root,
+                         failure(3, ys_min_price=56260, ys_max_price=60000),
+                         failure(4, ys_min_price=55000, ys_max_price=59630)):
+            il.notify_error_jobs(_FakeErrorJobConn([now], [previous]), 3, self.STARTED, self.PREV)
+            self.assertFalse(self.mails)
+        same = failure(5, ys_min_price=56260, ys_max_price=59630, parent_job_id=9)
+        il.notify_error_jobs(_FakeErrorJobConn([now, root], [cap, same]), 3, self.STARTED, self.PREV)
+        self.assertEqual(len(self.mails), 1)
+        self.assertIn("56260〜59630円", self.mails[0][1])
+        self.assertNotIn("job_id=2 ", self.mails[0][1])
+        other = failure(6, search_low_usd_target=100, search_high_usd_target=500)
+        il.notify_error_jobs(_FakeErrorJobConn([root], [other]), 3, self.STARTED, self.PREV)
+        self.assertEqual(len(self.mails), 1)
+        il.notify_error_jobs(_FakeErrorJobConn([root], [root]), 3, self.STARTED, self.PREV)
+        self.assertIn("100〜700USD", self.mails[1][1])
 
 
 if __name__ == "__main__":
