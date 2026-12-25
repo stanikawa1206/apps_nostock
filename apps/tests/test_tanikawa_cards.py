@@ -22,6 +22,45 @@ class Cards(unittest.TestCase):
             return None
         return pe.build_card_condition_fields(attrs)
 
+    def test_population_and_kaiba_origin(self):
+        self.assertIsNone(self.check_card(sc.Y, "PSA10 ホロライブカードゲーム 世界22枚", "PSA10", "PSA10", group="トレカ"))
+        for title, desc in [
+            ("【世界で52枚】タイラントドラゴン PSA10", "PSA10は世界で52枚です"),
+            ("遊戯王 青眼の白龍 PSA10 海馬セット", "海馬セットの青眼の白龍PSA10です"),
+        ]:
+            self.assertIsNotNone(self.check_card(sc.Y, title, desc, "PSA10"))
+            self.assertIsNone(self.check_card(sc.Y, title, desc, "PSA10", "2枚"))
+            self.assertIsNone(self.check_card(sc.Y, title, desc, "PSA9"))
+            for more in (" 2枚", " 3枚セット", " 未開封", " まとめ売り", " 連番"):
+                self.assertIsNone(self.check_card(sc.Y, title + more, desc, "PSA10"))
+            self.assertIsNone(self.check_card(sc.Y, title, desc + " 2枚です", "PSA10"))
+        self.assertIsNone(self.check_card(sc.Y, "海馬セット PSA10", "海馬セット本体", "PSA10"))
+        self.assertIsNotNone(self.check_card(sc.R, "世界に2枚 青眼 PSA10", "PSA10"))
+
+    def test_grade_buckets(self):
+        for grade in ("BGS9.5", "BGS10"):
+            self.assertIsNotNone(self.check_card(sc.Y, grade+" 青眼", "鑑定済", grade+" GL"))
+            self.assertIsNone(self.check_card(sc.Y, grade+" 青眼", "PSA10相当", grade+" GL"))
+        for raw, grade in [("PSA8以下","PSA3"), ("PSA8以下","PSA8"), ("その他","CGC10")]:
+            check = self.check_card(sc.Y, grade + " 青眼", grade + "です", raw)
+            self.assertEqual(check[1][1]["values"], [pe.CARD_GRADE_VALUE_IDS[grade[3:]]])
+            for desc in ("", grade + "以下", grade + "相当", "未鑑定", "PSA9"):
+                self.assertIsNone(self.check_card(sc.Y, grade + " 青眼", desc, raw))
+        for raw, grade in [("PSA8以下","PSA9"), ("その他","PSA10"), ("ARS10","ARS10"), ("PSA8以下","PSA8以下")]:
+            self.assertIsNone(self.check_card(sc.Y, grade, grade, raw))
+
+    def test_boundary(self):
+        from apps.inventory.update_jpy_price_range import listing_costs
+        from apps.common.utils import compute_start_price_usd
+        for vendor in ("R","Y","YS"):
+            for cat in ("トレカ","遊戯王カード"):
+                hi = listing_costs("谷川②",cat,vendor,"DDP",100,400)[1]
+                lo = listing_costs("貴文",cat,vendor,"DDP",250,1000)[0]
+                self.assertEqual(hi+1,lo)
+                self.assertLess(float(compute_start_price_usd(hi,"DDP")),250)
+                self.assertGreaterEqual(float(compute_start_price_usd(lo,"DDP")),250)
+            self.assertEqual(listing_costs("谷川②","ペン",vendor,"DDP",100,1500)[1],32660)
+
     def test_yahoo(self):
         result = self.check_card(sc.Y,"遊戯王 青眼の白龍",grade="PSA10")
         self.assertEqual(result[0],"2750")

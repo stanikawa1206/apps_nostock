@@ -51,11 +51,26 @@ WHERE category_group = ?
 def new_listing_high_usd(group, category, vendor, low, high):
     # 2026-12-24から新規だけ縮小。既存出品の在庫確認は従来のUSD上限を使う。
     # マスターが別の価格帯に変更されたら、この移行用上限は適用しない。
+    # 谷川②のペンも新規のみ400ドル未満。既存の高額ペンは従来どおり管理する。
+    if (group, category, low, high) == ("谷川②", "ペン", 100, 1500) and vendor in ("R", "Y", "YS"):
+        return 400
+    if (group, low, high) == ("谷川②", 100, 400) and category in ("トレカ", "遊戯王カード") and vendor in ("R", "Y", "YS"):
+        return 250
     if category == "アクセサリー" and vendor in ("R", "Y", "YS"):
         return {("BUZZ", 200, 600): 400, ("貴文", 400, 1000): 600}.get(
             (group, low, high), high
         )
     return high
+
+
+def listing_costs(group, category, vendor, mode, low, high):
+    high = new_listing_high_usd(group, category, vendor, low, high)
+    lower, upper = compute_cost_range_jpy_from_usd_range(mode, float(low), float(high))
+    if (group == "貴文" and low == 250 and category in ("トレカ", "遊戯王カード")
+            and vendor in ("R", "Y", "YS")):
+        # 両端を含む仕入範囲。境界の原価そのものは $249.99 なので谷川②に残す。
+        lower += 1
+    return lower, upper
 
 
 def main():
@@ -101,14 +116,10 @@ def main():
                     f"[presets] USDレンジNULL: category_group={category_group} preset_group={preset_group}"
                 )
 
-            p_high_usd = new_listing_high_usd(
-                preset_group, category_group, vendor_code, p_low_usd, p_high_usd
+            p_min_cost, p_max_cost = listing_costs(
+                preset_group, category_group, vendor_code, mode, p_low_usd, p_high_usd
             )
-            p_min_cost, p_max_cost = compute_cost_range_jpy_from_usd_range(
-                mode=mode,
-                low_usd_target=float(p_low_usd),
-                high_usd_target=float(p_high_usd),
-            )
+            p_high_usd = new_listing_high_usd(preset_group, category_group, vendor_code, p_low_usd, p_high_usd)
 
             cur.execute(
                 SQL_UPDATE_PRESETS_JPY,
