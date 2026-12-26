@@ -16,7 +16,7 @@ class UsedOnly(unittest.TestCase):
             self.assertEqual(pe.ys_listing_ng_reason(rec, None) is None, condition in (2, 3, 4))
 
     def test_only_watches_use_category(self):
-        for group in ("腕時計", "スカーフ", "スカーフメンズ", "財布メンズ", "アクセサリー", goods.GROUP):
+        for group in ("腕時計", "スカーフ", "スカーフメンズ", "財布メンズ", "アクセサリー", "アクセサリーメンズ", goods.GROUP):
             p = dict(category_group=group, is_active=True, brand_id=0, default_brand_en="")
             b = dict(p, brand_id=744, default_brand_en="Coach")
             self.assertEqual(bool(fetch_active_ebay.ys_search_options(p)), group == "腕時計")

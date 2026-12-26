@@ -3530,7 +3530,7 @@ def post_to_ebay(
             payload["C:Ink Color"] = ["Black"]
             payload["C:Material"] = "Steel"
 
-        if category_group == "アクセサリー":
+        if category_group in ("アクセサリー", "アクセサリーメンズ"):
             payload["C:Style"] = type_ebay
 
         if category_group in ("デジカメ", "ビデオカメラ","レンズ") and model_name:
