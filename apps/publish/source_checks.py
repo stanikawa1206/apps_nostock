@@ -85,6 +85,64 @@ def single_context(vendor, title, desc):
     return title, clean
 
 
+# 単品の裏付けがある場合だけ、収録元と別売案内を区別する。鑑定判定は原文で行う。
+SOURCE_WORD = re.compile(r"BOX|ボックス|デッキ(?:セット)?|パック|セット")
+SALE_NOTE = re.compile(
+    r"まとめ売り(?:大?歓迎|可能|も可能|も可|のご相談)|連番(?:のご相談|狙いの商品|でも出品)"
+    r"|写真を複数枚|画像を複数枚|複数枚(?:ご希望|欲しい方|購入希望)|別出品の[^。\n]{1,24}と連番です"
+)
+LOT = re.compile(
+    r"未開封|シュリンク|カートン|封入率|オリパ|引退|コンプ|まとめ|一式|構築済|上下|おまけ|同梱|特典付き|デッキシールド"
+    r"|各1|複数セット|同時販売|2連|お付け|おまけ|全\d+枚|2種|二点|三点|同時購入限定|カード付き|カード付属|デッキ付|パック付|ボックス付|BOX付"
+    r"|バラ売り|連番|複数枚|プレイセット|二枚|三枚|各\s*1枚|全種|ペア|セット(?:販売|売|品|で|です)"
+    r"|(?:BOX|ボックス|デッキ|パック)(?:ごと|本体|付き|販売|売り|のみ|です|付属)"
+    r"|(?<!\d)(?:[2-9]|\d{2,})\s*(?:枚(?!目)|点|個|種)|\d+\s*(?:BOX|パック|箱)|[×✕]\s*\d"
+)
+
+
+def supported_single(vendor, title, desc):
+    """Y は後続のシングルカード1枚属性が必須。ラクマは収録番号を二重照合。"""
+    if vendor not in (Y, R):
+        return False
+    text = title + "\n" + desc
+    ids = set(CARD_ID.findall(text))
+    graded = re.search(r"(?<![A-Z])(?:PSA|ARS|BGS|CGC)\s*(?:10|[1-9])", title)
+    if len(ids) > 1 or not (ids or graded):
+        return False
+    if re.search(r"[+＆&]\s*(?:BOX|ボックス|デッキ|パック)|(?:BOX|ボックス|デッキ|パック)と|(?:BOX|ボックス|デッキ|パック)\s*[×+]|(?:PSA|ARS|BGS|CGC)\s*\d+\s*枚", text):
+        return False
+    if len(re.findall(r"(?:PSA|ARS|BGS|CGC)\s*\d+", title)) > 1:
+        return False
+    if LOT.search(SALE_NOTE.sub("", POPULATION.sub("", text))):
+        return False
+    if vendor == R:
+        if not ids or title == desc or not (CARD_ID.search(title) and CARD_ID.search(desc)):
+            return False
+        if not re.search(r"拡張パック|ハイクラスパック|スタートデッキ|プロモカードパック|スターターパック", title):
+            return False
+        if not re.search(r"収録|カード名|カード番号|スリーブ|1枚|カードの状態|傷|キズ", desc):
+            return False
+    terms = SOURCE_WORD.findall(title)
+    if not terms:
+        return vendor == Y and bool(SALE_NOTE.search(desc))
+    if len(terms) != 1:
+        return False
+    term = terms[0]
+    if re.search(r"(?:のみ|と一緒|を含む|一式|セット売り|まとめ売り|セット販売|まとめて|\+|×)$", title):
+        return False
+    if term == "セット" and not re.search(r"(?:ギフト|スペシャル|スターター|デラックス|強化|記念)セット", title):
+        return False
+    if term in ("BOX", "ボックス") and not re.search(r"プロモ|PROMO|収録|封入|[0-9]/[A-Z]+-P", text):
+        return False
+    if "構築スタンダードデッキ" in title and not CARD_ID.search(title):
+        return False
+    # 番号がない場合は、商品名と本文の両方で収録元・カードを確認する。
+    if not CARD_ID.search(title):
+        if not graded or term not in desc or not re.search(r"収録|封入|カード名|シングルカード", desc):
+            return False
+    return True
+
+
 def card_evidence(vendor, group, rec, graders):
     """商品属性と本文を照合し、既存のeBay変換に渡す共通属性を作る。"""
     title, desc = norm(rec.get("title_jp")), norm(rec.get("description"))
@@ -118,8 +176,11 @@ def card_evidence(vendor, group, rec, graders):
     )
     if deck_origin:
         product = Y_DECK_NAME.sub("", product)
+    context_single = False
     if not title or MULTI.search(title + "\n" + single_desc) or re.search(r"BOX|ボックス|デッキ|パック|セット|オリパ|まとめ|(?:[2-9]|\d{2,})枚", product):
-        return hold("単品を確認できない")
+        context_single = bool(title) and supported_single(vendor, title, desc)
+        if not context_single:
+            return hold("単品を確認できない")
     if re.search(r"ホロライブカードゲーム|HOLOMEM", title):
         return hold("ゲーム不一致")
     if (group == "トレカ" and re.search(r"遊戯王|YU-GI-OH", title)) or (
@@ -176,6 +237,11 @@ def card_evidence(vendor, group, rec, graders):
         return hold("鑑定品の可能性あり")
     ungraded_release = (not grade and product != before_context and CARD_ID.search(title)
                         and re.search(r"SAR|SSR|SR|CSR|プロモ|PROMO", title))
+    if context_single and vendor == Y:
+        if grade and (t != {grade} or raw != grade):
+            return hold("収録元の等級を確認できない")
+        if not grade and not CARD_ID.search(title):
+            return hold("単品のカード番号なし")
     if relaxed and vendor == Y and not ungraded_release and (not grade or t != {grade} or raw != grade):
         return hold("収録元の単品鑑定が確認できない")
     if origin_only and (not grade or t != {grade} or (vendor == Y and raw != grade)):

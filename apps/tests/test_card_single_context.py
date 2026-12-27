@@ -27,6 +27,29 @@ class SingleContext(unittest.TestCase):
         self.assertIsNone(self.check_card(sc.R,t,d+" 2枚"))
         self.assertEqual(self.check_card(sc.Y,t+" 240/193",d,"なし")[0],"4000")
 
+    def test_more_sources(self):
+        for title, desc, grade in [
+            ("ピカチュウEX 横浜記念デッキ 001/030", "横浜記念デッキ収録のプロモです", "なし"),
+            ("PSA10 ルギアV プロモ 322/S-P ミステリーボックス", "PSA10 322/S-P", "PSA10"),
+            ("PSA10 水の都のピジョン 010/018 劇場限定VSパック", "010/018", "PSA10"),
+            ("ブラック・マジシャン・ガール QCDB-JP008", "まとめ売り大歓迎！まとめ売り可能です。", "なし"),
+            ("PSA9 ミュウ 055/165", "写真を複数枚掲載しました", "PSA9"),
+        ]:
+            with self.subTest(title=title):
+                self.assertIsNotNone(self.check_card(sc.Y,title,desc,grade))
+                for extra in (" 未開封", " 3枚セット", " 2点", " 2枚", " 連番", " まとめ売り", " 123/178", " シュリンク", " デッキ付き"):
+                    self.assertIsNone(self.check_card(sc.Y,title,desc+extra,grade))
+                self.assertIsNone(self.check_card(sc.Y,title,desc,grade,"2枚"))
+                self.assertIsNone(self.check_card(sc.Y,title,desc,"PSA8"))
+                self.assertIsNone(self.check_card(sc.Y,title,desc+" PSA7",grade))
+        for t in ("PSA10 ルギアV 322/S-P ボックス付き", "PSA10 ルギアV 322/S-P + BOX",
+                  "PSA10 ミュウ 001/030 ゲンガー セット", "ミュウ 001/030 デッキシールド"):
+            self.assertIsNone(self.check_card(sc.Y,t,"プロモ","PSA10"))
+        title = "ミュウex 135/103 拡張パック"
+        self.assertIsNotNone(self.check_card(sc.R,title,"カード名 ミュウex 135/103"))
+        for d in ("カード名 ミュウex", "カード名 ミュウex 135/103 2枚", "カード名 ミュウex 135/103 004/010"):
+            self.assertIsNone(self.check_card(sc.R,title,d))
+
     def test_ars(self):
         title = "青眼の白龍 ARS10"
         c = self.check_card(sc.Y,title,"鑑定書も付属","ARS10")
