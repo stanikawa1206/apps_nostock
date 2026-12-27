@@ -141,6 +141,7 @@ CARD_GRADER_VALUE_IDS: Dict[str, str] = {
     "CGA": "2750120",
     "TCG": "2750121",
     "ARK": "2750122",
+    "ARS": "2750123",  # EBAY_US 183454 Other。Yの照合済み単品限定。
     "AGS": "2750124",
     "DSG": "2750125",
     "GRAAD": "2750127",
@@ -190,6 +191,12 @@ def parse_card_grade_text(text: str) -> Tuple[Optional[str], Optional[str]]:
     if not m:
         return None, None
     return m.group(1), m.group(2)
+
+def ars_listing_title(title, attrs):
+    grade = next(a["values"][0]["text"] for a in attrs if a.get("text") == "グレード")
+    body = re.sub(r"(?<![A-Z])ARS\s*\d+\b", "", title, flags=re.I).strip()
+    return smart_truncate80(f"{grade} {body}")
+
 
 def build_card_condition_fields(item_attributes: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
     """
@@ -3563,6 +3570,9 @@ def post_to_ebay(
             condition_id, condition_descriptors = build_card_condition_fields(rec.get("item_attributes"))
             payload["*ConditionID"] = condition_id
             payload["conditionDescriptors"] = condition_descriptors
+            if any(d["name"] == "27501" and d["values"] == ["2750123"] for d in condition_descriptors):
+                # Other だけでは鑑定機関が伝わらないため、タイトルにも等級を明示。
+                payload["*Title"] = ars_listing_title(payload["*Title"], rec["item_attributes"])
 
             if category_group == "遊戯王カード":
                 payload["C:Game"] = "Yu-Gi-Oh!"

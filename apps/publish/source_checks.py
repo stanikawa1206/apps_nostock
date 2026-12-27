@@ -12,7 +12,8 @@ MULTI = re.compile(r"(?:[2-9]|\d{2,})\s*(?:枚|点|個|種)(?:組|入|まとめ|
 OTHER = re.compile(r"ARS|SGC|CGC|BGS|GEM\s*MINT|グレーディング|鑑定|PSA|スラブ|未開封BOX|GRADED")
 # Yの単品属性とタイトルの等級が一致する場合のみ、鑑定の否定とは無関係な定型句を除く。
 Y_NOTICE = re.compile(
-    r"キャンセル(?:させて(?:頂く|いただく)|する|になる)可能性"
+    r"完美品を保証(?:する)?(?:物|もの)ではありません"
+    r"|キャンセル(?:させて(?:頂く|いただく)|する|になる)可能性"
     r"|(?:自身|自分)で(?:PSA)?鑑定に出しているワンオーナー品"
     r"|(?:鑑定評価以上の状態を保証するもの|傷が全く無いことが保証される訳)ではありません"
 )
@@ -44,6 +45,46 @@ def norm(text):
     return unicodedata.normalize("NFKC", str(text or "")).upper().strip()
 
 
+# 収録商品名・別売の案内は原文を保持し、単品判定の対象からだけ外す。
+CARD_ID = re.compile(r"\d{2,3}/(?:\d{2,3}|[A-Z]+-P)|[A-Z]{2,5}-JP\d{3}|[A-Z]{2,4}-P\s+\d{2,3}")
+RELEASE = re.compile(r"ハイクラスパック|スタートデッキ100|バトル強化セット|FUTURISTIC BOX|イントロパック|エントリーパック")
+BUNDLE = re.compile(
+    r"未開封|シュリンク|(?<!カード)本体|一式|付き|付属|同梱|まとめて|おまけ|セット売|セット販売|セットで|セット品"
+    r"|二枚|三枚|(?<!\d)(?:[2-9]|\d{2,})\s*(?:枚(?!目)|点|個|種類|パック|BOX)"
+    r"|(?:パック|BOX|セット|デッキ)(?:ごと|販売|のみ|付き|です)"
+)
+
+
+def single_context(vendor, title, desc):
+    text = title + "\n" + desc
+    if vendor not in (Y, R) or BUNDLE.search(POPULATION.sub("", text)):
+        return title, desc
+    ids = set(CARD_ID.findall(text))
+    if len(ids) > 1:
+        return title, desc
+    if vendor == R:
+        # ラクマは枚数属性がないため、本文にも同じカード名、収録の説明と枚数を要求。
+        if not (ids and "収録" in desc and "1枚" in title and "1枚" in desc
+                and len(title.split()[0]) >= 3 and title.split()[0] in desc):
+            return title, desc
+    clean = desc
+    if vendor == Y and GRADE.search(title):
+        if ids and "カード名" in desc:
+            clean = re.sub(r"(?m)^[※\s]*値引き[・、]バラ売り不可\s*$", "", clean)
+        clean = re.sub(r"別出品の[^。\n]{1,24}と連番です", "", clean)
+        if "写真と同じ番号" in desc:
+            clean = re.sub(r"複数枚欲しい方は相談してください。PSA10の\d+連番くらいはご用意可能です。", "", clean)
+    release = RELEASE.findall(title)
+    if len(release) == 1 and (ids or (release[0] == "エントリーパック" and POPULATION.search(title))):
+        name = release[0]
+        if (name == "FUTURISTIC BOX" and not re.search(r"FUTURISTIC BOXに(?:封入|収録)", desc)):
+            return title, clean
+        if name in desc or (vendor == Y and CARD_ID.search(title) and name == "ハイクラスパック") or (
+                name == "エントリーパック" and clean != desc):
+            return title.replace(name, " "), clean
+    return title, clean
+
+
 def card_evidence(vendor, group, rec, graders):
     """商品属性と本文を照合し、既存のeBay変換に渡す共通属性を作る。"""
     title, desc = norm(rec.get("title_jp")), norm(rec.get("description"))
@@ -53,6 +94,10 @@ def card_evidence(vendor, group, rec, graders):
     # Yで単品属性が確認できる場合、収録元の「拡張パック」はパック販売とは区別する。
     product = title.replace("拡張パック", "") if vendor == Y and "未開封" not in title and "パック販売" not in text else title
     # 鑑定母数と収録元だけを判定用タイトルから除く。原文、他の枚数・セット表記は残す。
+    before_context = product
+    product, single_desc = single_context(vendor, product, desc)
+    relaxed = product != before_context
+    relaxed = relaxed or single_desc != desc
     original = product
     if vendor in (Y, R) and not re.search(r"未開封|シュリンク|一式|付属|セット販売|セット売|全て出品", text):
         product = POPULATION.sub("", product)
@@ -73,7 +118,7 @@ def card_evidence(vendor, group, rec, graders):
     )
     if deck_origin:
         product = Y_DECK_NAME.sub("", product)
-    if not title or MULTI.search(text) or re.search(r"BOX|ボックス|デッキ|パック|セット|オリパ|まとめ|(?:[2-9]|\d{2,})枚", product):
+    if not title or MULTI.search(title + "\n" + single_desc) or re.search(r"BOX|ボックス|デッキ|パック|セット|オリパ|まとめ|(?:[2-9]|\d{2,})枚", product):
         return hold("単品を確認できない")
     if re.search(r"ホロライブカードゲーム|HOLOMEM", title):
         return hold("ゲーム不一致")
@@ -106,6 +151,15 @@ def card_evidence(vendor, group, rec, graders):
         return {a+b for a,b in GRADE.findall(t) if a in supported}
     t, d = grades(title), grades(desc)
     grade = ""
+    if raw.startswith("ARS"):
+        # 米国183454のOther。属性と商品名で等級を確定できる単品だけ。10+の丸めは禁止。
+        card_text = re.sub(r"鑑定書[もがは]?(?:付属|付き)|(?:クッション|緩衝材|追跡補償)付き", "", text)
+        if (not re.fullmatch(r"ARS(?:10|[1-9])", raw) or t != {raw}
+                or len(re.sub(r"ARS\s*\d+", "", title).strip()) < 2
+                or re.search(r"ARS\s*\d+\s*(?:[+.~/→?]|プラス|相当|以上|以下|狙)", text)
+                or re.search(r"鑑定書のみ|ケースだけ|鑑定書だけ|ARS\s*\d+\s*と\s*\d+", text)
+                or BUNDLE.search(POPULATION.sub("", card_text))):
+            return hold("ARS等級の裏付け不足または対象外")
     if raw and raw != "なし":
         raw = yahoo_grade(raw, t, d, text)
         match = GRADE.fullmatch(raw)
@@ -120,6 +174,10 @@ def card_evidence(vendor, group, rec, graders):
         grade = next(iter(t))
     elif OTHER.search(text) or re.search(r"(?<![A-Z])(?:"+"|".join(map(re.escape,supported))+r")\s*[-:#]?\s*\d",text):
         return hold("鑑定品の可能性あり")
+    ungraded_release = (not grade and product != before_context and CARD_ID.search(title)
+                        and re.search(r"SAR|SSR|SR|CSR|プロモ|PROMO", title))
+    if relaxed and vendor == Y and not ungraded_release and (not grade or t != {grade} or raw != grade):
+        return hold("収録元の単品鑑定が確認できない")
     if origin_only and (not grade or t != {grade} or (vendor == Y and raw != grade)):
         return hold("単品を確認できない")
     if grade and any(code in text and not grade.startswith(code) for code in ("PSA","BGS","CGC","ARS","SGC")):

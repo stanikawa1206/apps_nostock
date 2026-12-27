@@ -156,6 +156,8 @@ def card_listing_ng(
 
     if grades:
         grader, num = parse_grade(grades[0])
+        if grader == "ARS" and vendor_name != "ＰａｙＰａｙフリマ":
+            return NG_HEAD_GRADE, "ARSの単品・等級属性を確認できない"
         if not (grader_ids.get(grader or "") and grade_ids.get(num or "")):
             return NG_HEAD_GRADE, f"グレードを解析できない（{grades[0]}）"
         return None
