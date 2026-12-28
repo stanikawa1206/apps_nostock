@@ -427,6 +427,12 @@ def register_inventory_item(row: Dict[str, Any], token: str) -> Dict[str, Any]:
         aspects["Style"] = [style_name]          # 既定値は入れない
     if color:
         aspects["Color"] = [color]
+    if category_id == "169291":
+        for key in ("Exterior Color", "Exterior Material", "Style", "Department", "Brand"):
+            if key.startswith("Exterior") and row.get("C:" + key):
+                aspects[key] = [row["C:" + key]]
+            if not aspects.get(key):
+                raise ValueError("Missing bag attribute: " + key)
     if platform:
         aspects["Platform"] = [platform]
     if game_name:

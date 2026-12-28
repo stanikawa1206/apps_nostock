@@ -27,6 +27,8 @@ from apps.tests.test_account_listing_block import DbTestBase
 T0 = datetime(2026, 11, 15, 9, 0, 0)
 
 OBJECTS = [
+    "IF COL_LENGTH('mst.presets_lookup','category_group') IS NULL ALTER TABLE mst.presets_lookup ADD category_group nvarchar(100)",
+    "IF OBJECT_ID('mst.presets_price_ranges') IS NULL CREATE TABLE mst.presets_price_ranges (preset_group nvarchar(100),category_group nvarchar(100),delete_flag bit,publish_weight tinyint)",
     """IF OBJECT_ID('trx.vendor_item') IS NULL
     CREATE TABLE trx.vendor_item (
         vendor_name NVARCHAR(100) NOT NULL, vendor_item_id NVARCHAR(200) NOT NULL,

@@ -1468,9 +1468,17 @@ def build_presets_lookup(src):
     )
 
     rows = []
+    # 谷川③の財布テストでは、同じグループの名刺入れ等を収集しない。
+    wallet_only = {vc for vc in ("R", "Y") if {
+        r.preset_group for r in src["price_ranges"] if r.category_group == "財布"
+        and r.vendor_code == vc and not r.delete_flag} == {"谷川③"}}
+    in_use = {r.preset for r in src["listings"] if r.cnt}
     counts = {pair: [0, 0] for pair in prune}  # 漸減対象の組: [作れる数, 残した数]
     for g in generated:
         pair = (g["category_group"], g["vendor_code"])
+        if (pair[0] == "財布" and pair[1] in wallet_only and "財布" not in g["preset"]
+                and g["preset"] not in in_use):
+            continue
         p = prune.get(pair)
         if p is not None:
             counts[pair][0] += 1

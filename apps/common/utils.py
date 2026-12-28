@@ -76,6 +76,9 @@ def compute_cost_range_jpy_from_usd_range(
     """
 
     mode_up = mode.upper()
+    bag = mode_up == "DDP_BAG"
+    if bag:
+        mode_up = "DDP"
 
     rate = Decimal(str(USD_JPY_RATE))
     p = Decimal(str(PROFIT_RATE))
@@ -93,7 +96,7 @@ def compute_cost_range_jpy_from_usd_range(
             duty = Decimal("0")
             # duty = Decimal(str(DUTY_RATE))
         elif effective_mode == "DDP":
-            ship = Decimal(INTL_SHIPPING_JPY)
+            ship = Decimal(4000 if bag else INTL_SHIPPING_JPY)
             duty = Decimal(str(DUTY_RATE))
         else:
             raise ValueError(f"未知のmodeです: {effective_mode}")
@@ -206,9 +209,9 @@ def compute_start_price_usd(
     # =========================================================
     # mode = DDP の場合（従来通り）
     # =========================================================
-    if mode_up == "DDP":
+    if mode_up in ("DDP", "DDP_BAG"):
 
-        ship = Decimal(INTL_SHIPPING_JPY)
+        ship = Decimal(4000 if mode_up == "DDP_BAG" else INTL_SHIPPING_JPY)
         duty = Decimal(str(DUTY_RATE))
 
         usd_ddp = calc_usd(ship, duty)

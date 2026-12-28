@@ -2460,6 +2460,24 @@ def heavy_check_detail(
         writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
+    from apps.common import small_shoulder
+    bag_fields = None
+    def hold_shoulder(reason):
+        rec["listing_head"] = "保留(小型バッグ確認)"
+        rec["listing_detail"] = reason
+        upsert_vendor_item(conn, rec)
+        return None, debug_unavailable_dump, _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT), 1, 0
+    if category_group == small_shoulder.GROUP or str(category_id_ebay) == "169291":
+        bag_fields, reason = small_shoulder.check(rec.get("title_jp"), rec.get("description"))
+        if (mode != "DDP_BAG" or department != "Women" or not default_brand_en
+                or str(category_id_ebay) != "169291" or not bag_fields):
+            return hold_shoulder(reason or "設定不足")
+    if (account == "谷川③" and category_group in ("財布", small_shoulder.GROUP)
+            and item_condition_id not in (2, 3, 4)):
+        return _precheck_ng(conn, rec, vendor_name, sku, preset, account,
+                            "NG(中古対象外)", str(item_condition_id), "中古",
+                            debug_unavailable_dump, writes_since_commit)
+
     # === 4.6) 高リスク商品フィルタ ===
     # 高リスク商品 → 信頼セラーのみ
     # 新品ルール（ペン/製図用品は除外）は既存仕様のまま維持。
@@ -2592,6 +2610,11 @@ def heavy_check_detail(
         # print(f"  └─ [NG] compute_start_price_usd が None を返しました")
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
     price_decimal = Decimal(start_price_usd)
+    if account == "谷川③" and category_group in ("財布", small_shoulder.GROUP) and not (300 <= price_decimal <= 600):
+        rec["listing_head"] = "計算価格が範囲外"
+        rec["listing_detail"] = str(price_decimal)
+        upsert_vendor_item(conn, rec)
+        return None, debug_unavailable_dump, _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT), 1, 0
     # print(f"  └─ [INFO] 出品計算価格: {price_decimal} USD")
 
     # 実際にGA対象か？
@@ -2879,6 +2902,7 @@ def heavy_check_detail(
     desc_en = ivory_check.replace_ivory_color(desc_en)
     rec["description_en"] = desc_en
     heavy = {
+        "bag_fields": bag_fields,
         "vendor_name": vendor_name,
         "sku": sku,
         "rec": rec,
@@ -3608,6 +3632,11 @@ def post_to_ebay(
             payload["C:Ink Color"] = ["Black"]
             payload["C:Material"] = "Steel"
 
+        if str(category_id_ebay) == "169291":
+            if not heavy.get("bag_fields"):
+                raise ValueError("小型バッグの属性未確認")
+            payload.update(heavy["bag_fields"])
+            payload.pop("C:Country of Origin", None)
         if category_group in ("アクセサリー", "アクセサリーメンズ"):
             payload["C:Style"] = type_ebay
 
@@ -4316,6 +4345,16 @@ WHERE EXISTS (
       AND v.last_checked_at >= @fcc_master_at
 );
 
+-- 小物カテゴリーを含む既存の財布グループから財布だけを選ぶ。
+IF @account = N'谷川③'
+BEGIN
+    DELETE FROM @all WHERE category_group=N'財布' AND preset NOT LIKE N'%財布%';
+    DELETE a FROM @all a JOIN trx.vendor_item vi
+        ON vi.vendor_name=a.vendor_name AND vi.vendor_item_id=a.vendor_item_id
+        WHERE a.category_group=N'小型ショルダー' AND vi.出品状況=N'保留(小型バッグ確認)'
+          AND vi.last_checked_at > DATEADD(day,-7,GETDATE());
+END;
+
 -- 仕入先の優先度は全端末で mst.vendors.publish_priority をそのまま使用する。
 DECLARE @ys_left INT = (SELECT COUNT(DISTINCT vendor_item_id) FROM @all WHERE vendor_name = N'Yahoo!ショッピング');
 DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, vendor_item_id FROM @all
@@ -4335,6 +4374,32 @@ IF @account = N'貴文' AND EXISTS (
 )
     DELETE FROM @all WHERE category_group NOT IN (N'スカーフ', N'スカーフメンズ')
                         OR category_group IS NULL;
+
+-- 日次の成功数で配分。失敗・候補枯渇時は利用可能なカテゴリーへ。
+DECLARE @weights TABLE (cg nvarchar(100) PRIMARY KEY, wt int, done int DEFAULT 0);
+INSERT INTO @weights(cg,wt)
+SELECT r.category_group, MAX(r.publish_weight)
+FROM mst.presets_price_ranges r
+JOIN mst.ebay_accounts ac ON ac.preset_group=r.preset_group
+WHERE ac.account=@account AND r.delete_flag=0 AND r.publish_weight>0
+GROUP BY r.category_group;
+IF (SELECT COUNT(*) FROM @weights)>1 AND EXISTS
+    (SELECT 1 FROM @all a JOIN @weights w ON a.category_group=w.cg WHERE a.prio IS NOT NULL)
+BEGIN
+    UPDATE w SET done=d.n FROM @weights w JOIN (
+        SELECT pl.category_group, COUNT(DISTINCT hist.listing_id) n
+        FROM trx.listings hist
+        JOIN trx.vendor_item vi ON vi.vendor_name=hist.vendor_name AND vi.vendor_item_id=hist.vendor_item_id
+        JOIN mst.presets_lookup pl ON pl.preset=vi.preset AND pl.vendor_name=vi.vendor_name
+        WHERE hist.account=@account AND hist.start_time>=CONVERT(date,GETDATE())
+        GROUP BY pl.category_group
+    ) d ON w.cg=d.category_group;
+    DECLARE @next_group nvarchar(100);
+    SELECT TOP(1) @next_group=cg FROM @weights w
+    WHERE EXISTS (SELECT 1 FROM @all a WHERE a.category_group=w.cg AND a.prio IS NOT NULL)
+    ORDER BY (done+0.5)/wt, cg;
+    DELETE FROM @all WHERE category_group<>@next_group OR category_group IS NULL;
+END;
 
 -- 残った候補の中で mst.vendors.publish_priority の順（YS → R → Y → MS → M）。
 -- 2026-11-19 同じ優先度の中は、初回出品（このアカウントで trx.listings に行が無い商品）を先にし、初回出品は新しい順、
