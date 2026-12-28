@@ -1,4 +1,5 @@
 """Yahoo!ショッピングの一覧・出品・在庫確認で共用する判定。外部アクセスなし。"""
+from apps.common import card_games
 from email.utils import parsedate_to_datetime
 import re
 import time
@@ -17,7 +18,7 @@ BRAND_SOURCES = {
     "アクセサリー": "アクセサリー", "財布メンズ": "財布メンズ",
     "スカーフ": "スカーフ", "スカーフメンズ": "スカーフメンズ",
     "革小物メンズ": "財布メンズ",
-    "ペン": "ペン", "トレカ": "トレカ", "遊戯王カード": "遊戯王カード",
+    "ペン": "ペン", **{group: group for group in card_games.GROUPS},
 }
 
 

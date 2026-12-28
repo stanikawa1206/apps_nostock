@@ -11,6 +11,7 @@
 
 # -*- coding: utf-8 -*-
 
+from apps.common import card_games
 from apps.common.utils import (
     get_sql_server_connection,
     compute_cost_range_jpy_from_usd_range,
@@ -54,7 +55,7 @@ def new_listing_high_usd(group, category, vendor, low, high):
     # 谷川②のペンも新規のみ400ドル未満。既存の高額ペンは従来どおり管理する。
     if (group, category, low, high) == ("谷川②", "ペン", 100, 1500) and vendor in ("R", "Y", "YS"):
         return 400
-    if (group, low, high) == ("谷川②", 100, 400) and category in ("トレカ", "遊戯王カード") and vendor in ("R", "Y", "YS"):
+    if (group, low, high) == ("谷川②", 100, 400) and category in card_games.GROUPS and vendor in ("R", "Y", "YS"):
         return 250
     if category == "アクセサリー" and vendor in ("R", "Y", "YS"):
         return {("BUZZ", 200, 600): 400, ("貴文", 400, 1000): 600}.get(
@@ -66,7 +67,7 @@ def new_listing_high_usd(group, category, vendor, low, high):
 def listing_costs(group, category, vendor, mode, low, high):
     high = new_listing_high_usd(group, category, vendor, low, high)
     lower, upper = compute_cost_range_jpy_from_usd_range(mode, float(low), float(high))
-    if (group == "貴文" and low == 250 and category in ("トレカ", "遊戯王カード")
+    if (group == "貴文" and low == 250 and category in card_games.GROUPS
             and vendor in ("R", "Y", "YS")):
         # 両端を含む仕入範囲。境界の原価そのものは $249.99 なので谷川②に残す。
         lower += 1

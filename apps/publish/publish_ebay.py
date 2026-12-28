@@ -89,6 +89,7 @@ from apps.publish.material_check import (
 )
 from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en
 from apps.publish import card_listing_check, source_checks
+from apps.common import card_games
 from apps.publish import brand_check
 from apps.publish.novelty_check import novelty_reason
 from apps.publish import ivory_check
@@ -934,10 +935,10 @@ def sanitize_title_policy_words(title: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r" ([,.;:!?])", r"\1", s)
 
-def _pair_payload(payload, group):
+def _pair_payload(payload, group, game=None):
     # 米国183455は中古3000。数量は1セット、カード枚数は2。単品用鑑定属性は送らない。
     payload["*ConditionID"] = "3000"
-    payload["C:Game"] = "Pokémon TCG" if group == "トレカ" else "Yu-Gi-Oh! TCG"
+    payload["C:Game"] = game or card_games.GAME[group]
     payload["C:Number of Cards"] = "2"
     payload["*Quantity"] = 1
     payload.pop("conditionDescriptors", None)
@@ -2192,11 +2193,15 @@ def heavy_check_detail(
     if category_group in card_listing_check.CARD_CATEGORY_GROUPS:
         card_attrs = rec.get("card_attributes") if vendor_name == "メルカリshops" else rec.get("item_attributes")
         card_ng = None
-        if str(category_id_ebay) == "183454" and source_checks.psa_pair(vendor_name, category_group, rec):
+        if category_group in card_games.NEW:
+            rec["card_game"] = card_games.new_game(category_group, dict(rec, preset=preset))
+            if not rec["card_game"] or vendor_name not in (source_checks.R, source_checks.Y, source_checks.YS):
+                card_ng = (source_checks.HOLD, "カードのゲーム不一致または特定不可")
+        if not card_ng and str(category_id_ebay) == "183454" and source_checks.psa_pair(vendor_name, category_group, rec):
             category_id_ebay = source_checks.PAIR_CATEGORY
         elif str(category_id_ebay) == source_checks.PAIR_CATEGORY:
             card_ng = (source_checks.HOLD, "2枚セットの裏付け不足")
-        else:
+        elif not card_ng:
             if vendor_name in (source_checks.R, yahoo.VENDOR_NAME, YS_VENDOR_NAME):
                 card_attrs, card_ng = source_checks.card_evidence(vendor_name, category_group, rec, CARD_GRADER_VALUE_IDS)
                 rec["item_attributes"] = card_attrs
@@ -2805,6 +2810,16 @@ def heavy_check_detail(
             desc_en = ivory_check.fix_marmont(desc_en, jp_title, desc_jp)  # GG Mammoth → GG Marmont（誤訳）
         except Exception as e:
             print(f"[WARN] description_gen_failed SKU={sku}: {e}")
+
+    if category_group == card_games.WS:
+        # 箔押しサインを直筆と記載しない。画像や原文だけで直筆の保証はできない。
+        if re.search(r"直筆|手書きサイン", (rec.get("title_jp") or "") + "\n" + desc_jp):
+            rec["listing_head"] = source_checks.HOLD
+            rec["listing_detail"] = "直筆サインの確認が必要"
+            upsert_vendor_item(conn, rec)
+            return None, debug_unavailable_dump, _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT), 1, 0
+        rec["title_en"] = smart_truncate80(card_games.stamped(rec.get("title_en") or ""))
+        desc_en = card_games.stamped(desc_en)
 
     if category_id_ebay == source_checks.PAIR_CATEGORY:
         english = (rec.get("title_en") or "") + "\n" + desc_en
@@ -3622,9 +3637,11 @@ def post_to_ebay(
             payload["C:Mount"] = _lens_specifics["Mount"]
             payload["C:Focus Type"] = _lens_specifics["Focus Type"]
 
+        if category_group in card_games.NEW:
+            payload.pop("C:Country of Origin", None)
         if category_id_ebay == source_checks.PAIR_CATEGORY:
-            _pair_payload(payload, category_group)
-        elif category_group in ("トレカ", "遊戯王カード"):
+            _pair_payload(payload, category_group, rec.get("card_game"))
+        elif category_group in card_listing_check.CARD_CATEGORY_GROUPS:
             condition_id, condition_descriptors = build_card_condition_fields(rec.get("item_attributes"))
             payload["*ConditionID"] = condition_id
             payload["conditionDescriptors"] = condition_descriptors
@@ -3632,10 +3649,10 @@ def post_to_ebay(
                 # Other だけでは鑑定機関が伝わらないため、タイトルにも等級を明示。
                 payload["*Title"] = ars_listing_title(payload["*Title"], rec["item_attributes"])
 
-            if category_group == "遊戯王カード":
-                payload["C:Game"] = "Yu-Gi-Oh!"
+            if category_group in card_games.NEW:
+                payload["C:Game"] = rec["card_game"]
             else:
-                payload["C:Game"] = "Pokémon TCG"
+                payload["C:Game"] = "Yu-Gi-Oh!" if category_group == "遊戯王カード" else "Pokémon TCG"
 
             print(f"[INFO] C:Game={payload['C:Game']!r} (category_group={category_group!r})")
 

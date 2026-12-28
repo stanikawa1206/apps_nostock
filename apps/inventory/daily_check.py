@@ -1160,6 +1160,9 @@ YS_VENDOR_CODE = "YS"
 YS_CATEGORY_GROUPS = ("スカーフメンズ", "スカーフ", "財布メンズ")
 
 
+from apps.common import card_games
+
+
 def generate_preset_rows(src):
     """
     ブランド・カテゴリー・仕入先の組み合わせから preset を作る（価格帯はまだ入れない）。
@@ -1295,7 +1298,7 @@ def generate_preset_rows(src):
 
             # R/Y/YSではポケモンと遊戯王が同じ商品カテゴリー。ブランド別のマスター行で分ける。
             group = cgc.category_group
-            if group == "トレカ" and pc.category_name_ja in ("トレカ", "遊戯王カード"):
+            if group == "トレカ" and pc.category_name_ja in card_games.GROUPS:
                 group = pc.category_name_ja
             cg = group_by_name.get(group)
             if not cg:
@@ -1309,7 +1312,7 @@ def generate_preset_rows(src):
                     if (group not in YS_BRAND_SOURCES or brand.is_publish_blocked
                             or not brand.default_brand_en or (allowed and pc.vendor_group not in allowed)):
                         continue
-                if group in ("トレカ", "遊戯王カード") and brand.is_publish_blocked:
+                if group in card_games.GROUPS and brand.is_publish_blocked:
                     continue
 
                 for out_brand_id, preset_suffix in resolve_vendor_brands(brand, v.vendor_group):

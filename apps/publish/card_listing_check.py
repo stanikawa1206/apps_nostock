@@ -25,7 +25,7 @@ import re
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-CARD_CATEGORY_GROUPS = ("トレカ", "遊戯王カード")
+from apps.common.card_games import GROUPS as CARD_CATEGORY_GROUPS
 SINGLE_CARD = "シングルカード 1枚"
 
 NG_HEAD_NOT_SINGLE = "NG(トレカ単品以外)"

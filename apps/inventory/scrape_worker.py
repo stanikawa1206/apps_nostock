@@ -35,6 +35,7 @@ from apps.inventory.listing_price_range import listing_price_range
 from apps.adapters import search_api_block
 from apps.common.utils import compute_cost_range_jpy_from_usd_range
 from apps.adapters import yahoo_fleamarket as yahoo
+from apps.common import card_games
 from apps.common import yahoo_shopping as ys
 from apps.common import ys_mens_goods as goods
 from apps.adapters.rakuma_search import (
@@ -2026,7 +2027,7 @@ def ys_category_search_url(category_id: int, min_price: int, max_price: int, sta
         q["b"] = start
     url = ys.category_list_url(YS_MALL_BASE, category_id, brand_id, urlencode(q))
     if int(category_id) == 2420:
-        if int(brand_id or 0) not in (67473, 67476):
+        if int(brand_id or 0) not in card_games.YS_GAMES:
             raise ValueError("YSカードのゲームが未設定")
         url = url.replace("/?", "/kspec-E366813/?", 1)
     if goods.SEARCH_TO_ITEM.get(int(category_id)) in goods.SHARED:
