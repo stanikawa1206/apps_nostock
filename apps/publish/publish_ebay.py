@@ -539,7 +539,7 @@ WHEN MATCHED THEN
         END,
         last_ng_at = CASE
             WHEN src.listing_head = N'出品' THEN NULL
-            WHEN src.listing_head IN (N'古い更新', N'計算価格が範囲外',N'NG(セラー評価)') THEN SYSDATETIME()
+            WHEN src.listing_head IN (N'保留(トレカ確認)', N'古い更新', N'計算価格が範囲外',N'NG(セラー評価)') THEN SYSDATETIME()
             ELSE NULL
         END
 WHEN NOT MATCHED THEN
@@ -614,7 +614,7 @@ WHEN NOT MATCHED THEN
         COALESCE(src.listing_detail, N''),
 
         CASE
-            WHEN src.listing_head IN (N'古い更新', N'計算価格が範囲外', N'NG(セラー評価)')
+            WHEN src.listing_head IN (N'保留(トレカ確認)', N'古い更新', N'計算価格が範囲外', N'NG(セラー評価)')
             THEN SYSDATETIME()
             ELSE NULL
         END,
@@ -665,6 +665,9 @@ def upsert_vendor_item(conn, rec: Dict[str, Any]):
 
     listing_head   = _none_if_blank(rec.get("listing_head"))
     listing_detail = _none_if_blank(rec.get("listing_detail"))
+    # 一覧更新で price / last_checked_at が変わっても、直近の詳細判定と比較できるようにする。
+    if listing_head == source_checks.HOLD and price_val is not None:
+        listing_detail = f"{listing_detail or ''} |判定時価格={price_val}"
 
     # 商品状態はラクマだけ保存する（2026-11-19）。ラクマは検索一覧で状態が取れず、詳細解析
     # (parse_detail_rakuma)の値を保存しないと vendor_item が全件 NULL のままで、候補関数⑧で
@@ -4207,9 +4210,22 @@ END
 -- 再確認待ちを同じ処理で取り直さない。仕入先が情報を更新した場合は再判定。
 DELETE a FROM @all a
 JOIN trx.vendor_item v ON v.vendor_name=a.vendor_name AND v.vendor_item_id=a.vendor_item_id
-WHERE v.出品状況 IN (N'保留(トレカ確認)',N'保留(カメラ種別)')
-  AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
-  AND (v.vendor_updated_at IS NULL OR v.vendor_updated_at <= v.last_checked_at);
+WHERE (v.出品状況 = N'保留(カメラ種別)'
+       AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
+       AND (v.vendor_updated_at IS NULL OR v.vendor_updated_at <= v.last_checked_at))
+   OR (v.出品状況 = N'保留(トレカ確認)'
+       AND (v.vendor_updated_at IS NULL OR v.vendor_updated_at <= COALESCE(v.last_ng_at,v.last_checked_at))
+       AND (
+           -- 一覧だけでは説明文の編集を検知できないため、詳細判定から7日で再確認。
+           (v.last_ng_at > DATEADD(DAY,-7,SYSDATETIME())
+            AND (v.price IS NULL OR CHARINDEX(N'|判定時価格=',v.出品状況詳細) IS NULL
+                 OR CHARINDEX(N'|判定時価格=',v.出品状況詳細) = 0
+                 OR v.出品状況詳細 LIKE CONCAT(N'%|判定時価格=',v.price)))
+           -- 旧保留は判定日時がない。期限切れはそのまま、一覧で更新され続けるものは7日に分散。
+           OR (v.last_ng_at IS NULL AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
+               AND ABS(CONVERT(bigint,CHECKSUM(v.vendor_name,v.vendor_item_id))) % 7
+                   <> DATEDIFF(DAY,'20000101',SYSDATETIME()) % 7)
+       ));
 
 -- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
 -- 「保留(FCC ID未確認)」の商品は、最後の確認（last_checked_at）から @fcc_days 日の間は候補にしない（保留の商品で
