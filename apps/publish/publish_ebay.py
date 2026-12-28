@@ -934,6 +934,43 @@ def sanitize_title_policy_words(title: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r" ([,.;:!?])", r"\1", s)
 
+def _pair_payload(payload, group):
+    # 米国183455は中古3000。数量は1セット、カード枚数は2。単品用鑑定属性は送らない。
+    payload["*ConditionID"] = "3000"
+    payload["C:Game"] = "Pokémon TCG" if group == "トレカ" else "Yu-Gi-Oh! TCG"
+    payload["C:Number of Cards"] = "2"
+    payload["*Quantity"] = 1
+    payload.pop("conditionDescriptors", None)
+    for key in ("C:Country of Origin", "C:Type", "C:Color", "department"):
+        payload.pop(key, None)
+    body = re.sub(r"\b(?:PSA\s*10|(?:set|lot) of (?:two|2)|(?:two|2)[ -]card(?:s)?(?: set| lot)?)\b",
+                  " ", payload["*Title"], flags=re.I)
+    payload["*Title"] = smart_truncate80("PSA 10 2-Card Lot " + " ".join(body.split()).strip(" -|,"))
+    payload["*Description"] = "One lot of two PSA 10 graded cards.<br>" + payload["*Description"]
+
+
+def _card_title_source(title, category):
+    """鑑定枚数の宣伝文句は翻訳に渡さない。単品判定には元の原文を使う。"""
+    if str(category) != "183454":
+        return title
+    cleaned = source_checks.POPULATION.sub("", title).strip()
+    return cleaned or title
+
+
+def _remove_card_population(en, jp, category):
+    """保存済みの誤訳も、原文の枚数と一致する場合だけ補正する。"""
+    if str(category) != "183454":
+        return en
+    for match in source_checks.POPULATION.finditer(jp or ""):
+        count = re.search(r"\d+", unicodedata.normalize("NFKC", match.group())).group()
+        en = re.sub(
+            rf"(?<![\w/#.,-])(?:only\s+)?(?:pop(?:ulation)?[: ]+{count}(?![\w/.])"
+            rf"|{count}\s+cards?\b(?:\s+(?:worldwide|in the world|in Japan))?)",
+            " ", en, flags=re.I,
+        )
+    return " ".join(en.split())
+
+
 def finalize_title_en(title_en: str, title_jp: str = "", category_id_ebay: Optional[str] = None) -> str:
     """
     出品に使う英語タイトルの最終整形。新しく翻訳したタイトルにも、DB に保存済みのタイトルにも適用する。
@@ -945,7 +982,8 @@ def finalize_title_en(title_en: str, title_jp: str = "", category_id_ebay: Optio
       2.5) 腕時計・懐中時計: Pocket Watch の重複と単独の Clock（watch_check.fix_watch_title。2026-12-03）
       3) 80文字に収める
     """
-    s = fix_faux_material_en(title_en or "", title_jp)
+    s = _remove_card_population(title_en or "", title_jp, category_id_ebay)
+    s = fix_faux_material_en(s, title_jp)
     s = ivory_check.fix_marmont(s, title_jp)
     s = sanitize_title_policy_words(s)
     s = apply_title_rules_literal_ci(s, TITLE_RULES, category_id_ebay)
@@ -2154,13 +2192,18 @@ def heavy_check_detail(
     if category_group in card_listing_check.CARD_CATEGORY_GROUPS:
         card_attrs = rec.get("card_attributes") if vendor_name == "メルカリshops" else rec.get("item_attributes")
         card_ng = None
-        if vendor_name in (source_checks.R, yahoo.VENDOR_NAME, YS_VENDOR_NAME):
-            card_attrs, card_ng = source_checks.card_evidence(vendor_name, category_group, rec, CARD_GRADER_VALUE_IDS)
-            rec["item_attributes"] = card_attrs
-        card_ng = card_ng or card_listing_check.card_listing_ng(
-            vendor_name, rec.get("title_jp"), card_attrs,
-            parse_card_grade_text, CARD_GRADER_VALUE_IDS, CARD_GRADE_VALUE_IDS,
-        )
+        if str(category_id_ebay) == "183454" and source_checks.psa_pair(vendor_name, category_group, rec):
+            category_id_ebay = source_checks.PAIR_CATEGORY
+        elif str(category_id_ebay) == source_checks.PAIR_CATEGORY:
+            card_ng = (source_checks.HOLD, "2枚セットの裏付け不足")
+        else:
+            if vendor_name in (source_checks.R, yahoo.VENDOR_NAME, YS_VENDOR_NAME):
+                card_attrs, card_ng = source_checks.card_evidence(vendor_name, category_group, rec, CARD_GRADER_VALUE_IDS)
+                rec["item_attributes"] = card_attrs
+            card_ng = card_ng or card_listing_check.card_listing_ng(
+                vendor_name, rec.get("title_jp"), card_attrs,
+                parse_card_grade_text, CARD_GRADER_VALUE_IDS, CARD_GRADE_VALUE_IDS,
+            )
         if card_ng:
             ng_head, ng_reason = card_ng
             print(f"  └─ [NG] {ng_head}: {ng_reason}", flush=True)
@@ -2614,7 +2657,7 @@ def heavy_check_detail(
 
     # === 6) 翻訳/整形（OKルート） ===
     is_watch = category_group == watch_check.WATCH_CATEGORY_GROUP
-    existing_en = fetch_existing_title_en(conn, vendor_name, sku)
+    existing_en = None if category_id_ebay == source_checks.PAIR_CATEGORY else fetch_existing_title_en(conn, vendor_name, sku)
     if existing_en:
         # 腕時計: 保存済みの英語タイトルに Desk/Table/Wall/Alarm Clock 等があれば、言い換え（finalize_title_en）の前に止める
         clk = watch_check.clock_reason_en(existing_en) if is_watch else None
@@ -2630,7 +2673,7 @@ def heavy_check_detail(
     else:
         expected_brand_en = default_brand_en
         title_en_raw = translate_to_english(
-            rec.get("title_jp") or "",
+            _card_title_source(rec.get("title_jp") or "", category_id_ebay),
             rec.get("description") or "",
             expected_brand_en=expected_brand_en,
             category_group=category_group,
@@ -2678,7 +2721,7 @@ def heavy_check_detail(
             # 日本語の商品名は合っている（5.9 を通った）のに英語タイトルだけ違う = 誤訳・保存済みタイトルの誤り。
             # 1回だけ翻訳し直す（モンテグラッパ → "Montblanc"、ロエベ → 保存済みの "CHANEL ..." 等）。それでも違えば出品しない。
             print(f"  └─ [BRAND] {brand_ng} → 翻訳し直す: {title_en_now[:80]}", flush=True)
-            retry_raw = translate_to_english(jp_title, rec.get("description") or "",
+            retry_raw = translate_to_english(_card_title_source(jp_title, category_id_ebay), rec.get("description") or "",
                                              expected_brand_en=default_brand_en, category_group=category_group) or ""
             if retry_raw.strip():
                 retry_en = clean_for_ebay(ensure_title_labels(
@@ -2762,6 +2805,16 @@ def heavy_check_detail(
             desc_en = ivory_check.fix_marmont(desc_en, jp_title, desc_jp)  # GG Mammoth → GG Marmont（誤訳）
         except Exception as e:
             print(f"[WARN] description_gen_failed SKU={sku}: {e}")
+
+    if category_id_ebay == source_checks.PAIR_CATEGORY:
+        english = (rec.get("title_en") or "") + "\n" + desc_en
+        if re.search(r"\b(?:single card|only one card|one card only|ungraded|PSA\s*[1-9](?!\d)|"
+                     r"(?:1|[3-9]|\d{2,})[ -]cards?|(?:lot|set) of (?:1|[3-9]|\d{2,}))\b", english, re.I):
+            rec["listing_head"] = source_checks.HOLD
+            rec["listing_detail"] = "2枚セットと英訳が不一致"
+            upsert_vendor_item(conn, rec)
+            writes_since_commit = _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT)
+            return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
     # === 6.7) 英語の説明文の eBay 外への誘導（2026-12-17 external_contact。<br> と HTML のタグは残して文だけ除く） ===
     if desc_en:
@@ -3569,7 +3622,9 @@ def post_to_ebay(
             payload["C:Mount"] = _lens_specifics["Mount"]
             payload["C:Focus Type"] = _lens_specifics["Focus Type"]
 
-        if category_group in ("トレカ", "遊戯王カード"):
+        if category_id_ebay == source_checks.PAIR_CATEGORY:
+            _pair_payload(payload, category_group)
+        elif category_group in ("トレカ", "遊戯王カード"):
             condition_id, condition_descriptors = build_card_condition_fields(rec.get("item_attributes"))
             payload["*ConditionID"] = condition_id
             payload["conditionDescriptors"] = condition_descriptors
@@ -4362,6 +4417,42 @@ def fcc_take_params(account_name=None):
 # 候補が区分の中でラクマだけで、ラクマの障害中のため外した（枯渇ではない）ことを表す take_one_vendor_item の戻り値
 # 一時停止した候補のみ残る場合、全PC共通の EMPTY を書かずに別区分を処理する。
 TAKE_ONE_NO_YS_SQL = TAKE_ONE_SQL.replace("DECLARE @skip_ys BIT = 0;", "DECLARE @skip_ys BIT = 1;")
+# 読み取った関数定義は検証済みの版だけ使う。マスター条件の変更・権限不足時は従来SQLへ戻す。
+def _paused_candidate_sql(cur):
+    from hashlib import sha256
+
+    cur.execute("""SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.fn_publish_candidate_rows')),
+                          OBJECT_DEFINITION(OBJECT_ID('dbo.fn_take_one_candidates_base'))""")
+    body, wrapper = cur.fetchone()
+    if (not body or not wrapper
+            or sha256(body.encode()).hexdigest() != "4d4da6f998c8c83829a8cc6194741a9e760a108a87062b6f38052e376f0a10a4"
+            or sha256(wrapper.encode()).hexdigest() != "e5da46d179e3480eb73322f6daea9aadf5e58c57693b93175f0b80fd233d3379"):
+        return TAKE_ONE_NO_YS_SQL
+
+    # 同じ候補条件のうちYSの履歴結合とYS固有のOR分岐だけを省く。
+    body = body[body.index("WITH Candidate"):body.rindex("SELECT * FROM Candidate")]
+    body = body[:body.index("LEFT JOIN dbo.fn_ys_first_jobs")] + body[body.index("LEFT JOIN mst.seller"):]
+    end = body.index(")", body.index("ys.first_locked_at")) + 1
+    body = body[:body.index("vd.vendor_code <> 'YS'")] + "vd.vendor_code <> 'YS' " + body[end:]
+    return (TAKE_ONE_NO_YS_SQL
+            .replace("INSERT INTO @all", "DECLARE @preset_group nvarchar(100)=?; " + body + "INSERT INTO @all", 1)
+            .replace("FROM dbo.fn_take_one_candidates_base(?) t", "FROM Candidate t", 1)
+            .replace("WHERE ISNULL(CAST(t.is_collectibles", "WHERE t.preset_group=@preset_group AND ISNULL(CAST(t.is_collectibles", 1))
+
+
+def _take_with_pause(cur, paused, params):
+    sql = _paused_candidate_sql(cur) if paused else TAKE_ONE_SQL
+    cur.execute(sql, params)
+    row = cur.fetchone()
+    columns = [col[0] for col in cur.description]
+    if paused and sql != TAKE_ONE_NO_YS_SQL and row[columns.index("cand_count")] == 0:
+        # 非YSが尽きた時だけ従来の判定。YSだけが残る場合に全端末共通のEMPTYを付けない。
+        cur.execute(TAKE_ONE_NO_YS_SQL, params)
+        row = cur.fetchone()
+        columns = [col[0] for col in cur.description]
+    return row, columns
+
+
 TAKE_YS_PAUSED = "YS_PAUSED"
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
 
@@ -4511,12 +4602,9 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         t_start = time.time()
         try:
             with conn.cursor() as cur:
-                sql = TAKE_ONE_NO_YS_SQL if ys_publish_paused() else TAKE_ONE_SQL
-                cur.execute(sql, (account_name, preset_group, 1 if is_collectibles else 0, processing_by,
-                                           *fcc_take_params(account_name),
-                                           TAKE_ONE_CANDIDATE_LIMIT, processing_by))
-                row = cur.fetchone()
-                columns = [col[0] for col in cur.description]
+                row, columns = _take_with_pause(cur, ys_publish_paused(), (
+                    account_name, preset_group, 1 if is_collectibles else 0, processing_by,
+                    *fcc_take_params(account_name), TAKE_ONE_CANDIDATE_LIMIT, processing_by))
             conn.commit()
         except pyodbc.Error as e:
             sqlstate = e.args[0] if e.args else None

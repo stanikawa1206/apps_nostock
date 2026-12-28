@@ -433,6 +433,8 @@ def register_inventory_item(row: Dict[str, Any], token: str) -> Dict[str, Any]:
         aspects["Game Name"] = [game_name]
     if game:
         aspects["Game"] = [game]
+    if category_id == "183455" and row.get("C:Number of Cards"):
+        aspects["Number of Cards"] = [str(row["C:Number of Cards"])]
     if ink_color:
         aspects["Ink Color"] = ink_color if isinstance(ink_color, list) else [str(ink_color)]
     if material:

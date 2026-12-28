@@ -143,6 +143,60 @@ def supported_single(vendor, title, desc):
     return True
 
 
+PAIR_CATEGORY = "183455"
+PAIR_COUNT = re.compile(r"(?<!\d)2(?:枚(?:組|セット|のセット|とも|共|連番)|連番)")
+PSA_TEN = re.compile(r"PSA\s*10(?!\d|[.+]\d|[+]|[・/、&と]\s*[1-9](?!\d))")
+
+
+def psa_pair(vendor, group, rec):
+    """単品とは独立した判定。2枚ともPSA10と確認できたセットに限る。"""
+    if vendor not in (Y, R, YS) or group not in ("トレカ", "遊戯王カード"):
+        return False
+    title, desc = norm(rec.get("title_jp")), norm(rec.get("description"))
+    if title == desc or not PSA_TEN.search(title) or not PSA_TEN.search(desc):
+        return False
+    text = title + "\n" + desc
+    if not re.search(r"連番|2枚|2点", title) or not (PAIR_COUNT.search(desc) or (PAIR_COUNT.search(title) and re.search(r"両方|どちらも|いずれも", desc))):
+        return False
+    if not (re.search(r"PSA\s*10(?:鑑定済み)?(?:の)?(?:カード)?[、\s]*(?:2枚|2連番)", desc)
+            or re.search(r"(?:どちらも|両方|全て|すべて|いずれも|2枚とも|2枚共|2点とも)(?:が|とも|共に)?\s*PSA\s*10", desc)
+            or re.search(r"PSA\s*10.{0,32}2枚セット", desc)):
+        return False
+    if (RISK.search(text) or re.search(
+            r"BOX|ボックス|未開封|シュリンク|デッキ|オリパ|まとめ|バラ売|単品売|選択|おまけ|空箱|"
+            r"ばら売|単品のみ|セットでは|鑑定番号のみ|PSA\s*10(?:では|じゃ|狙|相当)|パック販売|ケース販売|見本|観賞用|コピー|偽造|プロキシ|再鑑定|連番ではな|"
+            r"ARS\s*\d|BGS|CGC|SGC|HOLOMEM|ホロライブ|ラッシュデュエル|"
+            r"PSA\s*10\s*[/・、&と]\s*[1-9](?!\d)|PSA\s*10\s*[+]|PSA\s*10未満|"
+            r"(?<!\d)(?:1|[3-9]|\d{2,})(?:枚(?!目)|連番|点セット|個セット|種類)", text)
+            or re.search(r"PSA\s*[-:]?\s*\d", PSA_TEN.sub("", text))):
+        return False
+    pokemon = bool(re.search(r"ポケモン|ポケカ|POK.MON", text))
+    yugioh = bool(re.search(r"遊戯王|YU-GI-OH", text))
+    if pokemon == yugioh or (group == "トレカ") != pokemon:
+        return False
+    if vendor == YS:
+        brand = str(rec.get("ys_registered_brand_id") or "")
+        return (2420 in (rec.get("ys_genre_ids") or [])
+                and brand == ("67473" if pokemon else "67476"))
+    if vendor == Y:
+        if str(rec.get("yahoo_category_id")) != "2420":
+            return False
+        allowed = {"グレーディング": {"PSA10", "PSA 10"}, "枚数": {"2枚"},
+                   "種別": {"複数カード", "複数カードセット", "セット", "まとめ売り"}}
+        seen = set()
+        for spec in rec.get("yahoo_specs") or []:
+            if not isinstance(spec, dict):
+                return False
+            key = spec.get("name")
+            if key in allowed:
+                refs = spec.get("specRefs") or []
+                if (key in seen or len(refs) != 1 or not isinstance(refs[0], dict)
+                        or norm(refs[0].get("name")) not in allowed[key]):
+                    return False
+                seen.add(key)
+    return True
+
+
 def card_evidence(vendor, group, rec, graders):
     """商品属性と本文を照合し、既存のeBay変換に渡す共通属性を作る。"""
     title, desc = norm(rec.get("title_jp")), norm(rec.get("description"))
