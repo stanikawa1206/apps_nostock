@@ -1,8 +1,10 @@
-"""Conservative checks for women's small shoulder bags. Dimensions exclude strap."""
+"""Conservative checks for small shoulder bags. Dimensions exclude strap."""
 import re
 import unicodedata
 
 GROUP = "小型ショルダー"
+MEN_GROUP = "小型ショルダーメンズ"
+BAGS = {GROUP: ("169291", "Women"), MEN_GROUP: ("52357", "Men")}
 LIMIT_CM = (30, 25, 12)  # width, height, depth
 _AXES = ("横幅|横|幅|ヨコ|ワイド|W", "高さ|縦|タテ|H", "マチ幅|マチ|奥行き?|厚さ|D")
 _COLORS = {
@@ -49,10 +51,14 @@ def _attribute(title, body, label, mapping):
     return None
 
 
-def check(title, body):
+def check(title, body, *, men=False):
     title, body = [unicodedata.normalize("NFKC", x or "") for x in (title, body)]
-    if (not re.search("ショルダー|斜め掛け|斜めがけ|ポシェット|クロスボディ|shoulder|crossbody", title, re.I)
-            or re.search("新品|未使用品|メンズ|男性用|ストラップのみ|紐のみ|ベルトのみ|セット|スーツケース|キャリー|ボストン|大型|大容量|A4|バッグ用|ショルダー紐|ストラップ単品", title, re.I)):
+    wrong_department = r"レディー?ス|女性用|婦人|women[s’']*|ladies" if men else r"メンズ|男性用"
+    if men and re.search(r"ショルダー(?:ベルト|ストラップ)|交換用|替え紐|ストラップ単体|ショルダー紐|未使用(?!に近い)", title):
+        return None, "対象外/本体不明"
+    if (re.search(wrong_department, title, re.I)
+            or not re.search("ショルダー|斜め掛け|斜めがけ|ポシェット|クロスボディ|shoulder|crossbody", title, re.I)
+            or re.search("新品|未使用品|ストラップのみ|紐のみ|ベルトのみ|セット|スーツケース|キャリー|ボストン|大型|大容量|A4|バッグ用|ショルダー紐|ストラップ単品", title, re.I)):
         return None, "対象外/本体不明"
     dims = dimensions(title + "\n" + body)
     if not dims or not all(lo <= x <= hi for lo, x, hi in zip((6, 5, 0.5), dims, LIMIT_CM)):
@@ -61,5 +67,7 @@ def check(title, body):
     material = _attribute(title, body, "素材|材質|生地|material", _MATERIALS)
     if not color or not material:
         return None, "外装色/素材不明"
+    if men:
+        return {"C:Color": color, "C:Material": material, "C:Style": "Shoulder Bag", "C:Type": ""}, ""
     return {"C:Exterior Color": color, "C:Exterior Material": material,
             "C:Style": "Shoulder Bag", "C:Color": "", "C:Type": ""}, ""

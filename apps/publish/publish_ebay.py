@@ -2467,12 +2467,14 @@ def heavy_check_detail(
         rec["listing_detail"] = reason
         upsert_vendor_item(conn, rec)
         return None, debug_unavailable_dump, _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT), 1, 0
-    if category_group == small_shoulder.GROUP or str(category_id_ebay) == "169291":
-        bag_fields, reason = small_shoulder.check(rec.get("title_jp"), rec.get("description"))
-        if (mode != "DDP_BAG" or department != "Women" or not default_brand_en
-                or str(category_id_ebay) != "169291" or not bag_fields):
+    mens_bag = category_group == small_shoulder.MEN_GROUP
+    if category_group in small_shoulder.BAGS or str(category_id_ebay) in ("169291", "52357"):
+        bag_fields, reason = small_shoulder.check(rec.get("title_jp"), rec.get("description"), men=mens_bag)
+        if (mode != "DDP_BAG" or not default_brand_en or not bag_fields
+                or small_shoulder.BAGS.get(category_group) != (str(category_id_ebay), department)
+                or (mens_bag and account != "川島")):
             return hold_shoulder(reason or "設定不足")
-    if (account == "谷川③" and category_group in ("財布", small_shoulder.GROUP)
+    if ((mens_bag or (account == "谷川③" and category_group in ("財布", small_shoulder.GROUP)))
             and item_condition_id not in (2, 3, 4)):
         return _precheck_ng(conn, rec, vendor_name, sku, preset, account,
                             "NG(中古対象外)", str(item_condition_id), "中古",
@@ -2610,7 +2612,8 @@ def heavy_check_detail(
         # print(f"  └─ [NG] compute_start_price_usd が None を返しました")
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
     price_decimal = Decimal(start_price_usd)
-    if account == "谷川③" and category_group in ("財布", small_shoulder.GROUP) and not (300 <= price_decimal <= 600):
+    if ((mens_bag and not (100 <= price_decimal <= 400)) or
+            (account == "谷川③" and category_group in ("財布", small_shoulder.GROUP) and not (300 <= price_decimal <= 600))):
         rec["listing_head"] = "計算価格が範囲外"
         rec["listing_detail"] = str(price_decimal)
         upsert_vendor_item(conn, rec)
@@ -3632,7 +3635,7 @@ def post_to_ebay(
             payload["C:Ink Color"] = ["Black"]
             payload["C:Material"] = "Steel"
 
-        if str(category_id_ebay) == "169291":
+        if str(category_id_ebay) in ("169291", "52357"):
             if not heavy.get("bag_fields"):
                 raise ValueError("小型バッグの属性未確認")
             payload.update(heavy["bag_fields"])
@@ -4349,9 +4352,12 @@ WHERE EXISTS (
 IF @account = N'谷川③'
 BEGIN
     DELETE FROM @all WHERE category_group=N'財布' AND preset NOT LIKE N'%財布%';
+END;
+IF @account IN (N'谷川③', N'川島')
+BEGIN
     DELETE a FROM @all a JOIN trx.vendor_item vi
         ON vi.vendor_name=a.vendor_name AND vi.vendor_item_id=a.vendor_item_id
-        WHERE a.category_group=N'小型ショルダー' AND vi.出品状況=N'保留(小型バッグ確認)'
+        WHERE a.category_group IN (N'小型ショルダー',N'小型ショルダーメンズ') AND vi.出品状況=N'保留(小型バッグ確認)'
           AND vi.last_checked_at > DATEADD(day,-7,GETDATE());
 END;
 

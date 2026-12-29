@@ -23,6 +23,21 @@ class SmallShoulder(unittest.TestCase):
         for old,new in [("30","31"),("30","25～35"),("25","26"),("12","13"),("マチ",""),("牛革",""),("ブラック","")]:
             self.assertIsNone(check(self.title,self.desc.replace(old,new))[0])
 
+    @patch("apps.adapters.ebay_api.requests.put")
+    def test_mens(self, put):
+        put.return_value.status_code = 204
+        attrs, _ = check("コーチ メンズ ショルダーバッグ", self.desc, men=True)
+        register_inventory_item(dict(attrs, CustomLabel="test", category_id="52357",
+                                     department="Men", **{"C:Brand": "Coach"}), "dummy")
+        self.assertEqual(put.call_args.kwargs["json"]["product"]["aspects"],
+                         {"Brand":["Coach"],"Material":["Leather"],"Style":["Shoulder Bag"],
+                          "Color":["Black"],"Department":["Men"]})
+        for word in ("レディース", "女性用", "ショルダーベルト", "未使用", "新品", "紐のみ", "大型"):
+            self.assertIsNone(check(self.title+word, self.desc, men=True)[0])
+        for desc in ("", self.desc.replace("30","31"), self.desc.replace("25","26"), self.desc.replace("12","13")):
+            self.assertIsNone(check(self.title, desc, men=True)[0])
+        self.assertEqual(compute_cost_range_jpy_from_usd_range("DDP_BAG",100,400),(4990,31960))
+
     def test_shipping(self):
         self.assertEqual(compute_cost_range_jpy_from_usd_range("DDP_BAG",300,600),(22970,49940))
         self.assertEqual(compute_start_price_usd(49940,"DDP_BAG"),"599.99")

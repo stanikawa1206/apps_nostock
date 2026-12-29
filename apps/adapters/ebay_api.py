@@ -427,6 +427,9 @@ def register_inventory_item(row: Dict[str, Any], token: str) -> Dict[str, Any]:
         aspects["Style"] = [style_name]          # 既定値は入れない
     if color:
         aspects["Color"] = [color]
+    if category_id == "52357":
+        if department != "Men" or not material or not color or not style_name or brand == "Unbranded":
+            raise ValueError("Missing men's bag attributes")
     if category_id == "169291":
         for key in ("Exterior Color", "Exterior Material", "Style", "Department", "Brand"):
             if key.startswith("Exterior") and row.get("C:" + key):
