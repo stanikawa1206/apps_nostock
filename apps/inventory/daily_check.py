@@ -428,11 +428,12 @@ def format_trx_listings_count_by_account(conn) -> str:
         return f"【trx.listings 件数（account別）】取得失敗: {e}\n"
 
 
-def format_duration_mmss(elapsed: timedelta) -> str:
-    """timedeltaを「○分○秒」の形式に整形する（メール本文向け）。"""
+def format_duration_hms(elapsed: timedelta) -> str:
+    """timedeltaを「○時間○分○秒」の形式に整形する（メール本文向け）。"""
     total_seconds = int(elapsed.total_seconds())
     minutes, seconds = divmod(total_seconds, 60)
-    return f"{minutes}分{seconds}秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}時間{minutes}分{seconds}秒"
 
 
 def build_publish_manager_account_summary(conn) -> str:
@@ -1974,7 +1975,7 @@ def run_publish_manager(conn):
         ("結果", "正常終了" if is_success else "異常終了"),
         ("開始時刻", str(pub_start)),
         ("終了時刻", str(pub_end)),
-        ("処理時間", format_duration_mmss(pub_end - pub_start)),
+        ("処理時間", format_duration_hms(pub_end - pub_start)),
         ("returncode", str(pub_code)),
     ]
     # テキスト版（従来の形式）と HTML版（アカウント別状況を表にしたもの）の両方を送る（2026-11-21）

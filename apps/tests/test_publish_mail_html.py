@@ -87,7 +87,7 @@ class TableParser(HTMLParser):
 
 
 HEADER = [("結果", "正常終了"), ("開始時刻", "2026-11-21 03:07:03"), ("終了時刻", "2026-11-21 08:01:55"),
-          ("処理時間", "294分52秒"), ("returncode", "0")]
+          ("処理時間", "4時間54分52秒"), ("returncode", "0")]
 
 
 class MailTest(unittest.TestCase):
@@ -127,7 +127,7 @@ class MailTest(unittest.TestCase):
     def test_text_keeps_old_lines_and_adds_total(self):
         text, _ = self.build()
         self.assertTrue(text.startswith("publish_manager.py 完了通知\n\n結果: 正常終了\n開始時刻: 2026-11-21 03:07:03\n"
-                                        "終了時刻: 2026-11-21 08:01:55\n処理時間: 294分52秒\nreturncode: 0\n\n"))
+                                        "終了時刻: 2026-11-21 08:01:55\n処理時間: 4時間54分52秒\nreturncode: 0\n\n"))
         self.assertIn("- 谷川②: close_reason=DONE / 本日出品=500件 / post_target=500"
                       "  ｜ Collectibles: close_reason=DONE / 本日出品=333件 / post_target=333", text)
         self.assertIn("- 貴文: close_reason=DONE / 本日出品=333件 / post_target=333"
@@ -154,6 +154,11 @@ class MailTest(unittest.TestCase):
         self.assertIn("【アカウント別状況】取得失敗: db down", text)
         self.assertIn("取得失敗: db down", html)
 
+    def test_duration(self):
+        for seconds, expected in [(33223, "9時間13分43秒"), (3600, "1時間0分0秒"),
+                                  (59, "0時間0分59秒"), (90000, "25時間0分0秒")]:
+            self.assertEqual(daily_check.format_duration_hms(timedelta(seconds=seconds)), expected)
+
     def test_run_publish_manager_sends_text_and_html(self):
         class Conn(FakeConn):
             def run(self, fn, *a):
@@ -169,7 +174,7 @@ class MailTest(unittest.TestCase):
         subject, body = sm.call_args.args
         html = sm.call_args.kwargs["html"]
         self.assertEqual(subject, "✅ publish_manager完了通知")
-        self.assertIn("処理時間: 294分52秒", body)
+        self.assertIn("処理時間: 4時間54分52秒", body)
         self.assertIn("returncode: 0", body)
         self.assertIn(">合計出品数</th>", html)
         self.assertEqual(len(re.findall(r"<tr>", html)), 5 + 1 + 8 + 1)  # 冒頭5行・見出し・8アカウント・合計

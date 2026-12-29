@@ -1406,11 +1406,16 @@ def process_status_and_sync(
 
             # ---- 価格変更あり ----
             if old_price is None or old_price != price_jpy:
+                price_options = {}
+                if row["mode"] == "DDP_BAG":
+                    from apps.common.small_shoulder import stored_shipping
+                    price_options["bag_shipping_jpy"] = stored_shipping(conn, vendor_name, sku)
                 new_price_usd = compute_start_price_usd(
                     price_jpy,
                     row["mode"],
                     row["low_usd_target"],
                     row["high_usd_target"],
+                    **price_options,
                 )
 
                 # =====================

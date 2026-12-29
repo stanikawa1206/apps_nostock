@@ -148,6 +148,7 @@ def compute_start_price_usd(
     mode: str,
     low_usd_target: Optional[float] = None,
     high_usd_target: Optional[float] = None,
+    *, bag_shipping_jpy: int = 4000,
 ) -> Optional[str]:
     """
     新ロジック版 start price 計算
@@ -211,7 +212,9 @@ def compute_start_price_usd(
     # =========================================================
     if mode_up in ("DDP", "DDP_BAG"):
 
-        ship = Decimal(4000 if mode_up == "DDP_BAG" else INTL_SHIPPING_JPY)
+        if mode_up == "DDP_BAG" and bag_shipping_jpy not in (4000, 5000, 7000):
+            raise ValueError("バッグ送料区分が不正です")
+        ship = Decimal(bag_shipping_jpy if mode_up == "DDP_BAG" else INTL_SHIPPING_JPY)
         duty = Decimal(str(DUTY_RATE))
 
         usd_ddp = calc_usd(ship, duty)

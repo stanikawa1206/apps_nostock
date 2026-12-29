@@ -459,11 +459,16 @@ def handle_price_change_side_effects(
     low_usd_target, high_usd_target, range_basis = listing_price_range(
         conn, vendor_name, sku, low_usd_target, high_usd_target,
     )
+    price_options = {}
+    if mode == "DDP_BAG":
+        from apps.common.small_shoulder import stored_shipping
+        price_options["bag_shipping_jpy"] = stored_shipping(conn, vendor_name, sku)
     usd = compute_start_price_usd(
         new_price_jpy,
         mode,
         low_usd_target,
         high_usd_target,
+        **price_options,
     )
 
     # ─────────────────────────────

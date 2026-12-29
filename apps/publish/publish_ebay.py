@@ -2607,7 +2607,14 @@ def heavy_check_detail(
     # GA 補色・修復チェック
     # =========================
     cost_jpy = rec["price"]
-    start_price_usd = compute_start_price_usd(cost_jpy, mode)
+    if mode == "DDP_BAG":
+        band, fee = small_shoulder.shipping_band(rec.get("title_jp"), rec.get("description"))
+        if not bag_fields or fee is None:
+            return hold_shoulder("バッグ設定/寸法対象外")
+        start_price_usd = compute_start_price_usd(cost_jpy, mode, bag_shipping_jpy=fee)
+        print(f"[BAG] account={account} SKU={sku} size={band} shipping_jpy={fee}")
+    else:
+        start_price_usd = compute_start_price_usd(cost_jpy, mode)
     if not start_price_usd:
         # print(f"  └─ [NG] compute_start_price_usd が None を返しました")
         return None, debug_unavailable_dump, writes_since_commit, 1, 0
