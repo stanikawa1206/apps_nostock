@@ -265,7 +265,8 @@ _ys_last_access = 0.0
 #      単なる 200・エラー/制限（489 等）・他店や notfound への転送は不可。対照商品があって正常でない時は従来どおり不可。
 # の両方を満たした時だけ「削除」とする。さらに process_status_and_sync で、後回しの再取得（2回目の取得）で
 # もう一度 ①② を満たすまでは判定不可（出品維持）にする（初回の 404 では終了しない）。
-# リダイレクト（3xx）・404 で notfound でない・5xx・429・通信エラー・解析できない・対照が正常でない は 判定不可。
+# 対照もnotfoundならストアトップを確認し、同店の休店案内への転送だけは「ストア休止」として再確認する。
+# その他のリダイレクト（3xx）・404 で notfound でない・5xx・429・通信エラー・解析できない・対照が正常でない は 判定不可。
 YS_OK, YS_NOTFOUND, YS_UNKNOWN = "ok", "notfound", "unknown"
 YS_SUSPENDED = "suspended"   # 同じストアの休止ページへの転送（2026-12-17）
 
@@ -325,8 +326,19 @@ def _ys_url_parts(url: str) -> tuple[str, str]:
     return m.group(1), m.group(2)
 
 
+def _ys_suspend_redirect(resp, url: str, seller_id: str) -> bool:
+    """同じストアの休店案内に直接転送された時だけ。別店舗・別ホストには追従しない。"""
+    loc = resp.headers.get("Location")
+    if resp.status_code not in (301, 302, 303, 307, 308) or not loc:
+        return False
+    try:
+        return urljoin(url, loc) == f"https://{YS_STORE_HOST}/{seller_id}/suspend.html"
+    except ValueError:
+        return False
+
+
 def _ys_classify(url: str) -> tuple[str, dict, str]:
-    """(YS_OK / YS_NOTFOUND / YS_UNKNOWN, pageProps, 説明)。通信エラーも YS_UNKNOWN。"""
+    """(YS_OK / YS_NOTFOUND / YS_SUSPENDED / YS_UNKNOWN, pageProps, 説明)。通信エラーも YS_UNKNOWN。"""
     seller_id, code = _ys_url_parts(url)
     try:
         resp = _ys_get(url)
@@ -336,8 +348,7 @@ def _ys_classify(url: str) -> tuple[str, dict, str]:
         loc = resp.headers.get("Location")
         # 2026-12-17: 同じストアの休止ページ（https://store.shopping.yahoo.co.jp/<同じストアID>/suspend.html。
         # 12/17 a-little は Location=/a-little/suspend.html）への転送だけをストア休止とする。転送は追わない。
-        if resp.status_code in (301, 302, 303, 307, 308) and loc and \
-                urljoin(url, loc) == f"https://{YS_STORE_HOST}/{seller_id}/suspend.html":
+        if _ys_suspend_redirect(resp, url, seller_id):
             return YS_SUSPENDED, {}, f"HTTP {resp.status_code} リダイレクト Location={loc}"
         return YS_UNKNOWN, {}, f"HTTP {resp.status_code} リダイレクト Location={loc}"
     if resp.status_code not in (200, 404):
@@ -684,7 +695,8 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
     明示的な受注生産（shippingType=MadeToOrder かつ isBackOrder=true）も 納期超過（2026-12-18）。
     明示的な入荷待ち（shippingType=Waiting かつ isBackOrder=true）も 納期超過（2026-12-20）。
     明示的な予約商品（ys.preorder_release_date: 配送方法が予約商品だけ・未来の発売予定日）も 納期超過（2026-12-17）。
-    それ以外（リダイレクト・その他の HTTP・通信エラー・解析できない・ストア休止・予約・
+    対照商品も notfound の場合、同じストアのトップが休店案内に転送される時だけストア休止。
+    それ以外（不明なリダイレクト・その他の HTTP・通信エラー・解析できない・予約・
     購入不可の理由が分からない・対照が無い/正常でない）は 判定不可（出品維持・次回再確認）。
     delivery.inventoryMessage（在庫ありでも「入荷待ち」が入る）は見ない。
     """
@@ -709,6 +721,18 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
             print(f"[YS_NOTFOUND] {url} 404(notfound)×2・対照商品なし・{top_why} → 削除", flush=True)
             return "削除", None
         ckind, cpp, cwhy = _ys_classify(control)
+        if ckind == YS_NOTFOUND:
+            # ニッセンの一時休店時は全商品が404で、トップだけが休店案内へ転送された。
+            # トップが営業中でも、対照商品が正常でなければ削除の根拠にはしない。
+            top = f"https://{YS_STORE_HOST}/{seller_id}/"
+            try:
+                resp = _ys_get(top)
+            except requests.RequestException as exc:
+                return _ys_hold(url, f"404×2・対照も404、ストアトップ取得失敗 {type(exc).__name__}")
+            if _ys_suspend_redirect(resp, top, seller_id):
+                print(f"[YS_SUSPEND] {url} 対照も404・ストアトップから休店案内に転送", flush=True)
+                return YS_SUSPEND_STATUS, None
+            return _ys_hold(url, f"404×2・対照も404、ストアトップで休店未確認 HTTP {resp.status_code}")
         cseller = cpp.get("seller") or {}
         if ckind != YS_OK or not cseller.get("isOpen") or cseller.get("isSuspend") or cseller.get("isClose"):
             return _ys_hold(url, f"404×2 だが対照 {control} が正常でない（{ckind} {cwhy}）")

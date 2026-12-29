@@ -124,6 +124,28 @@ class StoreTopFallbackTest(Base):
         self.assertEqual(result, ("判定不可", None))
         self.assertNotIn(J_TOP, calls)
 
+    def test_control_also_notfound_only_same_store_suspend_redirect(self):
+        top = f"{HOST}/nissenzai/"
+        url, ctrl = top + "zzy4625e1594.html", top + "zzy4324a0925.html"
+
+        def run(response):
+            result, calls, _ = self.run_check(
+                {url: [notfound(), notfound()], ctrl: [notfound()], top: [response]}, control=ctrl)
+            self.assertEqual(calls, [url, url, ctrl, top])
+            return result
+
+        for location in ("/nissenzai/suspend.html", top + "suspend.html"):
+            self.assertEqual(run(Resp(302, location=location)), ("ストア休止", None))
+        for other in (store_top(seller="nissenzai"), notfound(), Resp(503), Resp(429),
+                      Resp(302, location="/other/suspend.html"),
+                      Resp(302, location="https://example.invalid/nissenzai/suspend.html"),
+                      Resp(302, location="/nissenzai/suspend.html.bak"),
+                      Resp(302, location="http://["), requests.Timeout("timeout")):
+            with self.subTest(other=other):
+                self.assertEqual(run(other), ("判定不可", None))
+        with self.assertRaises(cr.YsRemainingPaused):
+            run(cr.YsRemainingPaused(top))
+
     def test_single_404_or_non_notfound_is_not_deleted(self):
         result, calls, cu = self.run_check({J_URL: [notfound(), Resp(503)], J_TOP: [store_top()]})
         self.assertEqual(result, ("判定不可", None))
