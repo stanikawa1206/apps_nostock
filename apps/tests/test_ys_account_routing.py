@@ -54,10 +54,9 @@ class RoutingDbBase(SplitDbBase):
         super().setUp()
         self.sql("DELETE FROM trx.test_cand; DELETE FROM mst.presets_price_ranges; DELETE FROM mst.control;")
         # The candidate stub returns preset p. Match the production mode being tested.
-        brand = bool(getattr(pe, "YS_BRAND_ONLY_ON", None))
         self.sql("DELETE FROM mst.presets_lookup WHERE preset=N'p'")
-        self.sql("INSERT mst.presets_lookup(preset,category_id,vendor_name,brand_id,default_brand_en) VALUES (N'p',1,?,?,?)",
-                 YS, 1 if brand else 0, "b" if brand else "")
+        self.sql("INSERT mst.presets_lookup(preset,category_id,vendor_name,brand_id,default_brand_en,category_group,is_active) VALUES (N'p',1,?,?,?,N'腕時計',1)",
+                 YS, 0, "")
         self.conn.commit()
         pe._ys_probe_cache.clear()
         self.addCleanup(pe._ys_probe_cache.clear)
@@ -97,7 +96,7 @@ class RoutingDbBase(SplitDbBase):
         c = get_sql_server_connection()
         try:
             cur = c.cursor()
-            cur.execute("INSERT INTO trx.vendor_item (vendor_name, vendor_item_id, price, created_at) VALUES (?, ?, 1000, ?)",
+            cur.execute("INSERT INTO trx.vendor_item (vendor_name, vendor_item_id, price, created_at, item_condition_id) VALUES (?, ?, 1000, ?, 3)",
                         vendor, sku, T0 + timedelta(minutes=self.n))
             cur.execute("INSERT INTO trx.test_cand (preset_group, vendor_name, vendor_item_id, publish_priority, is_collectibles) "
                         "VALUES (?, ?, ?, ?, ?)", account, vendor, sku, prio, collectibles)

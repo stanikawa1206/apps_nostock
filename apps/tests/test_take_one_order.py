@@ -27,8 +27,8 @@ from apps.tests.test_account_listing_block import DbTestBase
 T0 = datetime(2026, 11, 15, 9, 0, 0)
 
 OBJECTS = [
-    "IF COL_LENGTH('mst.presets_lookup','category_group') IS NULL ALTER TABLE mst.presets_lookup ADD category_group nvarchar(100)",
-    "IF OBJECT_ID('mst.presets_price_ranges') IS NULL CREATE TABLE mst.presets_price_ranges (preset_group nvarchar(100),category_group nvarchar(100),delete_flag bit,publish_weight tinyint)",
+    "IF COL_LENGTH('mst.presets_lookup','category_group') IS NULL ALTER TABLE mst.presets_lookup ADD category_group nvarchar(100), is_active bit",
+    "IF OBJECT_ID('mst.presets_price_ranges') IS NULL CREATE TABLE mst.presets_price_ranges (preset_group nvarchar(100),category_group nvarchar(100),delete_flag bit,publish_weight tinyint,vendor_code varchar(10))",
     """IF OBJECT_ID('trx.vendor_item') IS NULL
     CREATE TABLE trx.vendor_item (
         vendor_name NVARCHAR(100) NOT NULL, vendor_item_id NVARCHAR(200) NOT NULL,
@@ -54,6 +54,9 @@ OBJECTS = [
     "IF COL_LENGTH('trx.vendor_item', N'出品状況') IS NULL ALTER TABLE trx.vendor_item ADD [出品状況] NVARCHAR(100) NULL",
     "IF COL_LENGTH('mst.presets_lookup', 'brand_id') IS NULL ALTER TABLE mst.presets_lookup ADD brand_id INT NULL, default_brand_en NVARCHAR(200) NULL",
     "IF COL_LENGTH('mst.presets_lookup', 'vendor_name') IS NULL ALTER TABLE mst.presets_lookup ADD vendor_name NVARCHAR(100) NULL",
+    "IF COL_LENGTH('trx.vendor_item','last_ng_at') IS NULL ALTER TABLE trx.vendor_item ADD last_ng_at DATETIME2 NULL",
+    "IF COL_LENGTH('trx.vendor_item','vendor_updated_at') IS NULL ALTER TABLE trx.vendor_item ADD vendor_updated_at DATETIME2 NULL",
+    "IF COL_LENGTH('trx.vendor_item',N'出品状況詳細') IS NULL ALTER TABLE trx.vendor_item ADD [出品状況詳細] NVARCHAR(MAX) NULL",
     # 2026-12-17 TAKE_ONE_SQL の ①''（無線対応の腕時計の FCC ID）が読む列と表
     "IF COL_LENGTH('trx.vendor_item', 'last_checked_at') IS NULL ALTER TABLE trx.vendor_item ADD last_checked_at DATETIME2 NULL",
     """IF OBJECT_ID('mst.fcc_id') IS NULL CREATE TABLE mst.fcc_id (brand NVARCHAR(50) NOT NULL, model NVARCHAR(50) NOT NULL,

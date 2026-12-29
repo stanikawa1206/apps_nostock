@@ -4311,6 +4311,16 @@ BEGIN
     SET @rakuma_paused = @@ROWCOUNT;
 END
 
+-- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
+-- 「保留(FCC ID未確認)」の商品は、最後の確認（last_checked_at）から @fcc_days 日の間は候補にしない（保留の商品で
+-- 候補が詰まらない）。ただし最後の確認の後に mst.fcc_id に登録（checked_at）があれば、すぐ候補に戻して再確認する。
+-- 外した結果候補が0件なら、その区分は在庫枯渇（EMPTY）と同じ扱い。
+-- 2026-12-07〜12-16 は谷川④ だけで、スマートウォッチのプリセットごと外していた（マスターで出品できる商品があるので外さない）。
+DECLARE @fcc_head NVARCHAR(100) = ?;
+DECLARE @fcc_days INT = ?;
+DECLARE @fcc_master_at DATETIME2 = ISNULL((SELECT MAX(checked_at) FROM mst.fcc_id), '19000101');
+
+-- カメラ・トレカ・FCC・小型バッグの保留を1回の照合で除く。
 -- 再確認待ちを同じ処理で取り直さない。仕入先が情報を更新した場合は再判定。
 DELETE a FROM @all a
 JOIN trx.vendor_item v ON v.vendor_name=a.vendor_name AND v.vendor_item_id=a.vendor_item_id
@@ -4329,36 +4339,19 @@ WHERE (v.出品状況 = N'保留(カメラ種別)'
            OR (v.last_ng_at IS NULL AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
                AND ABS(CONVERT(bigint,CHECKSUM(v.vendor_name,v.vendor_item_id))) % 7
                    <> DATEDIFF(DAY,'20000101',SYSDATETIME()) % 7)
-       ));
-
--- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
--- 「保留(FCC ID未確認)」の商品は、最後の確認（last_checked_at）から @fcc_days 日の間は候補にしない（保留の商品で
--- 候補が詰まらない）。ただし最後の確認の後に mst.fcc_id に登録（checked_at）があれば、すぐ候補に戻して再確認する。
--- 外した結果候補が0件なら、その区分は在庫枯渇（EMPTY）と同じ扱い。
--- 2026-12-07〜12-16 は谷川④ だけで、スマートウォッチのプリセットごと外していた（マスターで出品できる商品があるので外さない）。
-DECLARE @fcc_head NVARCHAR(100) = ?;
-DECLARE @fcc_days INT = ?;
-DECLARE @fcc_master_at DATETIME2 = ISNULL((SELECT MAX(checked_at) FROM mst.fcc_id), '19000101');
-DELETE a FROM @all a
-WHERE EXISTS (
-    SELECT 1 FROM trx.vendor_item v
-    WHERE v.vendor_name = a.vendor_name AND v.vendor_item_id = a.vendor_item_id
-      AND v.[出品状況] = @fcc_head
-      AND v.last_checked_at >= DATEADD(DAY, -@fcc_days, SYSDATETIME())
-      AND v.last_checked_at >= @fcc_master_at
-);
+       ))
+   OR (v.[出品状況] = @fcc_head
+       AND v.last_checked_at >= DATEADD(DAY, -@fcc_days, SYSDATETIME())
+       AND v.last_checked_at >= @fcc_master_at)
+   OR (@account IN (N'谷川③', N'川島')
+       AND a.category_group IN (N'小型ショルダー',N'小型ショルダーメンズ')
+       AND v.出品状況=N'保留(小型バッグ確認)'
+       AND v.last_checked_at > DATEADD(day,-7,GETDATE()));
 
 -- 小物カテゴリーを含む既存の財布グループから財布だけを選ぶ。
 IF @account = N'谷川③'
 BEGIN
     DELETE FROM @all WHERE category_group=N'財布' AND preset NOT LIKE N'%財布%';
-END;
-IF @account IN (N'谷川③', N'川島')
-BEGIN
-    DELETE a FROM @all a JOIN trx.vendor_item vi
-        ON vi.vendor_name=a.vendor_name AND vi.vendor_item_id=a.vendor_item_id
-        WHERE a.category_group IN (N'小型ショルダー',N'小型ショルダーメンズ') AND vi.出品状況=N'保留(小型バッグ確認)'
-          AND vi.last_checked_at > DATEADD(day,-7,GETDATE());
 END;
 
 -- 仕入先の優先度は全端末で mst.vendors.publish_priority をそのまま使用する。
@@ -4382,6 +4375,7 @@ IF @account = N'貴文' AND EXISTS (
                         OR category_group IS NULL;
 
 -- 日次の成功数で配分。失敗・候補枯渇時は利用可能なカテゴリーへ。
+DECLARE @next_group nvarchar(100);
 DECLARE @weights TABLE (cg nvarchar(100) PRIMARY KEY, wt int, done int DEFAULT 0);
 INSERT INTO @weights(cg,wt)
 SELECT r.category_group, MAX(r.publish_weight)
@@ -4400,11 +4394,10 @@ BEGIN
         WHERE hist.account=@account AND hist.start_time>=CONVERT(date,GETDATE())
         GROUP BY pl.category_group
     ) d ON w.cg=d.category_group;
-    DECLARE @next_group nvarchar(100);
     SELECT TOP(1) @next_group=cg FROM @weights w
     WHERE EXISTS (SELECT 1 FROM @all a WHERE a.category_group=w.cg AND a.prio IS NOT NULL)
     ORDER BY (done+0.5)/wt, cg;
-    DELETE FROM @all WHERE category_group<>@next_group OR category_group IS NULL;
+    -- @next_group で絞り込む。全候補からの大量DELETEは不要。
 END;
 
 -- 残った候補の中で mst.vendors.publish_priority の順（YS → R → Y → MS → M）。
@@ -4412,7 +4405,7 @@ END;
 -- 再出品（行がある商品。終了済みを含む。trx.listings は eBay の出品番号が返った出品だけを記録するので、出品失敗だけの商品は初回扱い）は
 -- フリマ側のいいね数（vendor_item.num_likes。NULL は0）の多い順。同じいいね数は新しい順。初回と再出品の比率の調整はしない。
 -- 判定は最小優先度の候補だけに IX_listings_vendor_item（vendor_name, vendor_item_id。account を含む）の Seek で行う。
-DECLARE @min_prio INT = (SELECT MIN(prio) FROM @all);
+DECLARE @min_prio INT = (SELECT MIN(prio) FROM @all WHERE @next_group IS NULL OR category_group=@next_group);
 
 INSERT INTO @cand
 SELECT TOP (?)
@@ -4438,7 +4431,7 @@ FROM (
         INNER JOIN trx.vendor_item v
             ON  v.vendor_name    = a.vendor_name
             AND v.vendor_item_id = a.vendor_item_id
-        WHERE a.prio = @min_prio
+        WHERE a.prio = @min_prio AND (@next_group IS NULL OR a.category_group=@next_group)
     ) u
     WHERE u.rn = 1
 ) t
