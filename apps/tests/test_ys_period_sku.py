@@ -1,6 +1,8 @@
-"""Yahoo!の販売期間終了と単一SKU再取得。API・DB接続なし。"""
+"""Yahoo!の販売期間開始前・終了と単一SKU再取得。API・DB接続なし。"""
 import unittest
 from copy import deepcopy
+from unittest import mock
+from apps.inventory import ops_alerts
 from apps.tests import test_ys_link_variants as fixture
 
 cr, check, item, page = fixture.cr, fixture.check, fixture.item, fixture.page
@@ -37,6 +39,48 @@ class PeriodSkuTest(unittest.TestCase):
             calls.delete.assert_not_called()
         calls, _ = self.run_sync(pages=[page(expired)], retry_reason=cr.YS_WAIT_LINKV)
         calls.delete.assert_not_called()
+
+    @mock.patch.object(cr.time, "time", return_value=1798512900)
+    def test_before_sale_confirm_and_reopen(self, _clock):
+        # X-SELL 43936298。12/29正午開始の5分前。数量と価格があってもまだ購入できない。
+        before = item(isOnSale=False, isBeforeSalePeriod=True, isAfterSalePeriod=False,
+                      salePeriodStart=1798513200, salePeriodEnd=1799197140, applicablePrice=5900,
+                      stock={"isAvailable": True, "quantity": 5})
+        calls, cur = self.run_sync(pages=[page(before)])
+        calls.update.assert_not_called()
+        calls.price.assert_not_called()
+        calls.delete.assert_not_called()
+        self.assertEqual(cur.execute.call_args.args[1][0], cr.YS_WAIT_BEFORE)
+        self.assertNotEqual(cr.YS_WAIT_BEFORE, cr.YS_WAIT_PERIOD)
+        calls, cur = self.run_sync(pages=[page(before)], retry_reason=cr.YS_WAIT_BEFORE)
+        calls.update.assert_called_once()
+        self.assertEqual(calls.update.call_args.args[3:], (None, "販売期間開始前"))
+        calls.delete.assert_called_once()
+        self.assertEqual(calls.delete.call_args.args[-1], "販売期間開始前")
+        calls.price.assert_not_called()
+        self.assertNotIn("出品不可", str(cur.execute.call_args_list))
+        self.assertIn("販売期間開始前", ops_alerts.ENDED_VENDOR_STATUSES)
+        self.assertIn("YS 販売期間開始前%", ops_alerts.YS_NOT_OUTAGE_CAUSES)
+        calls, _ = self.run_sync(pages=[page(before)], retry_reason=cr.YS_WAIT_PERIOD)
+        calls.delete.assert_not_called()
+        _clock.return_value = before["salePeriodStart"]
+        self.assertEqual(check(page(before))[0], ("判定不可", None))
+        calls, _ = self.run_sync(pages=[page(item(isBeforeSalePeriod=False))], retry_reason=cr.YS_WAIT_BEFORE)
+        calls.delete.assert_not_called()
+        self.assertEqual(calls.update.call_args.args[-1], "販売中")
+
+    def test_invalid_before_sale_or_different_recheck_keeps_listing(self):
+        before = item(isOnSale=False, isBeforeSalePeriod=True, isAfterSalePeriod=False,
+                      salePeriodStart=4102444800)
+        self.assertEqual(check(page(before))[0], (cr.YS_BEFORE_STATUS, None))
+        for change in (dict(salePeriodStart=None), dict(salePeriodStart="4102444800"),
+                       dict(salePeriodStart=4102444800000), dict(salePeriodEnd=1700000000),
+                       dict(isAfterSalePeriod=True), dict(isAfterSalePeriod=None), dict(isOnSale=True)):
+            with self.subTest(change=change):
+                self.assertEqual(check(page(dict(before, **change)))[0], ("判定不可", None))
+        for status in (cr.YS_PERIOD_STATUS, "判定不可", "削除", "納期超過"):
+            calls, _ = self.run_sync(status, retry_reason=cr.YS_WAIT_BEFORE)
+            calls.delete.assert_not_called()
 
     def test_single_reloaded(self):
         self.assertEqual(check([page(single()), page(single())])[0], ("販売中", 14630))

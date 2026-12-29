@@ -130,7 +130,7 @@ class PullRemainingTargetsTest(unittest.TestCase):
 
     def test_sql_defers_marked_rows(self):
         sql = self.pull(None)[1]
-        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_PERIOD):
+        for mark in (cr.RETRY_WAIT_MARK, cr.YS_WAIT_PERIOD, cr.YS_WAIT_BEFORE):
             self.assertIn(f"N'{mark}'", cr.RETRY_MARKS_SQL)
         self.assertIn(f"OR (v.remaining_check_by IN ({cr.RETRY_MARKS_SQL})", sql)
         self.assertIn(f"DATEADD(SECOND, -{cr.RETRY_WAIT_SEC}, SYSDATETIME())", sql)

@@ -150,9 +150,11 @@ YS_MULTI_STATUS = "複数バリエーション"
 YS_WAIT_LINKV = "retry_ys_link"   # 既存の印の最長（13文字）を超えない
 YS_LINKV_STATUS = "別ページ選択肢"
 YS_PERIOD_STATUS, YS_WAIT_PERIOD = "販売期間終了", "retry_ys_end"
+YS_BEFORE_STATUS, YS_WAIT_BEFORE = "販売期間開始前", "retry_ys_pre"
 YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI,
-                       YS_LINKV_STATUS: YS_WAIT_LINKV, YS_PERIOD_STATUS: YS_WAIT_PERIOD}
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, YS_WAIT_NOLT, YS_WAIT_SUSPEND, YS_WAIT_MULTI, YS_WAIT_LINKV, YS_WAIT_PERIOD)
+                       YS_LINKV_STATUS: YS_WAIT_LINKV, YS_PERIOD_STATUS: YS_WAIT_PERIOD,
+                       YS_BEFORE_STATUS: YS_WAIT_BEFORE}
+RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, *YS_CONFIRM_STATUSES.values())
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -742,6 +744,15 @@ def check_ys_item_status(url: str, *, detail=None) -> tuple[Status, Optional[int
         ops_stats.note_cause(f"YS ストア営業中でない isOpen={seller.get('isOpen')} isSuspend={seller.get('isSuspend')} "
                              f"isClose={seller.get('isClose')}")
         return "判定不可", None
+    # 開始前でも在庫数やセール価格は掲載される。開始日時を過ぎた古い表示では終了しない。
+    if it.get("isBeforeSalePeriod") is True:
+        start, end = it.get("salePeriodStart"), it.get("salePeriodEnd")
+        if (it.get("isOnSale") is False and it.get("isAfterSalePeriod") is False
+                and type(start) is int and time.time() < start < 10**11
+                and (end is None or (type(end) is int and start < end < 10**11))):
+            print(f"[YS_PERIOD] {url} 販売期間開始前 start={start}", flush=True)
+            return YS_BEFORE_STATUS, None
+        return _ys_hold(url, "販売期間情報の矛盾")
     if it.get("isAfterSalePeriod") is True:
         end = it.get("salePeriodEnd")
         if (it.get("isOnSale") is False and it.get("isBeforeSalePeriod") is False
@@ -1469,8 +1480,7 @@ def process_status_and_sync(
         # =====================
         # 5. 終了系ステータス → eBay削除
         # =====================
-        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", YS_NOLT_STATUS, YS_SUSPEND_STATUS,
-                      YS_MULTI_STATUS, YS_LINKV_STATUS, YS_PERIOD_STATUS}:
+        if status in {"削除", "オークション", "売り切れ", "公開停止", "納期超過", *YS_CONFIRM_STATUSES}:
             print(f"[FINAL_DELETE] sku={sku} status={status}", flush=True)
 
             print(">>> DELETE START  終了系ステータス", sku)
