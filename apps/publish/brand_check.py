@@ -202,6 +202,7 @@ EXTRA_ALIASES: Dict[str, Tuple[str, ...]] = {
     "Panasonic": ("LUMIX", "ルミックス", "LEICA DG"),
     "COSINA": ("Voigtlander", "フォクトレンダー"),
     "Citizen": ("シチズン", "Promaster", "プロマスター", "MIYOTA", "ミヨタ"),
+    "UNIVERSAL GENEVE": ("ユニバーサル・ジュネーブ",),
     "MITSUBISHI PENCIL": ("uni-ball", "uniball", "ユニボール", "Jetstream", "ジェットストリーム", "Kurutoga", "クルトガ",
                           "POSCA", "ポスカ"),
     "Olympus": ("OM Digital", "OMデジタル"),

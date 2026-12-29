@@ -336,7 +336,7 @@ class IntegrationSourceTest(unittest.TestCase):
         self.assertLess(i_jp, i_tr)       # 日本語の判定は翻訳の前（翻訳の費用をかけない）
         self.assertLess(i_cf, i_en)
         self.assertLess(i_en, i_desc)     # 英語タイトルの判定は説明文の生成の前
-        self.assertIn("translate_to_english(jp_title", src)   # 英語タイトルだけ違う時は1回翻訳し直す
+        self.assertIn("retry_raw = translate_to_english(_card_title_source(jp_title, category_id_ebay)", src[i_en:i_desc])
         self.assertIn("card_listing_check.CARD_CATEGORY_GROUPS", src[src.index("brand_check_on ="):i_jp])
 
     def test_precheck_commits_before_record(self):
@@ -378,6 +378,17 @@ class IntegrationSourceTest(unittest.TestCase):
 
 # 2026-12-04 取り扱い中の全ブランド（mst.presets_brand）での判定
 class AllBrandsTest(unittest.TestCase):
+    def test_universal_geneve_watch_alias(self):
+        conn = mock.MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+            ("UNIVERSAL GENEVE", "ユニバーサルジュネーブ")
+        ]
+        with mock.patch.object(bc, "_ALIAS_CACHE", {}), mock.patch.object(bc, "_ALIAS_LOADED_AT", 0):
+            aliases = bc.load_brand_aliases(conn)
+            for name in ("ユニバーサル・ジュネーブ", "ユニバーサルジュネーブ", "UNIVERSAL GENEVE"):
+                self.assertEqual(bc.all_brands_in(name + " ラウンドケース 手巻", aliases), {"UNIVERSAL GENEVE"})
+            self.assertNotIn("UNIVERSAL GENEVE", bc.all_brands_in("ユニバーサル 腕時計", aliases))
+
     ALIASES = {
         "MONTBLANC": {"Montblanc", "モンブラン"}, "WATERMAN": {"Waterman", "ウォーターマン"},
         "PILOT": {"PILOT", "パイロット"}, "PARKER": {"Parker", "パーカー"}, "COACH": {"Coach", "コーチ"},
