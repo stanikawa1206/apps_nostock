@@ -1,6 +1,6 @@
-"""開発用のAccessに取得管理フォームを作成。既存フォームの上書きはしない。"""
+"""既存の ebay在庫管理.accdb に接続する。別のAccessファイルは作成しない。"""
 from pathlib import Path
-import sys
+import argparse
 import win32com.client
 from apps.inventory import source_methods as sm
 
@@ -81,15 +81,48 @@ def build(app):
     app.DoCmd.Rename(NAME, 2, name)
 
 
-if __name__ == "__main__":
-    path = Path(sys.argv[1]).resolve()
-    if path.suffix.lower() != ".accdb" or not path.stem.endswith("_dev"):
-        raise ValueError("開発コピー *_dev.accdb のみ指定可")
+def validate_target(path, table, connection):
+    if path.name.casefold() != "ebay在庫管理.accdb" or not path.is_file():
+        raise ValueError("既存の ebay在庫管理.accdb を指定してください")
+    props = {}
+    for part in connection.split(";"):
+        k, sep, v = part.partition("=")
+        if sep:
+            props[k.strip().casefold()] = v.strip().casefold()
+    if (table.casefold() != "mst.control" or props.get("database") != "nostock"
+            or props.get("dsn") != "nostock"):
+        raise ValueError("mst_control の接続先が nostock / mst.control と一致しません")
+
+
+def install(app, path, *, apply=False):
+    if not path.samefile(app.CurrentProject.FullName):
+        raise ValueError("Accessの接続先が指定ファイルと異なります")
+    db = app.CurrentDb()
+    table = db.TableDefs("mst_control")
+    validate_target(path, table.SourceTableName, table.Connect)
+    if NAME in (form.Name for form in app.CurrentProject.AllForms):
+        return "導入済み（既存フォームを維持）"
+    if not apply:
+        return "未導入（確認のみ）"
+    build(app)
+    return "取得管理フォームを追加しました"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database", type=Path)
+    parser.add_argument("--install", action="store_true", help="フォームがない場合のみ追加")
+    args = parser.parse_args()
+    path = args.database.resolve(strict=True)
+    if path.name.casefold() != "ebay在庫管理.accdb":
+        parser.error("既存の ebay在庫管理.accdb を指定してください")
     app = win32com.client.DispatchEx("Access.Application")
     try:
         app.OpenCurrentDatabase(str(path))
-        db = app.CurrentDb()
-        db.TableDefs("mst_control")
-        build(app)
+        print(install(app, path, apply=args.install))
     finally:
         app.Quit(2)
+
+
+if __name__ == "__main__":
+    main()
