@@ -56,6 +56,19 @@ class GetListingStatusTest(unittest.TestCase):
         self.assertEqual(st["removed_by_ebay"], "Counterfeit items")
         self.assertEqual(st["quantity_sold"], "")
 
+    def test_ip_owner_removal(self):
+        msg = "This listing was removed because it was reported by the intellectual property rights owner."
+        st = self.status(_xml_failure("21920397", msg))
+        self.assertTrue(st["ok"] and st["ended"])
+        self.assertEqual(st["listing_status"], "RemovedByEbay")
+        self.assertEqual(st["removed_by_ebay"], "Intellectual property")
+        self.assertFalse(self.status(_xml_failure("17", msg))["ended"])
+        report = "This listing was reported by the intellectual property rights owner."
+        self.assertFalse(self.status(_xml_failure("21920397", report))["ended"])
+        split = _xml_failure("21920397", msg).replace(
+            "<LongMessage>", "</Errors><Errors><ErrorCode>17</ErrorCode><LongMessage>")
+        self.assertFalse(self.status(split)["ended"])
+
     def test_other_policy_name(self):
         st = self.status(_xml_failure("21920397", "This listing was removed for violating our Prohibited and restricted items policy."))
         self.assertEqual(st["removed_by_ebay"], "Prohibited and restricted items")

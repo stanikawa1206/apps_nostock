@@ -1357,6 +1357,12 @@ def _policy_removal(code: str, message: str) -> Optional[str]:
     """GetItem のエラーが eBay のポリシー違反による削除なら、そのポリシー名（例: Counterfeit items）を返す。"""
     if str(code or "").strip() != GETITEM_REMOVED_ERROR_CODE:
         return None
+    # 権利者からの申告だけでは終了とせず、削除を明示した GetItem の応答だけを認める。
+    if re.fullmatch(
+        r"this listing was removed because it was reported by the intellectual property rights owner\.?",
+        " ".join((message or "").split()), re.IGNORECASE,
+    ):
+        return "Intellectual property"
     m = _POLICY_REMOVED_RE.search(message or "")
     return m.group(1).strip() if m else None
 
@@ -1409,8 +1415,10 @@ def get_listing_status(account: str, item_id: str) -> Dict[str, Any]:
     ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
     ack = (root.findtext("e:Ack", default="", namespaces=ns) or "").strip()
     if ack not in ("Success", "Warning"):
-        code = root.findtext(".//e:Errors/e:ErrorCode", default="", namespaces=ns)
-        msg = root.findtext(".//e:Errors/e:LongMessage", default="", namespaces=ns)
+        # 別の Errors 要素のコードと本文を組み合わせない。
+        error = root.find(".//e:Errors", ns)
+        code = error.findtext("e:ErrorCode", "", ns) if error is not None else ""
+        msg = error.findtext("e:LongMessage", "", ns) if error is not None else ""
         if code == "518":
             _getitem_rate_limited_until = time.time() + GETITEM_RATE_LIMIT_COOLDOWN_SEC
             print(f"[GETITEM_RATE_LIMITED] {GETITEM_RATE_LIMIT_COOLDOWN_SEC}秒間 GetItem を停止", flush=True)
