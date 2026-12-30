@@ -286,6 +286,13 @@ class OutageStateTest(unittest.TestCase):
             oa.check_outages(conn, now)
         return [c.args[0] for c in sm.call_args_list]
 
+    def test_no_rakuma_recovery_on_idle(self):
+        self.run_at(NOW, {"vendor:ラクマ": "失敗"})
+        with mock.patch.object(oa, "_rakuma_confirmed", return_value=False):
+            self.assertEqual(self.run_at(NOW + timedelta(minutes=20), {}), [])
+        with mock.patch.object(oa, "_rakuma_confirmed", return_value=True):
+            self.assertIn("【回復】", self.run_at(NOW + timedelta(minutes=40), {})[0])
+
     def test_lifecycle(self):
         o = {"vendor:ラクマ": "ラクマ: 失敗"}
         self.assertEqual(len(self.run_at(NOW, o)), 1)                              # 発生

@@ -224,7 +224,10 @@ def fetch_scrape_presets(conn) -> List[Dict]:
     出品中の商品の在庫確認は check_remaining が個別に行う）。
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT vendor_name FROM mst.vendors WHERE is_scrape_stopped = 1")
+        # 全台休止中のラクマを積むと、大量のretry_waitが他の仕入先の工程を止める。
+        from apps.inventory.rakuma_guard import KEY
+        cur.execute("""SELECT vendor_name FROM mst.vendors WHERE is_scrape_stopped = 1
+                       UNION ALL SELECT N'ラクマ' FROM mst.control WHERE param_key=? AND param_value>0""", KEY)
         stopped = {r[0] for r in cur.fetchall()}
     if stopped:
         print(f"[INFO] 在庫取得を停止中の仕入先（ジョブを積まない）: {sorted(stopped)}", flush=True)

@@ -385,6 +385,7 @@ class CheckRemainingRakumaTest(unittest.TestCase):
             return cr.get_status(None, None, "https://item.fril.jp/x")
 
     def test_transient_is_undetermined(self):
+        self.assertEqual(self.status(http_error(403)), ("判定不可", None))
         self.assertEqual(self.status(http_error(503)), ("判定不可", None))
         self.assertEqual(self.status(http_error(429)), ("判定不可", None))
         self.assertEqual(self.status(ro.RakumaPausedError("u", "OUTAGE", "t")), ("判定不可", None))
@@ -392,7 +393,7 @@ class CheckRemainingRakumaTest(unittest.TestCase):
 
     def test_other_errors_unchanged(self):
         with self.assertRaises(ro.RakumaHttpError):
-            self.status(http_error(403))
+            self.status(http_error(400))
         self.assertEqual(self.status(ris.RakumaItemUnavailableError("x", state="削除")), ("削除", None))
 
     def test_error_reason_groups_paused(self):
@@ -421,7 +422,7 @@ class HeavyCheckTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
 
     def test_rakuma_transient_releases_without_ng(self):
-        for exc in (http_error(503), http_error(429), ro.RakumaPausedError("u", "OUTAGE", "t"),
+        for exc in (http_error(403), http_error(503), http_error(429), ro.RakumaPausedError("u", "OUTAGE", "t"),
                     ro.RakumaStateError("u", ConnectionError("SQL Server に接続できません"))):
             with self.subTest(type(exc).__name__):
                 self.release.reset_mock()
@@ -433,8 +434,8 @@ class HeavyCheckTest(unittest.TestCase):
                 self.assertEqual(self.release.call_args.args[1:], ("ラクマ", "SKU1"))
                 self.upsert.assert_not_called()  # 解析失敗を書かない
 
-    def test_rakuma_403_is_parse_failure_as_before(self):
-        with mock.patch.object(pe, "parse_detail_rakuma", side_effect=http_error(403)):
+    def test_rakuma_400_is_parse_failure_as_before(self):
+        with mock.patch.object(pe, "parse_detail_rakuma", side_effect=http_error(400)):
             call_heavy("ラクマ")
         self.release.assert_not_called()
         self.assertEqual(self.upsert.call_args.args[1]["listing_head"], "解析失敗")

@@ -101,9 +101,9 @@ class FetchRakumaSearchHtmlTest(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["headers"], {"User-Agent": rs.RAKUMA_USER_AGENT})
 
     def test_transient_statuses(self):
-        for st in (429, 500, 502, 503, 504):
+        for st in (403, 429, 500, 502, 503, 504):
             self.assertTrue(self.fetch(FakeResponse(st))[0].transient, st)
-        for st in (400, 403, 410):
+        for st in (400, 410):
             err = self.fetch(FakeResponse(st))[0]
             self.assertIsInstance(err, rs.RakumaHttpError)
             self.assertFalse(err.transient, st)
@@ -192,9 +192,9 @@ class HandleRakumaHttpErrorTest(unittest.TestCase):
         self.assertTrue(msg.startswith("[再試行を使い切った retry=6/6] RAKUMA_HTTP status=503"))
 
     def test_non_transient_is_error_immediately(self):
-        sql, params = self.handle({"vendor_name": "ラクマ"}, http_error(403))
+        sql, params = self.handle({"vendor_name": "ラクマ"}, http_error(400))
         self.assertIs(sql, sw.SQL_MARK_ERROR)
-        self.assertTrue(params[1].startswith("[再試行対象外 retry=0/6] RAKUMA_HTTP status=403"))
+        self.assertTrue(params[1].startswith("[再試行対象外 retry=0/6] RAKUMA_HTTP status=400"))
 
     def test_seven_attempts_then_error(self):
         """初回 + 再試行6回 = 7回失敗したら error。回数は job_payload に保存されて引き継がれる。"""
@@ -321,9 +321,9 @@ class WorkerMainRoutingTest(unittest.TestCase):
         sqls = self.run_one_job({"vendor_name": "ラクマ", "preset": "P"}, http_error(503))
         self.assertEqual(sqls, [sw.SQL_MARK_RETRY_WAIT])
 
-    def test_rakuma_403_is_error(self):
+    def test_rakuma_403_is_retry_wait(self):
         sqls = self.run_one_job({"vendor_name": "ラクマ", "preset": "P"}, http_error(403))
-        self.assertEqual(sqls, [sw.SQL_MARK_ERROR])
+        self.assertEqual(sqls, [sw.SQL_MARK_RETRY_WAIT])
 
     def test_other_exceptions_unchanged(self):
         sqls = self.run_one_job({"vendor_name": "メルカリ", "preset": "P"}, ValueError("boom"))

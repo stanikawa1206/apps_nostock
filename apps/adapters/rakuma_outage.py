@@ -16,6 +16,7 @@ rakuma_outage.py — ラクマ(fril.jp)の障害情報を、在庫管理・出�
 【動き】
   - エラーのたびに停止期限を「今の値」と「今から OUTAGE_PAUSE_SEC 秒後（429 は Retry-After の秒数）」の遅い方にする。
     行を UPDLOCK・HOLDLOCK で読んでから書くので、複数の台が同時に書いても期限が短くなることはない。
+  - 403 は商品固有の拒否と区別し、複数台の失敗を inventory_monitor で集計して停止する。
   - 期限が過ぎたら止めない（次のアクセスがそのまま様子見になる）。
   - アクセスが成功（2xx・404）したら、期限が過ぎている停止だけを NULL に戻す（アクセスの再開）。
     期限内の停止は成功では解除しない（期限切れの後に別の台が新しい 503 で期限を延ばした直後に、
@@ -48,6 +49,7 @@ from typing import Optional
 from apps.common.utils import get_sql_server_connection
 
 # ラクマ側の障害とみなすステータス（全台を止める）
+FORBIDDEN = 403
 OUTAGE_STATUSES = {500, 502, 503, 504}
 # アクセス制限とみなすステータス（その台だけ止める）
 RATE_LIMIT_STATUS = 429
@@ -243,7 +245,7 @@ class RakumaStateError(_RakumaNotFetchedError):
 
 # 時間をおけば回復する見込みのあるHTTPステータス。scrape_worker はこれらのときジョブを再試行待ちにする。
 # 2026-10-28 01:06〜02:00 に fril.jp が全ワーカーへ 503 を返し、fetch_active の318ジョブが error のまま残った。
-TRANSIENT_HTTP_STATUSES = {RATE_LIMIT_STATUS, *OUTAGE_STATUSES}
+TRANSIENT_HTTP_STATUSES = {FORBIDDEN, RATE_LIMIT_STATUS, *OUTAGE_STATUSES}
 
 # エラーログに残すレスポンス本文の先頭の文字数
 ERROR_BODY_HEAD_CHARS = 300
@@ -318,7 +320,7 @@ def _sec_text(sec) -> str:
 def record_response(status_code: int, url: str, retry_after: Optional[str] = None) -> None:
     """
     ラクマへの HTTP アクセスの結果を記録する（2xx・404 は成功、5xx は全台の障害、429 はこの台の制限）。
-    それ以外のエラー（403 など）は障害として扱わない（従来どおり呼び出し側の処理に任せる）。
+    403 は個別では一時エラー。広範囲の停止は監視側で行う。
     """
     host = worker_host()
     if status_code in OUTAGE_STATUSES:

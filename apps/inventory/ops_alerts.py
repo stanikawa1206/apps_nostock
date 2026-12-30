@@ -545,7 +545,24 @@ def _search_block_minutes(conn):
     return float(row[0]) if row and row[0] is not None else None
 
 
-def check_outages(conn, now: datetime) -> None:
+def _rakuma_confirmed(conn, since):
+    # 時間窓から失敗が消えただけでは回復でない。停止中の見送りや0件完了も不可。
+    with conn.cursor() as cur:
+        row = cur.execute("""
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM trx.scrape_job WHERE finished_at > ? AND status='done'
+                  AND fetched_items>0 AND JSON_VALUE(job_payload,'$.vendor_name')=N'ラクマ'
+                  AND job_kind='fetch_sold_ebay'
+            ) OR EXISTS (
+                SELECT 1 FROM trx.inventory_ops_stats WHERE bucket_at > ? AND vendor_name=N'ラクマ'
+                  AND kind=N'在庫チェック' AND result IN (N'販売中', N'売り切れ') AND items>0
+            ) THEN 1 ELSE 0 END
+        """, since, since).fetchone()
+    conn.commit()
+    return bool(row and row[0])
+
+
+def check_outages(conn, now: datetime, *, rakuma_paused=False) -> None:
     current = {}
     current.update(vendor_outages(_half_counts(conn), _vendor_counts(conn, VENDOR_DEAD_WINDOW_MIN),
                                   _rakuma_pause_minutes(conn), _search_block_minutes(conn)))
@@ -557,6 +574,17 @@ def check_outages(conn, now: datetime) -> None:
     state = _load_state()
     outages = state.setdefault("outages", {})
     changed = False
+    rk = f"vendor:{RAKUMA}"
+    if rakuma_paused is None and rk in outages:
+        current[rk] = "ラクマ: 停止状況の確認失敗。復旧判定を保留"
+    elif rakuma_paused:
+        current[rk] = "ラクマ: 広範囲な403。通常取得を休止し、個別在庫と売切れ検索の成功を確認中"
+    rk_failed = rk in current
+    if rk in outages and rk not in current:
+        previous = outages[rk]
+        since = previous.get("last_failure_at") or previous.get("first_at") or previous.get("notified")
+        if not since or not _rakuma_confirmed(conn, datetime.fromisoformat(since)):
+            current[rk] = "ラクマ: 回復未確認（障害検出後の有効な在庫取得実績なし）"
     # 解消したもの → 回復メール1通・状態を消す
     # 通知していない障害（自動で短時間に解消したもの等）は回復メールを送らず状態だけ消す
     recovered = [k for k in outages if k not in current]
@@ -586,6 +614,9 @@ def check_outages(conn, now: datetime) -> None:
                           "detail": detail, "notified": None}
             o = outages[k]
             changed = True
+        if k == rk and (rk_failed or not o.get("first_at")):
+            o["last_failure_at"] = now.isoformat(timespec="seconds")
+            changed = True
         o["detail"] = detail
         if not o["notified"] or now - datetime.fromisoformat(o["notified"]) >= timedelta(hours=OUTAGE_RENOTIFY_HOURS):
             due.append(k)
@@ -611,7 +642,18 @@ def run(conn) -> None:
     errors = []
     for fn in (check_listing_end, check_outages):
         try:
-            fn(conn, now)
+            if fn is check_outages:
+                from apps.inventory import rakuma_guard
+                try:
+                    paused = rakuma_guard.check(conn)
+                except Exception:
+                    conn.rollback()
+                    _logger.exception("ラクマの広域停止確認に失敗")
+                    paused = None
+                    errors.append("ラクマの広域停止確認に失敗")
+                fn(conn, now, rakuma_paused=paused)
+            else:
+                fn(conn, now)
         except Exception as e:
             conn.rollback()
             errors.append(f"{fn.__name__}: {type(e).__name__}: {e}")

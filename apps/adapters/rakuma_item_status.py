@@ -262,7 +262,11 @@ def check_rakuma_item_status(url: str) -> "tuple[str, Optional[int]]":
         - 上記以外 → 判定不可（出品維持・次回の在庫チェックで再確認）
       取得失敗（404以外のHTTPエラー・通信エラー）は従来どおり例外を送出する。
     """
-    html = fetch_rakuma_item_html(url)  # 404ならRakumaItemUnavailableErrorが送出される
+    return parse_rakuma_stock(fetch_rakuma_item_html(url))
+
+
+def parse_rakuma_stock(html: str):
+    """通常の在庫チェックと復旧確認で同じ判定を使う。"""
     soup = BeautifulSoup(html, "html.parser")
 
     sold_marker = soup.select_one("span.type-modal__contents--button--sold")
