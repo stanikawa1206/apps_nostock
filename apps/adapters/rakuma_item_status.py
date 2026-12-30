@@ -299,6 +299,55 @@ def parse_rakuma_stock(html: str):
     return "販売中", price
 
 
+def check_browser_stock(page, url):
+    """個別の在庫だけを通常のブラウザで確認。転送・拒否・不完全な画面は終了の根拠にしない。"""
+    from playwright.sync_api import Error as BrowserError
+    from apps.adapters import rakuma_outage as ro
+    from apps.inventory import ops_stats
+
+    def hold(reason):
+        ops_stats.note_cause("ラクマ個別 " + reason)
+        print(f"[RAKUMA STOCK HOLD] {reason} {url}", flush=True)
+        return "判定不可", None
+
+    if not re.fullmatch(r"https://item\.fril\.jp/[a-f0-9]{32}", url):
+        return hold("商品URL不正")
+    ro.check_stock_pause(url)
+    try:
+        response = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        if response is None:
+            return hold("応答なし")
+        code = response.status
+        if code in (403, 429) or 500 <= code <= 599:
+            ro.pause_stock(code, url, response.headers.get("retry-after"))
+            return hold(f"HTTP {code}")
+        if page.url != url or response.url != url or response.request.redirected_from is not None:
+            return hold("転送")
+        if code == 404:
+            if "お探しのページは見つかりませんでした" in page.locator("body").inner_text(timeout=2000):
+                return "削除", None
+            return hold("不明な404")
+        if code != 200:
+            return hold(f"HTTP {code}")
+        html = page.content()
+        status, price = parse_rakuma_stock(html)
+        if page.url != url or not page.locator("h1.item__name").count():
+            return hold("商品確認不可")
+        if status == "売り切れ":
+            if page.locator("a.btn_buy").count() or page.locator("span.type-modal__contents--button--sold").all_inner_texts() != ["SOLD OUT"]:
+                return hold("売切れ表示不明")
+        elif status == "販売中":
+            display = page.locator("p.item__value_area span.item__price").all_inner_texts()
+            if not price or price < 1 or len(display) != 1 or re.sub(r"[^0-9]", "", display[0]) != str(price):
+                return hold("表示価格不一致")
+        else:
+            return hold("ページ判定不可")
+        print(f"[RAKUMA STOCK OK] {status} {price} {url}", flush=True)
+        return status, price
+    except BrowserError as exc:
+        return hold(type(exc).__name__)
+
+
 def parse_detail_rakuma(url: str, preset: str, vendor_name: str) -> Dict[str, Any]:
     """
     parse_detail_shops / parse_detail_personal と同じ形の rec dict を返す。

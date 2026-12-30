@@ -385,3 +385,28 @@ def check_response(resp, url: str) -> None:
     print(f"[RAKUMA HTTP ERROR] {err}", flush=True)
     record_response(resp.status_code, url, retry_after=err.retry_after)
     raise err
+
+
+# 検索の403は在庫ブラウザと分離。429とサイト全体の障害は共有し、ブラウザの拒否は全台で止める。
+KEY_STOCK_UNTIL = "ラクマ個別_停止期限"
+
+
+def check_stock_pause(url):
+    row = _run(f"""
+        SELECT MAX(DATEADD(second, CASE WHEN param_key=N'{KEY_OUTAGE_LAST_ERROR}'
+                                   THEN param_value+{OUTAGE_PAUSE_SEC} ELSE param_value END, '20000101'))
+        FROM mst.control
+        WHERE (param_key IN (?,?) AND param_value>{NOW_SEC_SQL})
+           OR (param_key=N'{KEY_OUTAGE_LAST_ERROR}' AND param_value>{NOW_SEC_SQL}-{OUTAGE_PAUSE_SEC})
+    """, (KEY_STOCK_UNTIL, rate_limit_key(worker_host())), url)
+    if row and row[0] is not None:
+        raise RakumaPausedError(url, "STOCK", row[0])
+
+
+def pause_stock(code, url, retry_after):
+    if code == 403:
+        _run(SQL_EXTEND, (3600, KEY_STOCK_UNTIL, None, None, RECOVERY_CONFIRM_SEC), url)
+    elif code == 429 or code in OUTAGE_STATUSES:
+        record_response(code, url, retry_after)
+    else:
+        _run(SQL_EXTEND, (OUTAGE_PAUSE_SEC, KEY_STOCK_UNTIL, None, None, RECOVERY_CONFIRM_SEC), url)

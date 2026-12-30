@@ -578,7 +578,7 @@ def check_outages(conn, now: datetime, *, rakuma_paused=False) -> None:
     if rakuma_paused is None and rk in outages:
         current[rk] = "ラクマ: 停止状況の確認失敗。復旧判定を保留"
     elif rakuma_paused:
-        current[rk] = "ラクマ: 広範囲な403。通常取得を休止し、個別在庫と売切れ検索の成功を確認中"
+        current[rk] = "ラクマ: HTTP検索は403で停止。個別在庫はブラウザで別途確認"
     rk_failed = rk in current
     if rk in outages and rk not in current:
         previous = outages[rk]

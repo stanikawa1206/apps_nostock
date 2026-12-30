@@ -117,7 +117,7 @@ from apps.adapters.mercari_scraper import build_driver
 from apps.inventory import ops_stats
 from apps.common.utils import get_sql_server_connection, compute_start_price_usd
 from apps.common.process_watchdog import kill_own_descendants, playwright_driver_monitor, start_watchdog
-from apps.adapters.rakuma_item_status import check_rakuma_item_status, RakumaItemUnavailableError, RakumaHttpError
+from apps.adapters.rakuma_item_status import check_browser_stock, check_rakuma_item_status, RakumaItemUnavailableError, RakumaHttpError
 from apps.adapters import yahoo_fleamarket as yahoo
 from apps.common import yahoo_shopping as ys
 
@@ -138,6 +138,7 @@ CHECK_ITEM_WATCHDOG_TIMEOUT_SEC = 10 * 60
 RETRY_WAIT_MARK = "retry_wait"
 YS_WAIT_LT = "retry_ys_lt"
 YS_WAIT_404 = "retry_ys_404"
+RAKUMA_WAIT_404 = "retry_r_404"
 # 2026-12-17: YS の納期不明・同じストアの休止も、後回しの再取得で同じ原因の時だけ終了する（下の YS_CONFIRM_STATUSES）
 YS_WAIT_NOLT = "retry_ys_nolt"
 YS_WAIT_SUSPEND = "retry_ys_susp"
@@ -154,7 +155,7 @@ YS_BEFORE_STATUS, YS_WAIT_BEFORE = "販売期間開始前", "retry_ys_pre"
 YS_CONFIRM_STATUSES = {YS_NOLT_STATUS: YS_WAIT_NOLT, YS_SUSPEND_STATUS: YS_WAIT_SUSPEND, YS_MULTI_STATUS: YS_WAIT_MULTI,
                        YS_LINKV_STATUS: YS_WAIT_LINKV, YS_PERIOD_STATUS: YS_WAIT_PERIOD,
                        YS_BEFORE_STATUS: YS_WAIT_BEFORE}
-RETRY_MARKS = (RETRY_WAIT_MARK, YS_WAIT_LT, YS_WAIT_404, *YS_CONFIRM_STATUSES.values())
+RETRY_MARKS = (RETRY_WAIT_MARK, RAKUMA_WAIT_404, YS_WAIT_LT, YS_WAIT_404, *YS_CONFIRM_STATUSES.values())
 RETRY_MARKS_SQL = ", ".join(f"N'{m}'" for m in RETRY_MARKS)
 RETRY_WAIT_SEC = 60
 # 1回目の判定不可の実績（trx.inventory_ops_stats の kind）。在庫チェックの件数・成功率には入れず、
@@ -868,16 +869,18 @@ def get_status(page, driver: Optional[webdriver.Chrome], url: str) -> tuple[Stat
     """
     host_path = re.sub(r"^https?://", "", url)
 
-    # --- 0. ラクマの場合：Playwright/Seleniumを使わずHTTP GETのみ ---
+    # --- 0. ラクマの個別在庫はPlaywright。検索・出品処理は別経路 ---
     if "item.fril.jp" in host_path:
         try:
+            if page is not None:
+                return check_browser_stock(page, url)
             return check_rakuma_item_status(url)
         except RakumaItemUnavailableError:
             return "削除", None
         except RakumaHttpError as e:
             # 5xx・429 と障害中（rakuma_outage が全台／この台を止めている間はアクセスしない）は、
             # 出品を終了せず「判定不可」（出品維持・次回の在庫確認で再確認）。Yahoo!フリマと同じ扱い。
-            # それ以外の HTTP エラー（403 など）は従来どおり例外のまま。
+            # それ以外の HTTP エラー（400 など）は従来どおり例外のまま。
             if not e.transient:
                 raise
             print(f"[RAKUMA FETCH ERROR] {url} {str(e)[:200]} → 判定不可（出品維持）", flush=True)
@@ -1192,7 +1195,7 @@ def run_remaining_worker(worker_name: str):
                 for row in rows:
                     print(f"\n[INFO] batch processing {processed_count + 1}/{MAX_PER_RUN} ...")
                     # ★ここで毎回 new_page 26/3/26
-                    page = context.new_page()
+                    page = browser.new_page() if row["vendor_name"] == "ラクマ" else context.new_page()
                     # items/get は通し、画像・動画・フォント・CSSは遮断（軽量化）。
                     # detect_status_from_mercari のリトライ時にも同じフィルタが再適用される。
                     apply_default_route_filter(page)
@@ -1332,6 +1335,10 @@ def process_status_and_sync(
         # Yahoo!ショッピングの 404 による削除は、初回では終了しない（2026-12-07）。判定不可として後回しにし、
         # 後回しの再取得（RETRY_WAIT_SEC 秒以上あと）でもう一度 404×2・対照正常なら削除にする。
         retry_mark = RETRY_WAIT_MARK
+        if vendor_name == "ラクマ" and status == "削除" and row.get("retry_reason") != RAKUMA_WAIT_404:
+            retry_mark = RAKUMA_WAIT_404
+            retry_pass = False
+            status, cause = "判定不可", "ラクマ 商品なし404 初回（再取得で確認）"
         if status == "納期超過" and row.get("retry_reason") != YS_WAIT_LT:
             retry_mark = YS_WAIT_LT
             status, cause = "判定不可", "YS 納期超過の再確認"
