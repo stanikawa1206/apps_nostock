@@ -17,8 +17,8 @@ SELECT * FROM (VALUES
 (N'fetch.M.heavy_check_detail',2,1,'2'),
 (N'fetch.MS.fetch_active',3,1,'3,1,2'),
 (N'fetch.MS.fetch_sold',3,1,'3,1,2'),
-(N'fetch.MS.check_remaining',3,1,'3,2'),
-(N'fetch.MS.heavy_check_detail',3,1,'3,2'),
+(N'fetch.MS.check_remaining',4,1,'4,2'),
+(N'fetch.MS.heavy_check_detail',4,1,'4,2'),
 (N'fetch.R.fetch_active',1,0,'1'),
 (N'fetch.R.fetch_sold',1,0,'1'),
 (N'fetch.R.check_remaining',2,1,'2'),
@@ -36,6 +36,12 @@ INSERT mst.control(param_key,param_value)
 SELECT x.k,x.v FROM mst.fetch_options o
 CROSS APPLY (VALUES(o.control_key,o.initial_method),(N'run.'+o.control_key,o.initial_run)) x(k,v)
 WHERE NOT EXISTS (SELECT 1 FROM mst.control c WHERE c.param_key=x.k);
+GO
+-- 旧ID 3は検索AUTOとShops併用を兼ねていた。手動停止・障害・単独PWは維持。
+UPDATE mst.control SET param_value=4
+ WHERE param_key IN (N'fetch.MS.check_remaining',N'fetch.MS.heavy_check_detail') AND param_value=3;
+UPDATE trx.fetch_health SET method_id=4
+ WHERE control_key IN (N'fetch.MS.check_remaining',N'fetch.MS.heavy_check_detail') AND method_id=3;
 GO
 CREATE OR ALTER PROCEDURE trx.note_fetch
  @k nvarchar(100), @host nvarchar(60), @method int, @error nvarchar(500),
@@ -74,7 +80,7 @@ FROM mst.fetch_options o JOIN mst.control m ON m.param_key=o.control_key
  OUTER APPLY (SELECT TOP 1 * FROM trx.fetch_health WHERE control_key=o.control_key AND blocked=1 ORDER BY failed_at DESC) b
  OUTER APPLY (SELECT TOP 1 * FROM trx.fetch_health WHERE control_key=o.control_key AND failed_at IS NOT NULL ORDER BY failed_at DESC) e
  OUTER APPLY (SELECT STRING_AGG(CONVERT(nvarchar(max),modes.mode_name),N'/') actual FROM
-   (SELECT DISTINCT CASE method_id WHEN 1 THEN N'REQUESTS' WHEN 2 THEN N'PLAYWRIGHT' ELSE N'既存' END mode_name
+   (SELECT DISTINCT CASE method_id WHEN 1 THEN N'REQUESTS' WHEN 2 THEN N'PLAYWRIGHT' WHEN 3 THEN N'AUTO' WHEN 4 THEN N'SELENIUM＋PW' ELSE N'未確認' END mode_name
     FROM trx.fetch_health WHERE control_key=o.control_key AND last_seen>DATEADD(minute,-5,SYSDATETIME()) AND blocked=0) modes) a;
 GO
 CREATE OR ALTER PROCEDURE mst.set_fetch @k nvarchar(100), @field varchar(12), @val int, @old int

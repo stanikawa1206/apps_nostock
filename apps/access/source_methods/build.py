@@ -8,6 +8,27 @@ NAME = "コントロールマスター_取得管理"
 EVENT = "[Event Procedure]"
 
 
+def update_choices(app):
+    """既存の対象フォームだけをデザイン表示で更新する。"""
+    loaded = app.CurrentProject.AllForms(NAME).IsLoaded
+    if loaded:
+        if app.Forms(NAME).CurrentView != 1 or app.Forms(NAME).Dirty:
+            raise RuntimeError("編集中のフォームは更新できません")
+        app.DoCmd.Close(2, NAME, 2)
+    app.DoCmd.OpenForm(NAME, 1)
+    try:
+        for (code, op), values in sm.OPTIONS.items():
+            combo = app.Forms(NAME).Controls("m" + code + "_" + op)
+            combo.RowSource = ";".join(f"{v};{sm.LABELS[v]}" for v in values if v)
+            if sm.SELENIUM_PW in values:
+                combo.FontSize = 9
+        app.DoCmd.Save(2, NAME)
+    finally:
+        app.DoCmd.Close(2, NAME, 2)
+        if loaded:
+            app.DoCmd.OpenForm(NAME)
+
+
 def build(app):
     form = app.CreateForm()
     name = form.Name
@@ -60,7 +81,7 @@ def build(app):
                 control(100, "absent", x, top, 3400, 420, "対象外")
                 continue
             k = sm.key(code, op)
-            combo("m", x, 2010, [(v, "既存方式" if v==3 else sm.LABELS[v])
+            combo("m", x, 2010, [(v, sm.LABELS[v])
                                    for v in sm.OPTIONS[code, op] if v], "method")
             combo("r", x+2060, 1430, [(1, "稼働"), (0, "手動停止")], "running")
             btn = control(104, "b"+ident, x+3540, top, 540, 420, "詳細")

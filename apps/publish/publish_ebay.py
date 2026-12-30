@@ -5151,7 +5151,7 @@ def main():
                     print(f"[DEBUG] url={item_url}", datetime.now().strftime("%H:%M:%S"))
 
                     # ===== Selenium driver の遅延生成（メルカリshopsの時だけ） =====
-                    if driver is None and vendor_name == "メルカリshops" and row["fetch_method"] == sm.CURRENT:
+                    if driver is None and vendor_name == "メルカリshops" and row["fetch_method"] == sm.SELENIUM_PW:
                         driver = webdriver.Chrome(options=options)
                         print("[Selenium] driver created for Mercari Shops")
 

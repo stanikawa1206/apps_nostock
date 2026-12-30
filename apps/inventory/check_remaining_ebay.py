@@ -1233,7 +1233,7 @@ def run_remaining_worker(worker_name: str, *, dedicated=False):
                     apply_default_route_filter(page)
 
                     # ===== Selenium driver の遅延生成（メルカリshopsの時だけ） =====
-                    if driver is None and row["vendor_name"] == "メルカリshops" and row["method_id"] == sm.CURRENT:
+                    if driver is None and row["vendor_name"] == "メルカリshops" and row["method_id"] == sm.SELENIUM_PW:
                         driver = build_driver()
                         print("[Selenium] build_driver() created for Mercari Shops")
 

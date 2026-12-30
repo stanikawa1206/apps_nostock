@@ -23,6 +23,29 @@ class MethodsTest(TestCase):
         self.assertEqual(sm.OPTIONS["R",sm.STOCK][0], sm.PLAYWRIGHT)
         self.assertEqual(sm.OPTIONS["Y",sm.STOCK][0], sm.REQUESTS)
 
+    def test_auto_has_priority_over_browser_env(self):
+        token = sm.SEARCH_METHOD.set(sm.AUTO)
+        try:
+            with ExitStack() as stack:
+                patch = lambda *a, **kw: stack.enter_context(mock.patch.object(*a, **kw))
+                patch(worker, "SEARCH_FETCH_MODE", "browser")
+                exists = patch(os.path, "exists", return_value=False)
+                patch(worker, "fetch_page_json_api", return_value="http")
+                patch(worker, "_fetch_page_json_attempts", return_value="pw")
+                age = patch(os.path, "getmtime", return_value=1)
+                patch(worker.time, "time", return_value=1800)
+                probe = patch(worker, "try_return_to_search_api", return_value="restored")
+                def run():
+                    return worker.fetch_page_json(mock.Mock(), "test", None, 1)
+                self.assertEqual(run(), "http")
+                exists.return_value = True
+                self.assertEqual(run(), "pw")
+                probe.assert_not_called()
+                age.return_value = 0
+                self.assertEqual(run(), "restored")
+        finally:
+            sm.SEARCH_METHOD.reset(token)
+
     def test_fixed_modes_do_not_probe(self):
         for mode in (sm.REQUESTS, sm.PLAYWRIGHT):
             token = sm.SEARCH_METHOD.set(mode)

@@ -5,25 +5,25 @@ import socket
 import time
 import logging
 
-STOP, REQUESTS, PLAYWRIGHT, CURRENT = range(4)
-LABELS = ("STOP", "REQUESTS", "PLAYWRIGHT", "CURRENT")
+STOP, REQUESTS, PLAYWRIGHT, AUTO, SELENIUM_PW = range(5)
+LABELS = ("STOP", "REQUESTS", "PLAYWRIGHT", "AUTO", "SELENIUM＋PW")
 VENDORS = {"M": "メルカリ", "MS": "メルカリshops", "R": "ラクマ",
            "Y": "ＰａｙＰａｙフリマ", "YS": "Yahoo!ショッピング"}
 CODES = {v: k for k, v in VENDORS.items()}
 ACTIVE, SOLD, STOCK, DETAIL = OPS = ("fetch_active", "fetch_sold", "check_remaining", "heavy_check_detail")
-# 先頭は初期値。CURRENT は端末既存設定（M/MS検索）または複合方式（MS詳細）。
-_SEARCH = (CURRENT, REQUESTS, PLAYWRIGHT, STOP)
+# 先頭は初期値。検索の自動切替とShops詳細の併用を別の値で管理する。
+_SEARCH = (AUTO, REQUESTS, PLAYWRIGHT, STOP)
 _BOTH = (REQUESTS, PLAYWRIGHT, STOP)
 _MATRIX = {
     "M": (_SEARCH, _SEARCH, (PLAYWRIGHT, STOP), (PLAYWRIGHT, STOP)),
-    "MS": (_SEARCH, _SEARCH, (CURRENT, PLAYWRIGHT, STOP), (CURRENT, PLAYWRIGHT, STOP)),
+    "MS": (_SEARCH, _SEARCH, (SELENIUM_PW, PLAYWRIGHT, STOP), (SELENIUM_PW, PLAYWRIGHT, STOP)),
     "R": ((STOP, REQUESTS), (STOP, REQUESTS), (PLAYWRIGHT, STOP), (STOP, REQUESTS)),
     "Y": (_BOTH,) * 4,
     "YS": (_BOTH, (), _BOTH, _BOTH),
 }
 OPTIONS = {(code, op): opts for code, row in _MATRIX.items()
            for op, opts in zip(OPS, row) if opts}
-SEARCH_METHOD = ContextVar("search_method", default=CURRENT)
+SEARCH_METHOD = ContextVar("search_method", default=None)
 
 
 def key(code, op):

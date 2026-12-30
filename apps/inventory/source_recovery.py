@@ -46,7 +46,7 @@ def verify(key, method, url, pw):
     browser = None
     try:
         page = None
-        if method in (sm.PLAYWRIGHT, sm.CURRENT):
+        if method in (sm.PLAYWRIGHT, sm.SELENIUM_PW):
             browser = pw.chromium.launch(headless=True)
             page = browser.new_page(java_script_enabled=code in ("M","MS"))
         if code in ("M","MS"):

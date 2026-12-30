@@ -175,7 +175,7 @@ SOLD_MAX_PAGES = 2
 # =========================
 # browser: 検索ページをブラウザで開き、ページが呼ぶ entities:search の応答を受け取る（従来）
 # api    : entities:search を直接呼ぶ（apps.adapters.mercari_search_api）。ブラウザは起動しない
-# ホストごとの .env の SEARCH_FETCH_MODE で切り替える（未設定は browser）。反映はワーカーの起動時。
+# .env は初期ブラウザ起動と単体呼び出し用。ジョブは mst.control で決定。
 SEARCH_FETCH_MODE = os.environ.get("SEARCH_FETCH_MODE", "browser").strip().lower()
 # api 方式で 401・403・429 を受けたら置く。このファイルがある間、このホストのワーカーはジョブを取らない
 # （アクセス制限の可能性があるため、方式を問わずメルカリへのアクセスを止める）。人が確認して消すまで残る。
@@ -873,9 +873,11 @@ def try_return_to_search_api(url, job_id):
 
 def fetch_page_json(page, url, conn, job_id):
     method = sm.SEARCH_METHOD.get()
-    if method == sm.REQUESTS or (method == sm.CURRENT and use_search_api()):
+    # 常駐ワーカーはジョブ取得時のSQL設定を優先。従来の単体呼び出しだけ.envを参照。
+    auto = method == sm.AUTO or (method is None and SEARCH_FETCH_MODE == "api")
+    if method == sm.REQUESTS or (auto and not os.path.exists(SEARCH_API_FALLBACK_FILE)):
         return fetch_page_json_api(url, job_id)
-    if method == sm.CURRENT and SEARCH_FETCH_MODE == "api" and _search_api_probe_due():
+    if auto and _search_api_probe_due():
         json_data = try_return_to_search_api(url, job_id)
         if json_data is not None:
             return json_data
@@ -2841,7 +2843,7 @@ def main():
     if CHECK_SWAP:
         warn_if_no_swap()
 
-    print(f"[SEARCH MODE] {SEARCH_FETCH_MODE} (api使用={use_search_api()})", flush=True)
+    print(f"[SEARCH MODE] mst.control優先 (初期ブラウザ設定={SEARCH_FETCH_MODE})", flush=True)
 
     # Playwright は worker lifetime で1回だけ起動
     with sync_playwright() as p:
