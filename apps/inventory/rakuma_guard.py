@@ -85,27 +85,69 @@ def _sample(conn):
     return [r[0] for r in rows]
 
 
-def _probe(ids):
-    """在庫判定できる商品2件と売切れ検索の実データが必要。出品・商品DBは変更しない。"""
+def _valid_count(html, detail):
+    """空ページやエラーHTMLを回復とせず、通常処理と同じ解析を通す。"""
     from apps.adapters import rakuma_item_status as item, rakuma_search as search
-    if len(set(ids)) != 2 or not all(re.fullmatch('[a-f0-9]{32}', i) for i in ids):
-        return False
-    for url in [*(f"https://item.fril.jp/{i}" for i in ids),
-                "https://fril.jp/s?statuses=5,4,6&carriage=1&order=desc&transaction=soldout"]:
-        # 通常取得と同じ接続方法。拒否・転送・空ページは成功とせず、その場で打ち切る。
-        resp = requests.get(url, headers={"User-Agent": item.RAKUMA_USER_AGENT},
-                            allow_redirects=False, timeout=8)
-        if resp.status_code != 200:
-            log.warning("ラクマ復旧未確認 HTTP %s", resp.status_code)
-            if resp.status_code in ro.TRANSIENT_HTTP_STATUSES - {403}:
-                ro.record_response(resp.status_code, url, resp.headers.get("Retry-After"))
-            return False
-        if url.startswith("https://item.fril.jp/"):
-            if item.parse_rakuma_stock(resp.text)[0] not in ("販売中", "売り切れ"):
-                return False
-        elif not search.extract_items_from_rakuma_html(resp.text):
-            return False
-    return True
+    if detail:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        name = soup.select_one("h1.item__name")
+        if not name or not name.get_text(strip=True):
+            return 0
+        status, price = item.parse_rakuma_stock(html)
+        if status == "売り切れ":
+            sold = soup.select("span.type-modal__contents--button--sold")
+            return int(len(sold) == 1 and sold[0].get_text(strip=True) == "SOLD OUT"
+                       and not soup.select_one("a.btn_buy"))
+        return int(status == "販売中" and bool(price) and price > 0)
+    return sum(1 for r in search.extract_items_from_rakuma_html(html)
+               if re.fullmatch("[a-f0-9]{32}", r.get("vendor_item_id") or "")
+               and (r.get("title_jp") or "").strip() and (r.get("price") or 0) > 0)
+
+
+def _probe(ids):
+    from apps.adapters.rakuma_item_status import RAKUMA_USER_AGENT
+    base = "https://fril.jp/s?statuses=5,4,6&carriage=1&order=desc&transaction="
+    valid = len(ids) == 2 and len(set(ids)) == 2 and all(re.fullmatch("[a-f0-9]{32}", i) for i in ids)
+    probes = [(f"商品詳細{i+1}", f"https://item.fril.jp/{sku}") for i, sku in enumerate(ids if valid else [])]
+    if not valid:
+        log.warning("ラクマ復旧確認 商品詳細 未確認（対象不足）")
+    probes.extend([("販売中検索", base + "selling"), ("売り切れ検索", base + "soldout")])
+    ok = valid
+    stopped = False
+    for label, url in probes:
+        if stopped:
+            log.warning("ラクマ復旧確認 %s 未確認（制限・障害で中止）", label)
+            continue
+        code = None
+        try:
+            resp = requests.get(url, headers={"User-Agent": RAKUMA_USER_AGENT},
+                                allow_redirects=False, timeout=8)
+            code = resp.status_code
+            count = _valid_count(resp.text, label.startswith("商品詳細")) if code == 200 else 0
+        except Exception as exc:
+            log.warning("ラクマ復旧確認 %s HTTP=%s 失敗 %s", label, code, type(exc).__name__)
+            ok = False
+            continue
+        log.info("ラクマ復旧確認 %s HTTP=%s 有効商品=%d %s", label, code, count, "成功" if count else "失敗")
+        if not count:
+            ok = False
+        if code == 429 or 500 <= code < 600:
+            stopped = True
+            if code in ro.TRANSIENT_HTTP_STATUSES:
+                ro.record_response(code, url, resp.headers.get("Retry-After"))
+    return ok
+
+
+def recovered_mode(conn, since):
+    """既存の解除記録から今回の障害に対する全項目成功を確認。専用巡回は変更しない。"""
+    from apps.inventory.rakuma_lane import ENABLED
+    with conn.cursor() as cur:
+        row = cur.execute(f"""SELECT CASE WHEN {ENABLED} THEN 1 ELSE 0 END
+            FROM mst.control WHERE param_key=? AND param_value<0
+            AND -param_value>=DATEDIFF(second,'20000101',?)""", KEY, since).fetchone()
+    conn.commit()
+    return ("専用" if row[0] else "通常") if row else None
 
 
 def check(conn):
@@ -119,7 +161,7 @@ def check(conn):
     if claimed:
         try:
             if _probe(_sample(conn)) and ro._run(RELEASE, (until, token))[0]:
-                log.info("ラクマ403解消確認: 商品2件と売切れ検索成功、停止解除")
+                log.info("ラクマ403解消確認: 商品詳細2件・販売中検索・売り切れ検索成功。広域403の停止のみ解除")
                 return False
         except Exception:
             conn.rollback()

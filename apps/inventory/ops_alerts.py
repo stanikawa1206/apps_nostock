@@ -578,12 +578,24 @@ def check_outages(conn, now: datetime, *, rakuma_paused=False) -> None:
     if rakuma_paused is None and rk in outages:
         current[rk] = "ラクマ: 停止状況の確認失敗。復旧判定を保留"
     elif rakuma_paused:
-        current[rk] = "ラクマ: HTTP検索は403で停止。個別在庫はブラウザで別途確認"
+        current[rk] = "ラクマ: 広域403の復旧確認中。個別在庫はブラウザで別途確認"
     rk_failed = rk in current
     if rk in outages and rk not in current:
         previous = outages[rk]
         since = previous.get("last_failure_at") or previous.get("first_at") or previous.get("notified")
-        if not since or not _rakuma_confirmed(conn, datetime.fromisoformat(since)):
+        mode = None
+        if previous.get("rakuma403") or "403" in previous.get("detail", ""):
+            from apps.inventory.rakuma_guard import recovered_mode
+            previous["rakuma403"] = True
+            if since:
+                mode = recovered_mode(conn, datetime.fromisoformat(previous.get("first_at") or since))
+            if not mode:
+                current[rk] = "ラクマ: 403後の全項目の復旧確認待ち"
+            else:
+                previous["detail"] = "ラクマの商品詳細2件・販売中検索・売り切れ検索で商品情報の取得に成功"
+                if mode == "専用":
+                    previous["detail"] += "。暫定運用は維持中。新規出品・通常検索の再開には手動解除が必要です"
+        elif not since or not _rakuma_confirmed(conn, datetime.fromisoformat(since)):
             current[rk] = "ラクマ: 回復未確認（障害検出後の有効な在庫取得実績なし）"
     # 解消したもの → 回復メール1通・状態を消す
     # 通知していない障害（自動で短時間に解消したもの等）は回復メールを送らず状態だけ消す
@@ -591,8 +603,12 @@ def check_outages(conn, now: datetime, *, rakuma_paused=False) -> None:
     notified_recovered = [k for k in recovered if outages[k].get("notified")]
     if notified_recovered:
         lines = [f"- {outages[k]['detail']}（{outages[k]['first']} から）" for k in notified_recovered]
-        send_mail(f"【回復】在庫管理の障害が解消しました（{len(notified_recovered)}件）",
+        delivered = send_mail(f"【回復】在庫管理の障害が解消しました（{len(notified_recovered)}件）",
                   "次の障害の条件に当たらなくなりました。\n\n" + "\n".join(lines) + "\n")
+        if not delivered:
+            # 送信失敗は解消済みにしない。次の定期監視で再通知する。
+            recovered = [k for k in recovered if k not in notified_recovered]
+            notified_recovered = []
     history = state.setdefault("history", [])
     for k in notified_recovered:
         history.append({"key": k, "first_at": outages[k].get("first_at"), "recovered_at": now.isoformat(timespec="seconds")})
@@ -614,6 +630,8 @@ def check_outages(conn, now: datetime, *, rakuma_paused=False) -> None:
                           "detail": detail, "notified": None}
             o = outages[k]
             changed = True
+        if k == rk and rakuma_paused:
+            o["rakuma403"] = True
         if k == rk and (rk_failed or not o.get("first_at")):
             o["last_failure_at"] = now.isoformat(timespec="seconds")
             changed = True

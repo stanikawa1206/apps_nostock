@@ -286,6 +286,15 @@ class OutageStateTest(unittest.TestCase):
             oa.check_outages(conn, now)
         return [c.args[0] for c in sm.call_args_list]
 
+    def test_rakuma_403_recovery_only_once(self):
+        self.run_at(NOW, {"vendor:ラクマ": "HTTP検索は403で停止"})
+        with mock.patch("apps.inventory.rakuma_guard.recovered_mode", return_value=None):
+            self.assertEqual(self.run_at(NOW + timedelta(minutes=10), {}), [])
+        with mock.patch("apps.inventory.rakuma_guard.recovered_mode", return_value="専用"):
+            self.assertIn("【回復】", self.run_at(NOW + timedelta(minutes=20), {})[0])
+            self.assertEqual(self.run_at(NOW + timedelta(minutes=30), {}), [])
+        self.assertNotIn("vendor:ラクマ", oa._load_state()["outages"])
+
     def test_no_rakuma_recovery_on_idle(self):
         self.run_at(NOW, {"vendor:ラクマ": "失敗"})
         with mock.patch.object(oa, "_rakuma_confirmed", return_value=False):
