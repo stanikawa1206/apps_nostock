@@ -1,0 +1,18 @@
+[Unit]
+Description=Rakuma remaining inventory (only when manual lane enabled)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/apps_nostock/apps/inventory
+Environment=RAKUMA_DEDICATED=1
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/apps_nostock
+ExecStart=/bin/bash /opt/apps_nostock/apps/inventory/check_remaining_ebay.sh
+Restart=always
+RestartSec=30
+KillMode=control-group
+TimeoutStopSec=90
+[Install]
+WantedBy=multi-user.target

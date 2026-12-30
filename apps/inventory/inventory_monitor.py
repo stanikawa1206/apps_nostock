@@ -251,6 +251,11 @@ def main() -> int:
         check_ops_alerts()
     except Exception:
         _logger.exception("重大障害の確認でエラー")
+    try:
+        from apps.inventory import rakuma_lane
+        rakuma_lane.monitor(_logger, MONITOR_STATE_PATH.with_name("rakuma_lane_alert.txt"))
+    except Exception:
+        _logger.exception("ラクマ専用巡回の監視失敗")
     return 0
 
 

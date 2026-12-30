@@ -546,6 +546,31 @@ def run_cycle(conn, cycle_no: int):
 # ======================
 # メイン
 # ======================
+def resume_search(conn, status):
+    """投入完了後の待機中だけを引継ぎ、検索登録や処理済みフラグの初期化を繰り返さない。"""
+    started = datetime.fromisoformat(status["cycle_started_at"])
+    phase = status["phase"]
+    log(f"[再開] サイクル {status['cycle_no']} {phase} 完了待ちを引継ぎ")
+    wait_until_zero(conn, phase, count_pending_jobs)
+    if phase == "完全 fetch_active":
+        run_scrape_step(conn, FETCH_SOLD, "完全 fetch_sold")
+    time.sleep(WAIT_SECONDS)
+    run_remaining_step(conn, "完全 check_remaining")
+    prev = None
+    if LOG_PATH.exists():
+        import re
+        pattern = re.compile(r"^([0-9-]+ [0-9:]+).*===== サイクル (\d+) 開始 =====")
+        with LOG_PATH.open(encoding="utf-8") as lines:
+            for line in lines:
+                match = pattern.match(line)
+                if match and int(match[2]) == status["cycle_no"] - 1:
+                    prev = datetime.fromisoformat(match[1])
+    conn.run(notify_error_jobs, status["cycle_no"], started, prev)
+    ended = _now()
+    write_status(phase="サイクル終了", last_cycle_no=status["cycle_no"], last_cycle_ended_at=ended.isoformat(timespec="seconds"))
+    log(f"===== サイクル {status['cycle_no']} 終了（所要 {ended - started}） =====")
+
+
 def main() -> int:
     disable_console_quick_edit()
 
@@ -555,16 +580,28 @@ def main() -> int:
         log(f"在庫管理（または旧 daily_check）が既に動いているため起動を中止します\n{lines}")
         return 1
 
-    STATUS_PATH.unlink(missing_ok=True)  # 前回起動分の状態は引き継がない
+    resume = None
+    if "--resume-search" in sys.argv:
+        resume = read_status() or {}
+        if (resume.get("state") != "running" or resume.get("outstanding") is None
+                or resume.get("phase") not in ("完全 fetch_active", "完全 fetch_sold")
+                or resume.get("pid") != int(sys.argv[sys.argv.index("--resume-search")+1])):
+            raise RuntimeError("指定した旧PIDの検索待機中ではありません")
+    else:
+        STATUS_PATH.unlink(missing_ok=True)
     write_status(state="running", pid=os.getpid(), started_at=_now().isoformat(timespec="seconds"), phase="初期化")
     log(f"=== inventory_loop 開始 PID={os.getpid()} ===")
 
     conn = ReconnectingConnection()
     conn.autocommit = True
     try:
-        cycle_no = 1
+        cycle_no = resume["cycle_no"] if resume else 1
         while True:
-            run_cycle(conn, cycle_no)
+            if resume:
+                resume_search(conn, resume)
+                resume = None
+            else:
+                run_cycle(conn, cycle_no)
             # 停止判定はサイクル終了時だけ行う
             if conn.run(should_stop_daily_check):
                 break

@@ -974,14 +974,16 @@ def build_mercari_url(vendor_name: str, sku: str) -> str:
         return f"https://{YS_STORE_HOST}/{seller_id}/{code}.html"
     return f"https://jp.mercari.com/item/{sku}"
 
-def count_total_remaining(conn):
+from apps.inventory import rakuma_lane as lane
+
+def count_total_remaining(conn, *, dedicated=False):
     """DB全体で、まだ処理が必要な件数が何件あるかを確認する
 
     pull_remaining_targets() と対象条件を一致させること（ロック条件を除く）。
     ここで数えるのに pull で取れない行があると、残件が減らず永久RETRYになる。
     """
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT COUNT(*)
             FROM trx.listings AS l
             INNER JOIN trx.vendor_item AS v
@@ -990,13 +992,12 @@ def count_total_remaining(conn):
             WHERE l.is_deleted = 0
               -- 2026-12-07 Yahoo!ショッピング（YS）を追加（本番開始。出品は川島×turuya783 だけ）
               AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
-              AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
-              AND v.remaining_check_at IS NULL
+              AND {lane.scope(dedicated)}
         """)
         return cur.fetchone()[0]
 
-def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
-    allow_ys = not _ys_remaining_paused()
+def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedicated=False):
+    allow_ys = not dedicated and not _ys_remaining_paused()
     # presets_lookup は LEFT JOIN にする。INNER JOIN だと、ブランド無効化などで
     # presets_lookup から消えた preset の既存出品が取得できなくなる一方、
     # count_total_remaining() / daily_check の待機ではカウントされ続けるため、
@@ -1036,8 +1037,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5):
                 -- count_total_remaining と同じ仕入先（2026-12-07 YS を追加。判定は check_ys_item_status）
                 AND EXISTS (SELECT 1 FROM mst.execute_pcs WHERE execute_pc=HOST_NAME() AND is_active=1)
                 AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
-                AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
-                AND v.remaining_check_at IS NULL
+                AND {lane.scope(dedicated)}
                 -- VPSで商品ページがHTTP 489になる間も、全体の残数にはYSを含める。
                 AND (v.vendor_name <> N'Yahoo!ショッピング' OR (? = 1 AND
                      (HOST_NAME() = N'MOUSE' OR v.remaining_check_by IS NULL)))
@@ -1119,7 +1119,7 @@ def _ys_return_to_mouse(conn, sku, worker_name):
         print(f"[YS REMAINING] mouseへ引き継ぎ sku={sku} host={worker_name}", flush=True)
 
 
-def run_remaining_worker(worker_name: str):
+def run_remaining_worker(worker_name: str, *, dedicated=False):
     print(f"ver BATCH_MODE start (Worker: {worker_name})")
 
     # --- バッチ設定 ---
@@ -1136,6 +1136,8 @@ def run_remaining_worker(worker_name: str):
         # メルカリshops商品が来た時だけ遅延生成する（Lazy Initialization）。
         pull_conn = get_sql_server_connection()
         work_conn = get_sql_server_connection()
+        if dedicated != lane.on_duty(pull_conn):
+            return
 
         # playwright_driver_monitor(): driver(node) が死んだら自己終了させる（apps/common/process_watchdog.py）
         with sync_playwright() as p, playwright_driver_monitor():
@@ -1179,9 +1181,27 @@ def run_remaining_worker(worker_name: str):
                     page = context.new_page()
                     apply_default_route_filter(page)
 
-                rows = pull_remaining_targets(pull_conn, worker_name, batch_size=1)
+                if dedicated:
+                    from apps.adapters import rakuma_outage as outage
+                    try:
+                        outage.check_stock_pause("rakuma-stock")
+                    except outage.RakumaPausedError as exc:
+                        if not lane.on_duty(pull_conn):
+                            return
+                        print(f"[RAKUMA WAIT] {exc}", flush=True)
+                        item_watchdog.cancel()
+                        time.sleep(60)
+                        continue
+                rows = pull_remaining_targets(pull_conn, worker_name, batch_size=1, dedicated=dedicated)
 
                 if not rows:
+                    if dedicated:
+                        if not lane.on_duty(pull_conn):
+                            return
+                        lane.next_round(pull_conn)
+                        item_watchdog.cancel()
+                        time.sleep(10)
+                        continue
                     total_left = count_total_remaining(pull_conn)
                     if total_left > 0:
                         item_watchdog.cancel()
@@ -1763,4 +1783,4 @@ if __name__ == "__main__":
         sys.exit(dry_run_one(sys.argv[sys.argv.index("--dry-run-one") + 1].strip(),
                              retry_pass="--retry-pass" in sys.argv[1:]))
     worker_name = get_processing_by()
-    run_remaining_worker(worker_name)
+    run_remaining_worker(worker_name, dedicated=os.getenv("RAKUMA_DEDICATED") == "1")

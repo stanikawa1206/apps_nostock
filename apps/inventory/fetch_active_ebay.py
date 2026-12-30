@@ -72,12 +72,14 @@ def _is_deadlock(e: pyodbc.Error) -> bool:
     return bool(e.args) and e.args[0] == "40001" and "(1205)" in str(e)
 
 
+from apps.inventory import rakuma_lane as lane
+
 def reset_vendor_item_status_for_active_skus(conn):
     """listings に存在する SKU の vendor_item.status を NULL クリア（vendor_nameも一致させる）"""
     for attempt in range(1, DEADLOCK_RETRY_MAX + 1):
         try:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(f"""
                     UPDATE vi
                        SET vi.[status] = NULL
                     FROM [trx].[vendor_item] AS vi
@@ -85,6 +87,7 @@ def reset_vendor_item_status_for_active_skus(conn):
                         ON vi.[vendor_name] = l.[vendor_name]
                        AND vi.[vendor_item_id] = l.[vendor_item_id]
                     WHERE l.[is_deleted] = 0
+                      AND (vi.vendor_name<>N'ラクマ' OR NOT {lane.ENABLED})
                 """)
                 conn.commit()
             break
@@ -125,6 +128,8 @@ def main(argv=None):
                 row = cur.fetchone()
             if row is None:
                 raise SystemExit(f"mst.vendors に vendor_code={args.vendor!r} がありません")
+            if row[0] == "ラクマ" and conn.cursor().execute(f"SELECT 1 WHERE {lane.ENABLED}").fetchone():
+                raise RuntimeError("ラクマ専用巡回中は手動の検索も停止中")
             presets = [p for p in fetch_active_presets(conn) if p["vendor_name"] == row[0]]
             job_status = MANUAL_JOB_STATUS
             print(f"[MANUAL] vendor={args.vendor} ({row[0]}) presets={len(presets)}", flush=True)

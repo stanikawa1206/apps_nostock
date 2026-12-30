@@ -226,7 +226,9 @@ def fetch_scrape_presets(conn) -> List[Dict]:
     with conn.cursor() as cur:
         # 全台休止中のラクマを積むと、大量のretry_waitが他の仕入先の工程を止める。
         from apps.inventory.rakuma_guard import KEY
-        cur.execute("""SELECT vendor_name FROM mst.vendors WHERE is_scrape_stopped = 1
+        from apps.inventory import rakuma_lane as lane
+        cur.execute(f"""SELECT vendor_name FROM mst.vendors WHERE is_scrape_stopped = 1
+                       UNION ALL SELECT N'ラクマ' WHERE {lane.ENABLED}
                        UNION ALL SELECT N'ラクマ' FROM mst.control WHERE param_key=? AND param_value>0""", KEY)
         stopped = {r[0] for r in cur.fetchall()}
     if stopped:

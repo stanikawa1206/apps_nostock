@@ -75,6 +75,8 @@ from apps.adapters.mercari_item_status import (
 )
 from apps.adapters.mercari_item_status import fetch_shops_api_data,fetch_mercari_api_data,_parse_status_from_res,detect_status_from_mercari_shops
 from apps.adapters.rakuma_item_status import parse_detail_rakuma, RakumaItemUnavailableError, is_rakuma_update_too_old
+from apps.inventory import rakuma_lane as lane
+
 from apps.adapters import rakuma_outage
 from apps.common import policy_event
 from apps.adapters.rakuma_outage import RakumaHttpError
@@ -4312,7 +4314,9 @@ BEGIN
     SET @ys_paused = @@ROWCOUNT;
 END
 DECLARE @rakuma_paused INT = 0;
-IF {PAUSED_EXISTS}
+IF {TEMP_RAKUMA}
+    DELETE FROM @all WHERE vendor_name = N'ラクマ';
+ELSE IF {PAUSED_EXISTS}
 BEGIN
     DELETE FROM @all WHERE vendor_name = N'ラクマ';
     SET @rakuma_paused = @@ROWCOUNT;
@@ -4494,7 +4498,7 @@ LEFT JOIN (
 # 障害中の判定は在庫管理と同じ条件（? = このワーカーの名前）。
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_CURRENT_PRESET}", _YS_CURRENT_PRESET_SQL)
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_MAX_SKU_LENGTH}", str(ys.MAX_SKU_LENGTH))
-TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
+TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{TEMP_RAKUMA}", lane.ENABLED).replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
 
 
 def fcc_take_params(account_name=None):

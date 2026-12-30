@@ -230,6 +230,8 @@ BODY_FINISH_POLL_MS = 100
 # =========================
 # SQL
 # =========================
+from apps.inventory import rakuma_lane as lane
+
 SQL_PICK_JOBS = f"""
 UPDATE trx.scrape_job
 SET
@@ -245,8 +247,9 @@ OUTPUT
 WHERE job_id = (
     SELECT TOP (1) job_id
     FROM trx.scrape_job WITH (UPDLOCK, READPAST, ROWLOCK)
-    WHERE status IN ('pending','pending2')
-       OR (status = 'retry_wait' AND locked_at <= ?)
+    WHERE NOT {lane.RESERVED}
+      AND (status IN ('pending','pending2')
+       OR (status = 'retry_wait' AND locked_at <= ?))
     ORDER BY created_at, job_id
 );
 """
@@ -2656,6 +2659,7 @@ def dispatch_job(job_kind: str, payload: dict, page, start_page, job_id: int) ->
 
     if job_kind == "fetch_active_ebay":
         if job_vendor == "ラクマ":
+            lane.require_search_enabled()
             return run_fetch_active_rakuma(payload, job_id)
         elif job_vendor == yahoo.VENDOR_NAME:
             return run_fetch_active_yahoo(payload, job_id)
@@ -2665,6 +2669,7 @@ def dispatch_job(job_kind: str, payload: dict, page, start_page, job_id: int) ->
             return run_fetch_active_ebay(page, start_page, payload, job_id)
     elif job_kind == "fetch_sold_ebay":
         if job_vendor == "ラクマ":
+            lane.require_search_enabled()
             return run_fetch_sold_rakuma(payload, job_id)
         elif job_vendor == yahoo.VENDOR_NAME:
             return run_fetch_sold_yahoo(payload, job_id)

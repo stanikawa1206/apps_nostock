@@ -885,11 +885,12 @@ def get_sql_server_connection():
 
 def active_execute_pcs():
     """在庫確認・出品を起動する時点の有効な端末。"""
+    from apps.inventory import rakuma_lane as lane
     conn = get_sql_server_connection()
     try:
         return conn.cursor().execute(
             "SELECT execute_pc, os_type, connect_host FROM mst.execute_pcs "
-            "WHERE is_active=1 ORDER BY execute_pc"
+            f"WHERE is_active=1 AND NOT (execute_pc IN ({lane.HOST_SQL}) AND {lane.ENABLED}) ORDER BY execute_pc"
         ).fetchall()
     finally:
         conn.close()
@@ -903,6 +904,14 @@ def request_windows_worker(pc, kind):
     folder = Path(__file__).resolve().parents[2] / "logs" / "worker_requests" / pc.lower()
     folder.mkdir(parents=True, exist_ok=True)
     request_id = uuid4().hex
+    # 旧版Windowsは32桁以外を受理しない。専用巡回中だけ、更新済みの端末に限定する。
+    from apps.inventory import rakuma_lane as lane
+    conn = get_sql_server_connection()
+    try:
+        if conn.cursor().execute(f"SELECT 1 WHERE {lane.ENABLED}").fetchone():
+            request_id = "r1-" + request_id
+    finally:
+        conn.close()
     temporary = folder / f"{request_id}.tmp"
     temporary.write_text(request_id, encoding="ascii")
     temporary.replace(folder / f"{kind}.request")
@@ -922,7 +931,7 @@ def run_requested_windows_worker(kind, shared_root):
     request = Path(shared_root) / "logs" / "worker_requests" / name / f"{kind}.request"
     receipt = root / "logs" / f"worker_{kind}_last_request.txt"
     request_id = request.read_text(encoding="ascii").strip()
-    if (not re.fullmatch("[0-9a-f]{32}", request_id) or time.time() - request.stat().st_mtime > 600
+    if (not re.fullmatch("(?:r1-)?[0-9a-f]{32}", request_id) or time.time() - request.stat().st_mtime > 600
             or (receipt.exists() and receipt.read_text(encoding="ascii") == request_id)):
         return
 

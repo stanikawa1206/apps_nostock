@@ -791,21 +791,24 @@ def refresh_presets_and_clear_locks(conn):
     finally:
         conn.autocommit = True
 
+from apps.inventory import rakuma_lane as lane
+
 def reset_remaining_flags(conn):
     """
     remaining フェーズ開始前に
-    trx.vendor_item のチェック用フラグをすべてクリアする
+    通常側のチェック用フラグだけをクリアする
     """
-    print("🧹 remaining_check フラグ（by/lock/at）を全クリア")
+    print("🧹 remaining_check フラグ（by/lock/at）を通常対象のみクリア")
     cur = conn.cursor()
-    cur.execute("""
-        UPDATE trx.vendor_item
+    cur.execute(f"""
+        UPDATE v
         SET remaining_check_by   = NULL,
             remaining_check_lock = NULL,
             remaining_check_at   = NULL
-        WHERE remaining_check_by IS NOT NULL
+        FROM trx.vendor_item v
+        WHERE {lane.NORMAL} AND (remaining_check_by IS NOT NULL
             OR remaining_check_lock IS NOT NULL
-            OR remaining_check_at IS NOT NULL
+            OR remaining_check_at IS NOT NULL)
     """)
     conn.commit()
     print("✅ remaining フラグ初期化完了")
@@ -1039,13 +1042,14 @@ def wait_until_remaining_exhausted(conn):
 
     print("⏳ remaining 対象がなくなるのを待機中…")
 
-    sql = """
+    sql = f"""
         SELECT COUNT(*)
         FROM trx.vendor_item AS v
         INNER JOIN trx.listings AS l
             ON v.vendor_name = l.vendor_name
            AND v.vendor_item_id = l.vendor_item_id
         WHERE l.is_deleted = 0
+          AND {lane.NORMAL}
           AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')
           AND v.remaining_check_at IS NULL
           AND (
