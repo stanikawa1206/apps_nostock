@@ -141,6 +141,8 @@ def main(argv=None):
             # === 有効プリセット取得 ===
             presets = fetch_scrape_presets(conn)
             job_status = "pending"
+        from apps.inventory import source_methods as sm
+        presets = sm.enabled_presets(conn, presets, sm.ACTIVE)
         if not presets:
             print("[INFO] 有効なプリセットなし", flush=True)
             return

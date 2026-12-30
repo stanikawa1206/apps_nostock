@@ -37,6 +37,10 @@ from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from apps.adapters import web_transport
+browser_transport = web_transport.browser_transport
+
+
 from PIL import Image
 
 from apps.common import watch_check
@@ -257,12 +261,18 @@ def _get(url: str, params: Optional[dict] = None) -> requests.Response:
     """_session.get に一時的な失敗の再試行を付けたもの。最後の試行の応答（または例外）をそのまま返す。"""
     for attempt, wait in enumerate(RETRY_WAITS_SEC + (None,), start=1):
         try:
-            resp = _session.get(url, params=params, timeout=FETCH_TIMEOUT_SEC)
+            page = web_transport._browser.get()
+            resp = (_session.get(url, params=params, timeout=FETCH_TIMEOUT_SEC) if page is None
+                    else web_transport.browser_get(page, url, params, FETCH_TIMEOUT_SEC))
         except (requests.ConnectionError, requests.Timeout) as e:
             if wait is None:
                 raise
             reason = f"{type(e).__name__}: {e}"
         else:
+            from apps.inventory import source_methods as sm
+            sm.observe(resp.status_code, getattr(resp, "url", url), getattr(resp, "headers", None))
+            if resp.status_code in sm.BLOCK_CODES:
+                return resp
             if resp.status_code not in TRANSIENT_HTTP_STATUSES or wait is None:
                 return resp
             reason = f"status={resp.status_code}"
@@ -318,8 +328,15 @@ def fetch_search_page(params: dict) -> Tuple[List[Dict[str, Any]], int]:
     js = _get_json(SEARCH_API, params)
     if js is None or not isinstance(js.get("items"), list):
         raise YahooHttpError(SEARCH_API, 404 if js is None else 200, f"検索の応答に items が無い params={params}")
+    # 売り切れ結果の一部でも別状態なら、ページを一切返さず取消前に中止する。
+    expected = {"open": "OPEN", "sold": "SOLD"}.get(params.get("itemStatus"))
+    seen = set()
     items = []
     for it in js["items"]:
+        if (not expected or not isinstance(it, dict) or it.get("itemStatus") != expected
+                or not isinstance(it.get("id"), str) or not it["id"].strip() or it["id"] in seen):
+            raise YahooHttpError(SEARCH_API, 200, "検索の対象状態・商品ID不一致")
+        seen.add(it["id"])
         brand = it.get("brand") or {}
         items.append({
             "vendor_item_id": str(it["id"]),
@@ -459,7 +476,10 @@ def fetch_item_json(item_id: str) -> dict:
             raise YahooItemUnavailableError(f"item not found (404 {err.get('codeV2')}): {item_id}", state="削除")
     if resp.status_code >= 400:
         raise YahooHttpError(url, resp.status_code, " ".join(resp.text[:300].split()))
-    return resp.json()
+    data = resp.json()
+    if not isinstance(data, dict) or str(data.get("id")) != item_id:
+        raise YahooHttpError(url, resp.status_code, "商品ID不一致")
+    return data
 
 
 def check_yahoo_item_status(item_id: str) -> Tuple[str, Optional[int]]:

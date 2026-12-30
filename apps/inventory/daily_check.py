@@ -791,7 +791,7 @@ def refresh_presets_and_clear_locks(conn):
     finally:
         conn.autocommit = True
 
-from apps.inventory import rakuma_lane as lane
+from apps.inventory import rakuma_lane as lane, source_methods as sm
 
 def reset_remaining_flags(conn):
     """
@@ -1048,6 +1048,7 @@ def wait_until_remaining_exhausted(conn):
         INNER JOIN trx.listings AS l
             ON v.vendor_name = l.vendor_name
            AND v.vendor_item_id = l.vendor_item_id
+        JOIN {sm.sql(sm.STOCK)} methods ON methods.source_name=v.vendor_name AND methods.method_id<>0
         WHERE l.is_deleted = 0
           AND {lane.NORMAL}
           AND (v.status IS NULL OR LTRIM(RTRIM(v.status)) = N'')

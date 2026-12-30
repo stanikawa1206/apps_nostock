@@ -307,6 +307,9 @@ class WorkerMainRoutingTest(unittest.TestCase):
         conn.cursor = lambda: PickCursor(conn)
         status_file = os.path.join(_TMP.name, "status_main.txt")
         self.enterContext(mock.patch.object(sw.lane, "require_search_enabled"))
+        self.enterContext(mock.patch.object(sw.sm, "search_modes", return_value={"ラクマ":1, "メルカリ":3}))
+        self.enterContext(mock.patch("apps.inventory.source_recovery.poll"))
+        self.enterContext(mock.patch.object(sw.sm, "_write"))
         with mock.patch.object(sw, "sync_playwright", mock.MagicMock()), \
                 mock.patch.object(sw, "get_sql_server_connection", return_value=conn), \
                 mock.patch.object(sw, "run_fetch_active_rakuma", side_effect=run_side_effect), \

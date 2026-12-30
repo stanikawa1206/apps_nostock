@@ -119,7 +119,7 @@ class PullRemainingTargetsTest(unittest.TestCase):
     def pull(self, prev_by):
         conn = mock.MagicMock()
         cur = conn.cursor.return_value
-        cur.fetchall.return_value = [("メルカリ", "m1", "川島", "237", "p", "DDP", 100, 2000, "p", prev_by)]
+        cur.fetchall.return_value = [("メルカリ", "m1", "川島", "237", "p", "DDP", 100, 2000, "p", prev_by, 2)]
         rows = cr.pull_remaining_targets(conn, "w", batch_size=1)
         return rows, cur.execute.call_args.args[0]
 

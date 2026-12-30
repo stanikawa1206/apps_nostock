@@ -350,7 +350,7 @@ class FetchItemJsonTest(unittest.TestCase):
             return yf.fetch_item_json("z1")
 
     def test_ok(self):
-        self.assertEqual(self.get(FakeHttp(200, {"status": "OPEN"}))["status"], "OPEN")
+        self.assertEqual(self.get(FakeHttp(200, {"id":"z1", "status": "OPEN"}))["status"], "OPEN")
 
     def test_deleted(self):
         body = {"error": {"code": "spbfi-0212-03-1000", "codeV2": "0212-03-1000", "name": "NotFoundError",
@@ -401,13 +401,13 @@ class RetryTest(unittest.TestCase):
 
     def test_disconnect_then_ok(self):
         disc = requests.ConnectionError("Remote end closed connection without response")
-        res, n, waits = self.run_get([disc, FakeHttp(200, {"status": "OPEN"})])
+        res, n, waits = self.run_get([disc, FakeHttp(200, {"id":"z1", "status": "OPEN"})])
         self.assertEqual(res["status"], "OPEN")
         self.assertEqual((n, waits), (2, [5]))
 
     def test_timeout_and_5xx_then_ok(self):
         res, n, waits = self.run_get([requests.Timeout("read timeout"), FakeHttp(502, "Bad Gateway"),
-                                      FakeHttp(200, {"status": "SOLD"})])
+                                      FakeHttp(200, {"id":"z1", "status": "SOLD"})])
         self.assertEqual(res["status"], "SOLD")
         self.assertEqual((n, waits), (3, [5, 20]))
 

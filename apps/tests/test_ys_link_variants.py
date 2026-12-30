@@ -326,7 +326,7 @@ class LinkVariantFlowTest(unittest.TestCase):
     def test_marked_row_is_retry_pass(self):
         conn = mock.MagicMock()
         conn.cursor.return_value.fetchall.return_value = [
-            (cr.YS_VENDOR_NAME, SKU, "谷川④", "138014460692", "p", "DDP", 1, 2, "p", cr.YS_WAIT_LINKV)]
+            (cr.YS_VENDOR_NAME, SKU, "谷川④", "138014460692", "p", "DDP", 1, 2, "p", cr.YS_WAIT_LINKV, 1)]
         with mock.patch.object(cr, "_ys_remaining_paused", return_value=False):
             rows = cr.pull_remaining_targets(conn, "MOUSE")
         self.assertTrue(rows[0]["retry_pass"])

@@ -109,11 +109,15 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
     戻り値は従来通り storage["json"] のみ（既存呼び出し元との互換性維持）。
     """
 
-    storage = {"json": None, "http_status": None}
+    from apps.inventory import source_methods as sm
+    storage = {"json": None, "http_status": None, "block": None}
 
     # api きたら拾う
     def handle_response(response):
         if match_func(response):
+            if response.status in sm.BLOCK_CODES:
+                storage["block"] = response.status
+                return
             try:
                 storage["json"] = response.json()
             except Exception:
@@ -157,13 +161,17 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
         # --- ▼修正：range(40)*200ms(=最大8秒)と elapsed>10秒 の閾値がズレており、
         # 10秒判定に実質到達しないバグがあったため、経過時間ベースのwhileに統一 ---
         start = time.time()
-        while storage["json"] is None:
+        while storage["json"] is None and not storage["block"] and storage["http_status"] not in sm.BLOCK_CODES:
             elapsed = time.time() - start
             if elapsed > 10:  # 最大10秒
                 print(f"[TIMEOUT] items/get 応答なし（{elapsed:.1f}秒経過） url={url}")
                 break
             page.wait_for_timeout(200)
 
+        if storage["block"] or storage["http_status"] in sm.BLOCK_CODES:
+            code = storage["block"] or storage["http_status"]
+            sm.observe(code, url)
+            raise PermissionError(f"商品詳細 HTTP {code}")
         if storage["json"] is not None:
             print("json取得", datetime.now().strftime("%H:%M:%S"))
         else:
@@ -173,6 +181,8 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
 
         # return storage["json"], page.content()   page.content()はHTML（ページの中身全部）　HTMLは不要 26/03/25
         return storage["json"]
+    except PermissionError:
+        raise
     except Exception  as e:
         # ここに来るのは page.goto 失敗など、items/get 未取得とは別の予期しない異常のみ
         print("[ERROR fetch]", e)
@@ -564,6 +574,28 @@ def shops_api_out_of_stock(js: Optional[dict], product_id: str) -> Optional[bool
     if any(v.get("soldOut") is False and int(v.get("quantity") or 0) > 0 for v in variants):
         return False
     return None
+
+
+def shops_browser_status(page, product_id):
+    """Shopsの単独ブラウザモード。HTMLと対象IDのAPIが矛盾したら保留。"""
+    unknown = (("判定不可", None), None)
+    try:
+        data = fetch_shops_product_json(page, product_id)
+        if not data or data.get("name") != product_id:
+            return unknown
+        if page.url.split("?")[0].rstrip("/") != f"https://jp.mercari.com/shops/product/{product_id}":
+            return unknown
+        status, price = judge_shops_product_html(page.content(), page.url)
+        sold = shops_api_out_of_stock(data, product_id)
+        if status == "販売中" and sold is False and price and price == int(data.get("price") or 0):
+            return (status, price), data
+        if status == "売り切れ" and sold is True:
+            return (status, None), data
+        return unknown
+    except Exception as exc:
+        from apps.inventory import source_methods as sm
+        sm.failure(exc)
+        return unknown
 
 
 def fetch_shops_product_json(page, product_id: str) -> Optional[dict]:

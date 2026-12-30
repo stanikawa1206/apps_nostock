@@ -75,7 +75,9 @@ from apps.adapters.mercari_item_status import (
 )
 from apps.adapters.mercari_item_status import fetch_shops_api_data,fetch_mercari_api_data,_parse_status_from_res,detect_status_from_mercari_shops
 from apps.adapters.rakuma_item_status import parse_detail_rakuma, RakumaItemUnavailableError, is_rakuma_update_too_old
-from apps.inventory import rakuma_lane as lane
+from apps.inventory import rakuma_lane as lane, source_methods as sm
+from apps.adapters import web_transport
+from contextlib import nullcontext
 
 from apps.adapters import rakuma_outage
 from apps.common import policy_event
@@ -310,8 +312,14 @@ def parse_detail_shops(page, url: str, preset: str, vendor_name: str, driver,
     # =========================
     # ① 状態判定（Selenium）
     # =========================
-    driver.get(url)
-    status, price = detect_status_from_mercari_shops(driver)
+    if driver is None:
+        from apps.adapters.mercari_item_status import shops_browser_status
+        (status, price), res = shops_browser_status(page, url.rstrip("/").rsplit("/", 1)[-1])
+        if status == "判定不可":
+            raise ValueError("Shopsの在庫状態が不明")
+    else:
+        driver.get(url)
+        status, price = detect_status_from_mercari_shops(driver)
 
     if status != "販売中":
         raise MercariItemUnavailableError(status)
@@ -319,11 +327,9 @@ def parse_detail_shops(page, url: str, preset: str, vendor_name: str, driver,
     # =========================
     # ② API取得（Playwright）
     # =========================    
-    print("[DEBUG] before goto (shops)", datetime.now().strftime("%H:%M:%S"))
-
-    page.goto(url, wait_until="domcontentloaded", timeout=20000)
     print("[DEBUG] waiting API...", datetime.now().strftime("%H:%M:%S"))
-    res = fetch_shops_api_data(page, url)[0]
+    if driver is not None:
+        res = fetch_shops_api_data(page, url)[0]
     print("[DEBUG] API取得完了", datetime.now().strftime("%H:%M:%S"))
     
     # ❌ ここで削除判定しない（Seleniumに任せる）
@@ -408,8 +414,9 @@ def parse_detail_personal(page, url: str, preset: str, vendor_name: str,
     # 1. APIからJSONデータを取得
     res, _ = fetch_mercari_api_data(page, url)
     if not res or res.get("result") != "OK":
-        # データが取れない（404等）場合は削除扱い
-        raise MercariItemUnavailableError("削除")
+        if res and _parse_status_from_res(res)[0] == "削除":
+            raise MercariItemUnavailableError("削除")
+        raise ValueError("商品詳細の有効な応答なし")
     
     # 2. ステータスチェック
     status, _ = _parse_status_from_res(res)
@@ -1666,7 +1673,8 @@ def _ys_get(url: str) -> requests.Response:
     if ys_publish_paused():
         raise YsPublishPaused("YS 出品休止中")
     try:
-        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        response = web_transport.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        sm.observe(response.status_code, url, response.headers)
         if response.status_code == 489:
             ys.claim_flag(_ys_pause_path(ys.jst_today()))
             print(f"[YS 489] {socket.gethostname()} {url}", flush=True)
@@ -1924,6 +1932,7 @@ def heavy_check_detail(
     driver,
     item_condition_id,   # ← これを追加
     account=None,        # 出品しようとしているアカウント（出品前除外の記録用。2026-12-02）
+    fetch_method=None,
 ):
     """
     ✅ ここでは「詳細解析」「NG判定」「翻訳生成」まで。
@@ -1934,19 +1943,22 @@ def heavy_check_detail(
     # 解析の途中で API から取れた値（seller_id）。画像不足などで解析失敗になっても、下の rec_fail で保存する。
     found: Dict[str, Any] = {}
     try:
-        # === 解析実行 (すべて Playwright 1回完結) ===
+        if fetch_method == sm.STOP:
+            raise ValueError("取得停止中")
+        # 商品確保時の方式を最後まで使用する。
         if vendor_name == "メルカリshops":
             # ★ ShopsもPlaywright化！
-            rec = parse_detail_shops(page, item_url, preset, vendor_name, driver, found)
+            rec = parse_detail_shops(page, item_url, preset, vendor_name, None if fetch_method == sm.PLAYWRIGHT else driver, found)
         elif vendor_name == "ラクマ":
             # HTTP GETのみ（Playwright/Selenium不使用）
             rec = parse_detail_rakuma(item_url, preset, vendor_name)
         elif vendor_name == yahoo.VENDOR_NAME:
-            # Yahoo!フリマ: 商品詳細APIをHTTP GETのみ（Playwright/Selenium不使用）
-            rec = yahoo.parse_detail_yahoo(sku, preset, vendor_name)
+            with web_transport.browser_transport(page) if fetch_method == sm.PLAYWRIGHT else nullcontext():
+                rec = yahoo.parse_detail_yahoo(sku, preset, vendor_name)
         elif vendor_name == YS_VENDOR_NAME:
             # Yahoo!ショッピング: 公開の商品ページを HTTP GET 1回（Playwright/Selenium・Yahoo! API 不使用）
-            rec = parse_detail_ys(sku, preset, vendor_name)
+            with web_transport.browser_transport(page) if fetch_method == sm.PLAYWRIGHT else nullcontext():
+                rec = parse_detail_ys(sku, preset, vendor_name)
         elif vendor_name == "メルカリ":
             # 通常メルカリ
             rec = parse_detail_personal(page, item_url, preset, vendor_name, found)
@@ -2009,6 +2021,7 @@ def heavy_check_detail(
         # 2026-11-02〜15 の mouse では、check_remaining_ebay.bat の taskkill /IM chromedriver.exe に
         # chromedriver を終了させられ、Renderer異常として exit 1 し、自動再起動しないため以後止まっていた
         # （bat は 2026-11-15 に修正。これは他の原因で chromedriver が消えた場合の安全策）。
+        sm.failure(e)
         selenium_dead = (
             vendor_name == "メルカリshops"
             and is_selenium_driver_connection_refused(e)
@@ -4307,6 +4320,10 @@ WHERE a.vendor_name = N'Yahoo!ショッピング'
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
 DECLARE @skip_ys BIT = 0;
+DECLARE @methods TABLE(source_name nvarchar(100), method_id int);
+INSERT @methods SELECT source_name,method_id FROM {DETAIL_METHODS} AS cfg;
+DELETE a FROM @all a WHERE NOT EXISTS (
+ SELECT 1 FROM @methods m WHERE m.source_name=a.vendor_name AND m.method_id<>0);
 DECLARE @ys_paused INT = 0;
 IF @skip_ys = 1
 BEGIN
@@ -4481,7 +4498,8 @@ SELECT
     r.vendor_item_id, r.vendor_name, r.price, r.shipping_region, r.shipping_days,
     r.preset, r.mode, r.default_brand_en, r.category_id_ebay, r.department, r.type_ebay,
     r.category_group, r.low_jpy_target, r.high_jpy_target, r.item_condition_id,
-    r.is_ok_logic, r.is_collectibles
+    r.is_ok_logic, r.is_collectibles,
+    (SELECT method_id FROM @methods WHERE source_name=r.vendor_name) AS fetch_method
 FROM (VALUES (1)) AS d(k)
 LEFT JOIN (
     SELECT v.vendor_item_id, v.vendor_name, v.price, v.shipping_region, v.shipping_days,
@@ -4496,6 +4514,7 @@ LEFT JOIN (
 ) AS r ON 1 = 1;
 """
 # 障害中の判定は在庫管理と同じ条件（? = このワーカーの名前）。
+TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{DETAIL_METHODS}", sm.sql(sm.DETAIL))
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_CURRENT_PRESET}", _YS_CURRENT_PRESET_SQL)
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{YS_MAX_SKU_LENGTH}", str(ys.MAX_SKU_LENGTH))
 TAKE_ONE_SQL = TAKE_ONE_SQL.replace("{TEMP_RAKUMA}", lane.ENABLED).replace("{PAUSED_EXISTS}", rakuma_outage.PAUSED_EXISTS_SQL.strip())
@@ -5132,7 +5151,7 @@ def main():
                     print(f"[DEBUG] url={item_url}", datetime.now().strftime("%H:%M:%S"))
 
                     # ===== Selenium driver の遅延生成（メルカリshopsの時だけ） =====
-                    if driver is None and vendor_name == "メルカリshops":
+                    if driver is None and vendor_name == "メルカリshops" and row["fetch_method"] == sm.CURRENT:
                         driver = webdriver.Chrome(options=options)
                         print("[Selenium] driver created for Mercari Shops")
 
@@ -5189,12 +5208,15 @@ def main():
                             else route.continue_()
                         )
 
-                        heavy, _, writes_since_commit, _, _ = heavy_check_detail(
-                            conn, page, item_url, sku, row["preset"], vendor_name, row["mode"],
-                            row["default_brand_en"], row["category_id_ebay"], row["department"], row["type_ebay"],row["category_group"],
-                            {}, writes_since_commit, row["low_jpy_target"], row["high_jpy_target"],driver,row["item_condition_id"],
-                            account=acct.account,
-                        )
+                        method = row["fetch_method"]
+                        with sm.attempt(vendor_name, sm.DETAIL, method):
+                            sm.note()
+                            heavy, _, writes_since_commit, _, _ = heavy_check_detail(
+                                conn, page, item_url, sku, row["preset"], vendor_name, row["mode"],
+                                row["default_brand_en"], row["category_id_ebay"], row["department"], row["type_ebay"],row["category_group"],
+                                {}, writes_since_commit, row["low_jpy_target"], row["high_jpy_target"],driver,row["item_condition_id"],
+                                account=acct.account, fetch_method=row["fetch_method"],
+                            )
 
                         if heavy:
                             print(f"[STEP] 確認OK → eBay登録開始 account={acct.account} SKU={sku}")

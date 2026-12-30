@@ -66,7 +66,9 @@ def monitor(log, marker):
     try:
         cur = conn.cursor()
         start, now = cur.execute(f"SELECT {EPOCH}, SYSDATETIME()").fetchone()
-        if start is None:
+        if start is None or cur.execute(
+                "SELECT 1 FROM mst.control WHERE param_key=N'run.fetch.R.check_remaining' AND param_value=0"
+        ).fetchone():
             marker.unlink(missing_ok=True)
             return
         rows = cur.execute("""SELECT v.remaining_check_by,COUNT(*),MAX(v.remaining_check_at)

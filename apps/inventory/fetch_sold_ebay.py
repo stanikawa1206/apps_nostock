@@ -60,6 +60,8 @@ def main():
     conn = get_sql_server_connection()
 
     presets = exclude_vendors_without_sold(conn, fetch_scrape_presets(conn))
+    from apps.inventory import source_methods as sm
+    presets = sm.enabled_presets(conn, presets, sm.SOLD)
     # 広域停止解除後の最初の数時間だけ、売切れを見落とした可能性のあるラクマから投入する。
     from apps.inventory.rakuma_guard import KEY
     with conn.cursor() as cur:

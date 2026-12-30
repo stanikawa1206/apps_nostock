@@ -305,13 +305,14 @@ def _ys_get(url: str) -> requests.Response:
         raise YsRemainingPaused(url)
     host = socket.gethostname().casefold()
     try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30, allow_redirects=False)
+        resp = web_transport.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30, allow_redirects=False)
     except requests.RequestException as exc:
         print(f"[YS REMAINING HTTP] {datetime.now().astimezone().isoformat()} host={host} error={type(exc).__name__} {url}", flush=True)
         raise
     finally:
         _ys_last_access = time.time()
     print(f"[YS REMAINING HTTP] {datetime.now().astimezone().isoformat()} host={host} status={resp.status_code} {url}", flush=True)
+    sm.observe(resp.status_code, url, resp.headers)
     remaining_489 = resp.status_code == 489 and host != "mouse"
     ys.record_access_pause(_ys_last_489_path(), resp, remaining_489=remaining_489)
     if remaining_489:
@@ -974,7 +975,9 @@ def build_mercari_url(vendor_name: str, sku: str) -> str:
         return f"https://{YS_STORE_HOST}/{seller_id}/{code}.html"
     return f"https://jp.mercari.com/item/{sku}"
 
-from apps.inventory import rakuma_lane as lane
+from apps.inventory import rakuma_lane as lane, source_methods as sm
+from apps.adapters import web_transport
+from contextlib import nullcontext
 
 def count_total_remaining(conn, *, dedicated=False):
     """DB全体で、まだ処理が必要な件数が何件あるかを確認する
@@ -989,6 +992,7 @@ def count_total_remaining(conn, *, dedicated=False):
             INNER JOIN trx.vendor_item AS v
                 ON v.vendor_name = l.vendor_name
                AND v.vendor_item_id = l.vendor_item_id
+            JOIN {sm.sql(sm.STOCK)} methods ON methods.source_name=v.vendor_name AND methods.method_id<>0
             WHERE l.is_deleted = 0
               -- 2026-12-07 Yahoo!ショッピング（YS）を追加（本番開始。出品は川島×turuya783 だけ）
               AND v.vendor_name IN (N'メルカリ', N'メルカリshops', N'ラクマ', N'ＰａｙＰａｙフリマ', N'Yahoo!ショッピング')
@@ -1006,7 +1010,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
     sql = f"""
         ;WITH cte AS (
             SELECT TOP ({batch_size})
-                v.vendor_name,
+                methods.method_id, v.vendor_name,
                 v.vendor_item_id,
                 l.account,
                 l.listing_id,
@@ -1022,6 +1026,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
             INNER JOIN trx.listings AS l
                 ON l.vendor_name    = v.vendor_name
                AND l.vendor_item_id = v.vendor_item_id
+            JOIN {sm.sql(sm.STOCK)} methods ON methods.source_name=v.vendor_name AND methods.method_id<>0
             LEFT JOIN mst.presets_lookup AS p
                 ON p.preset = v.preset
             LEFT JOIN mst.ebay_accounts AS a
@@ -1069,7 +1074,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
             cte.low_usd_target,
             cte.high_usd_target,
             cte.lookup_preset,
-            deleted.remaining_check_by
+            deleted.remaining_check_by, cte.method_id
         FROM trx.vendor_item AS v
         INNER JOIN cte
             ON v.vendor_name     = cte.vendor_name
@@ -1088,6 +1093,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
     for row in rows:
         has_preset = row[8] is not None
         result.append({
+            "method_id": row[10],
             "vendor_name": row[0],
             "vendor_item_id": row[1],
             "account": row[2],
@@ -1198,7 +1204,13 @@ def run_remaining_worker(worker_name: str, *, dedicated=False):
                     if dedicated:
                         if not lane.on_duty(pull_conn):
                             return
-                        lane.next_round(pull_conn)
+                        # 手動停止中は進捗と次回開始時刻を固定する。
+                        if not pull_conn.cursor().execute(
+                                "SELECT 1 FROM mst.control WHERE param_key=N'run.fetch.R.check_remaining' AND param_value=0"
+                        ).fetchone():
+                            lane.next_round(pull_conn)
+                        else:
+                            pull_conn.commit()
                         item_watchdog.cancel()
                         time.sleep(10)
                         continue
@@ -1221,12 +1233,16 @@ def run_remaining_worker(worker_name: str, *, dedicated=False):
                     apply_default_route_filter(page)
 
                     # ===== Selenium driver の遅延生成（メルカリshopsの時だけ） =====
-                    if driver is None and row["vendor_name"] == "メルカリshops":
+                    if driver is None and row["vendor_name"] == "メルカリshops" and row["method_id"] == sm.CURRENT:
                         driver = build_driver()
                         print("[Selenium] build_driver() created for Mercari Shops")
 
                     try:
-                        process_status_and_sync(work_conn, page, driver, row, worker_name)
+                        vendor, method = row["vendor_name"], row["method_id"]
+                        use_browser = method == sm.PLAYWRIGHT and vendor in (yahoo.VENDOR_NAME, YS_VENDOR_NAME)
+                        with sm.attempt(vendor, sm.STOCK, method), web_transport.browser_transport(page) if use_browser else nullcontext():
+                            sm.note()
+                            process_status_and_sync(work_conn, page, driver, row, worker_name)
                     except pyodbc.Error as e:
                         # この商品の DB への書き込みで接続が使えなくなった場合は、接続を作り直して次の商品へ進む（2026-11-26）。
                         # 11/25 23:53 は出品終了直後の UPDATE の「Connection is busy」で、プロセスごと終了していた。
@@ -1343,7 +1359,14 @@ def process_status_and_sync(
                             conn.rollback()
                             status, price_jpy = _ys_hold(url, f"LT更新保留 {type(exc).__name__}: {str(exc)[:90]}")
             else:
-                status, price_jpy = get_status(page, driver, url)
+                if vendor_name == "メルカリshops" and row.get("method_id") == sm.PLAYWRIGHT:
+                    from apps.adapters.mercari_item_status import shops_browser_status
+                    (status, price_jpy), _ = shops_browser_status(page, sku)
+                else:
+                    status, price_jpy = get_status(page, driver, url)
+        except PermissionError as exc:
+            status, price_jpy = "判定不可", None
+            ops_stats.note_cause(str(exc))
         except Exception as e:
             _, retries = ops_stats.take_pending()
             ops_stats.count("在庫チェック", vendor_name, "例外", cause=type(e).__name__, account=row.get("account"),

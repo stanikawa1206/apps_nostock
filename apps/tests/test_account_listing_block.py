@@ -228,6 +228,10 @@ class PostToEbayTest(unittest.TestCase):
 SCHEMA_SQL = [
     "CREATE SCHEMA mst",
     "CREATE SCHEMA trx",
+    "CREATE TABLE trx.fetch_health(control_key nvarchar(100),host nvarchar(60),blocked bit)",
+    "CREATE TABLE mst.control(param_key nvarchar(100) PRIMARY KEY, param_value int)",
+    # 通常運用時の候補選定を検証するテストDB。専用運用はtest_rakuma_laneで検証。
+    "INSERT mst.control VALUES(N'run.fetch.R.heavy_check_detail',1)",
     """CREATE TABLE mst.ebay_accounts (
         account NVARCHAR(100) NOT NULL PRIMARY KEY, preset_group NVARCHAR(20), post_target INT,
         close_reason NVARCHAR(50), close_detail NVARCHAR(1000), is_excluded BIT,

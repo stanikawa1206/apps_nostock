@@ -230,7 +230,9 @@ BODY_FINISH_POLL_MS = 100
 # =========================
 # SQL
 # =========================
-from apps.inventory import rakuma_lane as lane
+from apps.inventory import rakuma_lane as lane, source_methods as sm
+from apps.adapters import web_transport
+from contextlib import nullcontext
 
 SQL_PICK_JOBS = f"""
 UPDATE trx.scrape_job
@@ -793,10 +795,12 @@ def fetch_page_json_api(url, job_id):
 
     begin_browser_wait(job_id)  # 呼び出しが戻らない場合の watchdog の記録用（api 方式ではブラウザは無い）
     try:
+        sm.note(sm.REQUESTS)
         json_data = fetch_search_json(url)
     except SearchApiBlocked as e:
+        sm.failure(e, url, search_api_block.status_from_message(str(e)))
         _write_flag_file(SEARCH_API_BLOCKED_FILE, f"job={job_id} {e}")
-        print(f"[SEARCH_API][BLOCKED] {e} → {SEARCH_API_BLOCKED_FILE} を置き、このホストはジョブを取らない", flush=True)
+        print(f"[SEARCH_API][BLOCKED] {e} → {SEARCH_API_BLOCKED_FILE} を置き、M/MS検索を停止", flush=True)
         # 全台で停止を共有し、15分後から1台が自動確認する（apps/adapters/search_api_block.py。2026-11-22）。
         # 記録に失敗しても、待機中の on_blocked_wait が記録し直す
         try:
@@ -806,6 +810,8 @@ def fetch_page_json_api(url, job_id):
             print(f"[SEARCH_API][BLOCKED] 停止の記録に失敗（待機中に記録し直す）: {db_e}", flush=True)
         raise RuntimeError(f"FETCH_TIMEOUT: SEARCH_API_BLOCKED {e}")
     except SearchApiError as e:
+        if sm.SEARCH_METHOD.get() == sm.REQUESTS:
+            raise ValueError(f"REQUESTS固定の検索失敗: {e}") from e
         _search_api_fail_streak += 1
         print(f"[SEARCH_API][ERROR] streak={_search_api_fail_streak} {e}", flush=True)
         if _search_api_fail_streak >= SEARCH_API_FALLBACK_AFTER:
@@ -866,9 +872,10 @@ def try_return_to_search_api(url, job_id):
 
 
 def fetch_page_json(page, url, conn, job_id):
-    if use_search_api():
+    method = sm.SEARCH_METHOD.get()
+    if method == sm.REQUESTS or (method == sm.CURRENT and use_search_api()):
         return fetch_page_json_api(url, job_id)
-    if SEARCH_FETCH_MODE == "api" and _search_api_probe_due():
+    if method == sm.CURRENT and SEARCH_FETCH_MODE == "api" and _search_api_probe_due():
         json_data = try_return_to_search_api(url, job_id)
         if json_data is not None:
             return json_data
@@ -878,6 +885,7 @@ def fetch_page_json(page, url, conn, job_id):
         raise RuntimeError("BROWSER_BROKEN: ブラウザ未起動（api 方式からブラウザ方式へ切り替え）")
 
     # 受信完了（成功・失敗とも）したリクエストを記録し、完了を確認してから resp.json() を呼ぶ
+    sm.note(sm.PLAYWRIGHT)
     finished_requests = set()
     def on_request_done(request):  # page.on は組み込みメソッド(set.add)を受け付けない
         finished_requests.add(request)
@@ -907,6 +915,9 @@ def _fetch_page_json_attempts(page, url, finished_requests, job_id=None):
                 # ↓をwithの中にいれる
                 resp = resp_info.value
 
+                if resp.status in sm.BLOCK_CODES:
+                    sm.observe(resp.status, url, resp.headers)
+                    raise PermissionError(f"Mercari API status={resp.status}")
                 if resp.status != 200:
                     raise RuntimeError(f"Mercari API status={resp.status}")
                                 
@@ -925,6 +936,8 @@ def _fetch_page_json_attempts(page, url, finished_requests, job_id=None):
                 print(f"D: after body {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
                 return json_data
  
+        except PermissionError:
+            raise
         except Exception as e:
             print(f"D: exception {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {type(e)} {e}")
             if attempt == 1:
@@ -986,6 +999,17 @@ def search_has_next_page(json_data) -> bool:
     return token != ""
 
 
+def validate_sold_page(data, vendor):
+    # ページ全体を先に検証。途中で不整合が見つかっても先頭の出品を取り消さない。
+    expected = "ITEM_TYPE_BEYOND" if vendor == "メルカリshops" else "ITEM_TYPE_MERCARI"
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("売り切れ検索の応答不正")
+    for item in data["items"]:
+        if (not item.get("id") or item.get("status") not in ("STATUS_SOLD_OUT", "STATUS_TRADING")
+                or item.get("itemType", expected) != expected):
+            raise ValueError("売り切れ検索に対象外の商品があります")
+
+
 def run_fetch_sold_ebay(page, start_page, payload: dict, job_id: int) -> Tuple[int, int]:
 
     preset_name = payload["preset"]
@@ -1036,6 +1060,7 @@ def run_fetch_sold_ebay(page, start_page, payload: dict, job_id: int) -> Tuple[i
             is_last_page = False
             try:
                 json_data = fetch_page_json(page, target_url, conn, job_id)
+                validate_sold_page(json_data, vendor_name)
                 items = extract_items_from_json(json_data)
                 print(f"[PAGE {page_idx+1}] scraped={len(items)}", flush=True)
                 fetched_pages += 1
@@ -1070,12 +1095,9 @@ def run_fetch_sold_ebay(page, start_page, payload: dict, job_id: int) -> Tuple[i
                 if rows:
                     upsert_vendor_items(conn, rows, now_jst())
 
-            except RuntimeError as e:
-                if "FETCH_TIMEOUT" in str(e) or "BROWSER_BROKEN" in str(e):
-                    raise
-                print(f"[WARN] page error page={page_idx+1}: {e}", flush=True)
-            except Exception as e:
-                print(f"[WARN] page error page={page_idx+1}: {e}", flush=True)
+            except Exception:
+                # エラーのページを飛ばして成功扱いにしない。
+                raise
 
             # ★ 3. ここでの conn.close() は削除（finallyブロックは外側に移動）
 
@@ -1768,8 +1790,9 @@ def ys_get(url: str, *, invoice=False) -> requests.Response:
                 datetime.fromtimestamp(last, timezone(timedelta(hours=9))).date() == ys.jst_today()):
             raise requests.RequestException("YSインボイス確認停止中")
     try:
-        r = requests.get(url, headers={"User-Agent": yahoo.USER_AGENT}, timeout=30,
+        r = web_transport.get(url, headers={"User-Agent": yahoo.USER_AGENT}, timeout=30,
                          allow_redirects=not invoice)
+        sm.observe(r.status_code, url, r.headers)
         if invoice:
             ys.record_access_pause(pause, r, remaining_489=(r.status_code == 489))
             if r.status_code == 489:
@@ -2571,13 +2594,13 @@ class YsIncomplete(Exception):
 YS_JOB_TIMEOUT_SEC = 30 * 60
 
 
-def ys_part_process(sender, payload, job_id):
+def ys_part_process(sender, payload, job_id, method=sm.REQUESTS):
     # watchdog用の状態ファイルはジョブを取得した常駐workerが管理する。
     global MANUAL_MODE
     MANUAL_MODE = True
     with sender:
         try:
-            pages, items = run_fetch_active_yahoo_shopping(payload, job_id)
+            pages, items = run_selected("fetch_active_ebay", payload, None, 0, job_id, method)
             sender.send((pages, items, None, None))
         except YsSplitRequired as exc:
             lo, hi, total, pages = exc.args
@@ -2590,11 +2613,11 @@ def ys_part_process(sender, payload, job_id):
             sender.send((None, None, None, traceback.format_exc()[-4000:]))
 
 
-def ys_run_with_timeout(payload, job_id):
+def ys_run_with_timeout(payload, job_id, method=sm.REQUESTS):
     """Web取得やDBが応答しない場合も、担当workerが子を停止して結果を確定する。"""
     ctx = multiprocessing.get_context("spawn")
     receiver, sender = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=ys_part_process, args=(sender, payload, job_id), daemon=True)
+    process = ctx.Process(target=ys_part_process, args=(sender, payload, job_id, method), daemon=True)
     deadline = time.monotonic() + YS_JOB_TIMEOUT_SEC
     with receiver, sender:
         write_status(job_id, 1)
@@ -2647,6 +2670,45 @@ def ys_finish_job(conn, job_id, locked_at, payload, pages, items, split, error):
 
 
 MERCARI_VENDOR_NAMES = ("メルカリ", "メルカリshops")
+
+
+def run_selected(kind, payload, page, start, job_id, method):
+    vendor = payload["vendor_name"]
+    op = kind.removesuffix("_ebay")
+    if not method or method not in sm.OPTIONS.get((sm.CODES.get(vendor), op), ()):
+        raise ValueError("停止中または未対応の取得は実行できません")
+    if method == sm.PLAYWRIGHT and page is None:
+        # 手動ジョブ・YS子プロセス。常駐側は既存のPlaywrightを再利用。
+        with sync_playwright() as pw:
+            browser = launch_browser(pw)
+            try:
+                return run_selected(kind, payload, browser.new_page(), start, job_id, method)
+            finally:
+                browser.close()
+    token = sm.SEARCH_METHOD.set(method)
+    try:
+        transport = method == sm.PLAYWRIGHT and vendor not in MERCARI_VENDOR_NAMES
+        with sm.attempt(vendor, op, method), web_transport.browser_transport(page) if transport else nullcontext():
+            if vendor not in MERCARI_VENDOR_NAMES:
+                sm.note()
+            return dispatch_job(kind, payload, page, start, job_id)
+    finally:
+        sm.SEARCH_METHOD.reset(token)
+
+
+def selected_method(conn, kind, payload, job_id):
+    op = kind.removesuffix("_ebay")
+    method = sm.search_modes(conn, op).get(payload["vendor_name"])
+    if payload["vendor_name"] in MERCARI_VENDOR_NAMES and os.path.exists(SEARCH_API_BLOCKED_FILE):
+        method = sm.STOP
+    if method is None:
+        raise ValueError(f"未対応: {op} {payload['vendor_name']}")
+    if method == sm.STOP:
+        # 取得後に停止された待機ジョブ。成功・失敗に混ぜず次サイクルから再投入。
+        conn.cursor().execute("""UPDATE trx.scrape_job SET status='stopped',finished_at=SYSDATETIME(),
+            error_message=N'取得設定または障害による停止' WHERE job_id=? AND status='running'""", job_id)
+    conn.commit()
+    return method
 
 
 def dispatch_job(job_kind: str, payload: dict, page, start_page, job_id: int) -> Tuple[int, int]:
@@ -2751,7 +2813,11 @@ def run_manual_job(job_id: int) -> int:
         job_kind, job_payload, current_page = picked
         print(f"[MANUAL JOB START] id={job_id} kind={job_kind} worker={worker}", flush=True)
         try:
-            fetched_pages, fetched_items = dispatch_job(job_kind, json.loads(job_payload), None, current_page, job_id)
+            payload = json.loads(job_payload)
+            method = selected_method(conn, job_kind, payload, job_id)
+            if not method:
+                return 2
+            fetched_pages, fetched_items = run_selected(job_kind, payload, None, current_page, job_id, method)
         except Exception:
             err = traceback.format_exc()
             print(err, flush=True)
@@ -2783,25 +2849,28 @@ def main():
         browser_job_count = 0
         page_job_count = 0
         last_blocked_log = 0.0
+        next_block_check = 0.0
 
         while True:
-            # api 方式でアクセス制限の可能性（401・403・429）を受けた後は、停止が解除されるまでジョブを取らない。
+            # 検索APIの共有停止中はM/MSの検索を止め、他の仕入先は処理する。
             # 解除は、全台で1ワーカーだけが間隔を空けて検索APIを1回試し、200 だったとき（または手動。
             # apps/adapters/search_api_block.py。2026-11-22 は全8台が約2.5時間、人が消すまで止まっていた）
-            if os.path.exists(SEARCH_API_BLOCKED_FILE):
+            if time.monotonic() >= next_block_check and os.path.exists(SEARCH_API_BLOCKED_FILE):
+                next_block_check = time.monotonic() + 60
                 if time.time() - last_blocked_log >= 600:
-                    print(f"[SEARCH_API][BLOCKED] {SEARCH_API_BLOCKED_FILE} があるためジョブを取らずに待機", flush=True)
+                    print(f"[SEARCH_API][BLOCKED] {SEARCH_API_BLOCKED_FILE} があるためM/MS検索を停止", flush=True)
                     last_blocked_log = time.time()
                 try:
                     if search_api_block.on_blocked_wait(SEARCH_API_BLOCKED_FILE, _probe_search_api) == "removed":
                         continue
                 except Exception as e:
                     print(f"[SEARCH_API][BLOCKED] 自動復旧の確認に失敗（1分後に再試行）: {type(e).__name__}: {e}", flush=True)
-                time.sleep(60)
-                continue
+                # 制限中は該当の検索を保留し、他仕入先の処理は継続する。
 
             conn = get_sql_server_connection()
             conn.autocommit = False
+            from apps.inventory import source_recovery
+            source_recovery.poll(conn, p)
             cur = None
             try:
                 cur = conn.cursor()
@@ -2834,7 +2903,14 @@ def main():
 
                 try:
                     payload = json.loads(job_payload)
-                except (ValueError, TypeError):
+                    method = selected_method(conn, job_kind, payload, job_id)
+                    if not method:
+                        remove_status_file()
+                        if os.environ.get("ONESHOT") == "1":
+                            return
+                        continue
+                except Exception:
+                    conn.rollback()
                     with conn.cursor() as invalid:
                         invalid.execute(SQL_MARK_ERROR, now_jst(), traceback.format_exc()[-4000:], job_id)
                     conn.commit()
@@ -2843,7 +2919,7 @@ def main():
                 if (job_kind == "fetch_active_ebay" and payload.get("vendor_name") == YS_VENDOR_NAME
                         and payload.get("ys_distributed") == 1):
                     try:
-                        result = ys_run_with_timeout(payload, job_id)
+                        result = ys_run_with_timeout(payload, job_id, method)
                     except Exception:
                         result = (None, None, None, traceback.format_exc()[-4000:])
                     ys_finish_job(conn, job_id, locked_at, payload, *result)
@@ -2856,7 +2932,10 @@ def main():
                 try:
                     start_page = current_page
 
-                    fetched_pages, fetched_items = dispatch_job(job_kind, payload, page, start_page, job_id)
+                    if method == sm.PLAYWRIGHT and page is None:
+                        browser = launch_browser(p)
+                        page = open_search_page(browser)
+                    fetched_pages, fetched_items = run_selected(job_kind, payload, page, start_page, job_id, method)
 
                     cur2 = conn.cursor()
                     now = now_jst()
@@ -2895,7 +2974,10 @@ def main():
                         remove_status_file()
                         continue
 
-                    raise
+                    with conn.cursor() as failed:
+                        failed.execute(SQL_MARK_ERROR, now_jst(), traceback.format_exc()[-4000:], job_id)
+                    conn.commit()
+                    remove_status_file()
 
                 except Exception:
                     err = traceback.format_exc()
