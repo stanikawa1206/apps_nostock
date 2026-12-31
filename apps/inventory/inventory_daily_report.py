@@ -21,6 +21,7 @@ inventory_daily_report.py
 実行: python -m apps.inventory.inventory_daily_report [--date YYYY-MM-DD] [--sample]
 """
 
+from collections import Counter
 import argparse
 import html
 import json
@@ -36,7 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from apps.common.utils import get_sql_server_connection, send_mail
-from apps.inventory import daily_ops
+from apps.inventory import daily_ops, rakuma_report
 from apps.inventory.inventory_loop import LOG_PATH as LOOP_LOG_PATH
 from apps.inventory.inventory_loop import read_status
 
@@ -315,6 +316,16 @@ def render(report, sample: bool):
     else:
         add_table(["状態"], [[line] for line in daily_ops.summary_lines(ops)])
 
+    lane = report.get("lane") or {}
+    if lane.get("zero"):
+        section("ラクマの出品残数が0件になりました", "専用巡回の対象はありません。設定・復旧監視は変更していません。")
+    if lane.get("rows"):
+        section(f"ラクマ専用巡回（{report['now']:%m/%d %H:%M} 時点）", lane["note"])
+        add_table(["項目", "内容"], lane["rows"])
+    if lane.get("split"):
+        section("通常在庫管理（M・MS・Y・YS）",
+                "専用運用前の工程時間・速度にはラクマを含みます。未解決の重大問題は全仕入先を監視します。")
+
     # 1. 完全在庫チェックの完了回数・3. 平均所要時間
     section(
         f"1. {t:%m/%d} の完全在庫チェック",
@@ -424,10 +435,17 @@ def render(report, sample: bool):
     title = f"在庫管理 日次実績 {t:%Y/%m/%d}（{'月火水木金土日'[t.weekday()]}）"
     # 2026-12-18: 件名の先頭で調査の要否（【要調査 N件】【平常】【集計不可】）が分かるようにする
     title = daily_ops.subject_tag(ops) + title
+    if lane.get("zero"):
+        title = "【ラクマ出品残数0件】" + title
+    elif lane.get("progress"):
+        watch = "・403経過観察" if lane.get("watch") else ""
+        title = title.replace("在庫管理 日次実績", f"ラクマ専用 {lane['progress']}{watch}｜在庫管理 日次実績")
     if sample:
         title = "【サンプル】" + title
     footer = ("集計元: logs/inventory_loop.log・logs/inventory_loop_status.json・trx.scrape_job・trx.listings・"
               "trx.inventory_ops_stats・trx.inventory_ops_issue・logs/ops_alerts_state.json")
+    if lane.get("rows"):
+        footer += "・trx.vendor_item・mst.control・trx.fetch_health・logs/inventory_monitor.log"
     if sample:
         footer += "\nこのメールは確認用のサンプルです（定時送信の記録には含めていません）。"
     body_html = (
@@ -443,15 +461,15 @@ def render(report, sample: bool):
 # ======================
 # DB・ファイル
 # ======================
-def fetch_publish_windows(conn, start: date, end: date):
+def fetch_publish_windows(conn, start: date, end: date, split=False):
     """{date: (最初の出品時刻, 最後の出品時刻, 件数)}（start 以上 end 未満の日）"""
     with conn.cursor() as cur:
-        cur.execute(SQL_PUBLISH_WINDOWS, datetime.combine(start, datetime.min.time()),
+        cur.execute(SQL_PUBLISH_WINDOWS.replace("GROUP BY", "AND vendor_name<>N'ラクマ' GROUP BY") if split else SQL_PUBLISH_WINDOWS, datetime.combine(start, datetime.min.time()),
                     datetime.combine(end, datetime.min.time()))
         return {(d if isinstance(d, date) else date.fromisoformat(str(d))): (s, e, n) for d, s, e, n in cur.fetchall()}
 
 
-def fetch_progress(conn, status, open_phase):
+def fetch_progress(conn, status, open_phase, split=False):
     """実行中の工程の (処理済み件数, 総件数)。わからなければ None。"""
     if not status or status.get("state") != "running" or not status.get("phase_started_at"):
         return None
@@ -459,7 +477,7 @@ def fetch_progress(conn, status, open_phase):
     kind = PHASE_JOB_KIND.get(phase)
     if kind:
         with conn.cursor() as cur:
-            cur.execute(SQL_PHASE_JOB_PROGRESS, kind, datetime.fromisoformat(status["phase_started_at"]))
+            cur.execute(SQL_PHASE_JOB_PROGRESS + (" AND JSON_VALUE(job_payload, '$.vendor_name')<>N'ラクマ'" if split else ""), kind, datetime.fromisoformat(status["phase_started_at"]))
             total, done = cur.fetchone()
         return (done or 0, total) if total else None
     if phase == "完全 check_remaining" and open_phase and open_phase.phase == phase and open_phase.initial \
@@ -483,10 +501,14 @@ def load_sent():
     return json.loads(STATE_PATH.read_text(encoding="utf-8")).get("sent", {})
 
 
-def save_sent(target: date, at: datetime):
+def save_sent(target: date, at: datetime, live=None):
     sent = load_sent()
     sent[target.isoformat()] = at.isoformat(timespec="seconds")
-    STATE_PATH.write_text(json.dumps({"sent": sent}, ensure_ascii=False, indent=2), encoding="utf-8")
+    state = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
+    state["sent"] = sent
+    if live is not None:
+        state["rakuma_listed"] = live > 0
+    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 # ======================
@@ -511,14 +533,32 @@ def main(argv=None) -> int:
 
     conn = get_sql_server_connection()
     try:
-        windows = fetch_publish_windows(conn, target - timedelta(days=COMPARE_DAYS), target + timedelta(days=1))
-        progress = fetch_progress(conn, status, open_phase)
+        prior = json.loads(STATE_PATH.read_text(encoding="utf-8")).get("rakuma_listed") if STATE_PATH.exists() else None
+        try:
+            lane = rakuma_report.snapshot(conn, PROJECT_ROOT, now, status, cycles, prior)
+        except Exception as exc:
+            conn.rollback()
+            log(f"巡回集計失敗: {exc}")
+            lane = {"split": False, "missing": ["巡回状況（未分離）"], "alerts": []}
+        windows = fetch_publish_windows(conn, target - timedelta(days=COMPARE_DAYS), target + timedelta(days=1), lane["split"])
+        progress = fetch_progress(conn, status, open_phase, lane["split"])
         # 追加の実績（2026-11-19）。取れなくても既存の内容は送る（その部分は「集計不可」と表示）
         ops, ops_error = None, None
         try:
             if not args.sample:
                 daily_ops.save_job_day(conn, target)
-            ops = daily_ops.fetch_ops(conn, target, COMPARE_DAYS, PROJECT_ROOT, now)
+            ops = daily_ops.fetch_ops(conn, target, COMPARE_DAYS, PROJECT_ROOT, now, split=lane["split"])
+            ops.update(alerts=lane["alerts"], missing=lane["missing"])
+            if lane.get("rows"):
+                for kind in ("在庫チェック", "検索ジョブ", "価格更新", "出品終了"):
+                    counts = ops["rstats"].get(kind)
+                    if counts:
+                        totals = Counter()
+                        for result, n in counts:
+                            totals[result] += n
+                        lane["rows"].append([f"{target:%m/%d} {kind}（延べ）",
+                                             "　".join(f"{k} {n:,}" for k,n in totals.items())])
+
         except Exception as e:
             conn.rollback()
             ops_error = f"{type(e).__name__}: {e}"[:200]
@@ -527,6 +567,7 @@ def main(argv=None) -> int:
         conn.close()
 
     report = build_report(target, phases, cycles, open_phase, log_days_of(lines), windows, status, progress, now)
+    report["lane"] = lane
     report["ops"], report["ops_error"] = ops, ops_error
     subject, body_text, body_html = render(report, args.sample)
 
@@ -535,7 +576,7 @@ def main(argv=None) -> int:
         log(f"{subject} の送信に失敗しました")
         return 1
     if not args.sample:
-        save_sent(target, now)
+        save_sent(target, now, lane.get("live"))
     log(f"{subject} を送信しました")
     return 0
 

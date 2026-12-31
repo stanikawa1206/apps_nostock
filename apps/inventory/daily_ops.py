@@ -148,18 +148,19 @@ def save_job_day(conn, day: date) -> None:
     conn.commit()
 
 
-def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) -> dict:
+def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime, *, split=False) -> dict:
     start = target - timedelta(days=compare_days)
     cur = conn.cursor()
     first = cur.execute(SQL_STATS_FIRST).fetchone()[0]
     rows = cur.execute(SQL_STATS_DAYS, _dt(start), _dt(target + timedelta(days=1))).fetchall()
     issues = [dict(zip([c[0] for c in cur.description], r)) for r in cur.execute(SQL_OPEN_ISSUES).fetchall()]
-    price_pending = cur.execute(SQL_PRICE_PENDING).fetchone()[0]
-    ends = cur.execute(SQL_NORMAL_ENDS, _dt(start), _dt(target + timedelta(days=1))).fetchall()
+    exclude = " AND vendor_name<>N'ラクマ'" if split else ""
+    price_pending = cur.execute(SQL_PRICE_PENDING + exclude).fetchone()[0]
+    ends = cur.execute(SQL_NORMAL_ENDS.replace("GROUP BY", exclude+" GROUP BY"), _dt(start), _dt(target + timedelta(days=1))).fetchall()
     conn.commit()
     # 2026-12-18: 要確認欄の内訳。取れなくても他の実績は出す（None = 欠測と表示）
     try:
-        detail = cur.execute(SQL_PRICE_END_DETAIL, _dt(target), _dt(target + timedelta(days=1))).fetchall()
+        detail = cur.execute(SQL_PRICE_END_DETAIL.replace("WHERE l.deleted_at", "WHERE l.vendor_name<>N'ラクマ' AND l.deleted_at") if split else SQL_PRICE_END_DETAIL, _dt(target), _dt(target + timedelta(days=1))).fetchall()
         price_end_detail = [(vn, acc, int(n or 0), int(rep or 0)) for vn, acc, n, rep in detail]
         conn.commit()
     except Exception as e:
@@ -171,8 +172,13 @@ def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) 
 
     # stats[day][kind] = list of rows
     stats = defaultdict(lambda: defaultdict(list))
+    rstats = defaultdict(list)
     for d, kind, vn, result, cause, items, attempts, retried in rows:
         d = d if isinstance(d, date) else date.fromisoformat(str(d))
+        if split and vn == "ラクマ":
+            if d == target:
+                rstats[kind].append((result, items or 0))
+            continue
         stats[d][kind].append({"vendor": vn, "result": result, "cause": cause, "items": items or 0,
                                "attempts": attempts or 0, "retried": retried or 0})
 
@@ -191,7 +197,10 @@ def fetch_ops(conn, target: date, compare_days: int, root: Path, now: datetime) 
     heartbeat = (datetime.fromisoformat(json.loads(hb_path.read_text(encoding="utf-8"))["at"])
                  if hb_path.exists() else None)
     days = [target - timedelta(days=i) for i in range(compare_days, -1, -1)]
-    return {"target": target, "days": days,
+    if split and outages.get("vendor:ラクマ", {}).get("rakuma403"):
+        outages.pop("vendor:ラクマ")
+    return {"target": target, "days": days, "rstats": rstats,
+            "vendors": [v for v in VENDORS if not split or v != "ラクマ"],
             "stats": stats, "covered": covered, "issues": issues, "price_pending": price_pending,
             "normal_ends": normal_ends, "outages": outages, "heartbeat": heartbeat, "now": now,
             "price_end_detail": price_end_detail, "price_end_detail_error": price_end_detail_error,
@@ -250,6 +259,8 @@ def ok_fail(day_rows, success="成功", fail="失敗"):
 
 
 def _rate(a, b):
+    if b and a < b and a / b >= .9995:
+        return f"{a / b:.2%}" if a / b < .99995 else "99.99%超"
     return f"{a / b:.1%}" if b else "-"
 
 
@@ -268,7 +279,7 @@ def week_values(ops, fn):
 def summary_lines(ops) -> list:
     """メールの最初に出す全体の状態（重大な未解決問題を先に）。"""
     t, now = ops["target"], ops["now"]
-    lines = []
+    lines = list(ops.get("alerts", []))
     end_items = {(i["vendor_name"], i["vendor_item_id"]) for i in ops["issues"]
                  if i["issue_kind"] in ("出品終了失敗", "仕入不可出品中")}
     long_end = {(i["vendor_name"], i["vendor_item_id"]) for i in ops["issues"]
@@ -285,7 +296,7 @@ def summary_lines(ops) -> list:
                      else "【要確認】監視（inventory_monitor）の実行記録がありません")
     if ops["covered"](t):
         cur = check_by_vendor(ops["stats"][t]["在庫チェック"])
-        for v in VENDORS:
+        for v in ops.get("vendors", VENDORS):
             c = cur[v]
             und = c["results"]["判定不可"] + c["results"]["例外"]
             if c["items"] and und / c["items"] >= 0.02:
@@ -407,7 +418,7 @@ def missing_parts(ops) -> list:
         キーが無い（この機能より前に作った ops）は欠測にしない
       - 対象日の在庫チェック・価格更新の実績が集計不可（covered でない）: 価格更新の失敗の原因・同じ失敗の継続を判定できない
     """
-    out = []
+    out = list(ops.get("missing", []))
     if "price_end_detail" in ops and ops["price_end_detail"] is None:
         err = ops.get("price_end_detail_error")
         out.append("価格更新失敗による終了のアカウント別内訳・同じ商品の繰り返し（取得失敗"
@@ -476,7 +487,7 @@ def sections(ops) -> list:
         prv = check_by_vendor(ops["stats"][prev]["在庫チェック"]) if covered_p else None
         rows = []
         tot = defaultdict(int)
-        for v in VENDORS:
+        for v in ops.get("vendors", VENDORS):
             c = cur[v]
             und = c["results"]["判定不可"] + c["results"]["例外"]
             avg = _avg(week_values(ops, lambda d, v=v: check_by_vendor(ops["stats"][d]["在庫チェック"])[v]["items"]))
@@ -504,7 +515,7 @@ def sections(ops) -> list:
                     "retry回復 = retry のあと判定できた件数、retry未解決 = retry しても判定不可・例外だった件数。",
                     ["仕入先", "件数", "販売中", "売り切れ", "削除", "納期超過・オークション等", "判定不可・例外", "成功率",
                      "retry回復", "retry未解決", "前日の件数", "7日平均"], rows))
-        causes = [[SHORT[v], cause, f"{n:,}"] for v in VENDORS for cause, n in sorted(cur[v]["causes"].items(), key=lambda x: -x[1])]
+        causes = [[SHORT[v], cause, f"{n:,}"] for v in ops.get("vendors", VENDORS) for cause, n in sorted(cur[v]["causes"].items(), key=lambda x: -x[1])]
         if causes:
             out.append(("判定不可・例外の原因", None, ["仕入先", "原因", "件数"], causes))
     else:
@@ -536,7 +547,7 @@ def sections(ops) -> list:
         cur = job_by_vendor(job_rows(t))
         rows = []
         tot = defaultdict(int)
-        for v in VENDORS:
+        for v in ops.get("vendors", VENDORS):
             o = cur[v]
             for k in (*JOB_RESULTS, JOB_SPLIT, "jobs"):
                 tot[k] += o[k]
