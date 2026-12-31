@@ -9,7 +9,7 @@ class ShortlistTests(unittest.TestCase):
     def setUp(self):
         self.params = ("谷川②", "谷川②", 1, "mouse", "hold", 7, 50, "mouse")
         self.key = (*self.params[:4], False)
-        self.keys = '[{"src":"shop","sku":"id"}]'
+        self.keys = '{"policy":{},"items":[{"src":"shop","sku":"id"}]}'
         self.cols = ["vendor_item_id", "ys_left_count", "other_left_count"]
         self.cur = MagicMock()
         self.cur.description = [(col,) for col in self.cols]
@@ -68,3 +68,51 @@ class ShortlistTests(unittest.TestCase):
             self.assertEqual(sql.count("UPDATE x\n"), 1)
             self.assertIn("c.ord > r.ord", sql)
             self.assertEqual(sql.count("?"), 8)
+
+    def test_ys_uses_complete_validation_in_both_classes(self):
+        for cls in (0, 1):
+            params = (*self.params[:2], cls, *self.params[3:])
+            keys = self.keys.replace("shop", "Yahoo!ショッピング")
+            pe._shortlists[(*params[:4], False)] = (110, False, keys)
+            with patch.object(pe, "_inline_candidate_sql", return_value="SET NOCOUNT ON; FROM trx.vendor_item v") as inline:
+                self.assertEqual(pe._take_ranked(self.cur, False, params)[3], "short")
+                inline.assert_called_once_with(self.cur, exclude_ys=False)
+                self.assertEqual(self.cur.execute.call_args.args[1], (keys, *params))
+        pe._paused_candidate_sql.assert_not_called()
+
+    def test_pause_transition_drops_old_keys(self):
+        pe._take_ranked(self.cur, True, self.params)
+        self.assertNotIn(self.key, pe._shortlists)
+        self.assertEqual(pe._take_ranked(self.cur, False, self.params)[3], "full")
+
+    def test_policy_and_weights_checked_before_claim(self):
+        sql = pe.TAKE_ONE_SQL
+        self.assertLess(sql.index("@policy<>@expected"), sql.index("INSERT INTO @cand"))
+        self.assertIn("@next_group<>(SELECT TOP(1) cg FROM @weights", sql)
+        self.assertIn("@r_blocked AS blocked", sql)
+        self.assertIn("ORDER BY (done+0.5)/wt,cg", sql)
+        self.assertIn("JSON_QUERY(@policy) AS policy", sql)
+        self.assertNotIn("r.is_collectibles=1", sql)
+        self.assertEqual(pe.YS_PROBE_SQL.count("?"), 5)
+        self.assertEqual(sql.count("?"), 8)
+
+    def test_normal_listings_store_keys_only_after_commit(self):
+        conn = MagicMock()
+        key = (*self.params[:2], 0, "mouse", False)
+        def before_commit():
+            self.assertNotIn(key, pe._shortlists)
+        conn.commit.side_effect = before_commit
+        result = dict(next_keys=self.keys, lane_active=True, vendor_item_id="id",
+                      cand_count=2, rakuma_paused_count=0)
+        with patch.object(pe, "ys_publish_paused", return_value=False), patch.object(
+                pe, "_take_ranked", return_value=(result, key, 120, "full")):
+            pe.take_one_vendor_item(conn, "谷川②", "mouse", "谷川②", False)
+        conn.commit.assert_called_once()
+        self.assertEqual(pe._shortlists[key], (120, True, self.keys))
+
+    def test_unknown_ys_definition_reverts_to_full(self):
+        batch = self.keys.replace("shop", "Yahoo!ショッピング")
+        pe._shortlists[self.key] = (110, True, batch)
+        self.cur.fetchone.return_value = ("other definition", None)
+        self.assertEqual(pe._take_ranked(self.cur, False, self.params)[3], "full")
+        pe._take_with_pause.assert_called_once()
