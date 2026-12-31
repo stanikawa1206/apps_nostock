@@ -177,23 +177,12 @@ SOLD_MAX_PAGES = 2
 # api    : entities:search を直接呼ぶ（apps.adapters.mercari_search_api）。ブラウザは起動しない
 # .env は初期ブラウザ起動と単体呼び出し用。ジョブは mst.control で決定。
 SEARCH_FETCH_MODE = os.environ.get("SEARCH_FETCH_MODE", "browser").strip().lower()
-# api 方式で 401・403・429 を受けたら置く。このファイルがある間、このホストのワーカーはジョブを取らない
-# （アクセス制限の可能性があるため、方式を問わずメルカリへのアクセスを止める）。人が確認して消すまで残る。
+# 検索APIの共有制限は既存の復旧監視で確認する。方式自体は変更しない。
 SEARCH_API_BLOCKED_FILE = os.path.join(BASE_DIR, "search_api_blocked.txt")
-# api 方式の失敗（通信エラー・5xx・400・応答の形の違いなど）が1ワーカーで SEARCH_API_FALLBACK_AFTER 回
-# 続いたら置く。このファイルがある間、このホストのワーカーは従来のブラウザ方式で取得する。
-SEARCH_API_FALLBACK_FILE = os.path.join(BASE_DIR, "search_api_fallback.txt")
-SEARCH_API_FALLBACK_AFTER = 5
-_search_api_fail_streak = 0
-# ブラウザ方式に戻っている間も、ファイルの更新時刻から SEARCH_API_PROBE_INTERVAL_SEC 経つごとに
-# 1ページだけ api 方式で取得を試し、成功したらファイルを消して api 方式に戻す
-# （2026-11-07 mouse は約8分の DNS 障害で戻り、人が消すまで2日間ブラウザ方式のままだった）。
-# 試す前にファイルへ1行追記して更新時刻を進めるので、同じホストの他のワーカーは次の間隔まで試さない。
-SEARCH_API_PROBE_INTERVAL_SEC = 1800
 
 
 def use_search_api() -> bool:
-    return SEARCH_FETCH_MODE == "api" and not os.path.exists(SEARCH_API_FALLBACK_FILE)
+    return SEARCH_FETCH_MODE == "api"
 
 
 def _write_flag_file(path, reason):
@@ -790,7 +779,6 @@ def fetch_page_json_api(url, job_id):
     これはブラウザ方式の取得失敗と同じ扱いで、ジョブは pending へ戻り（release_job）、
     そのページの結果を「0件」「売り切れなし」として使うことはない。
     """
-    global _search_api_fail_streak
     from apps.adapters.mercari_search_api import fetch_search_json, SearchApiBlocked, SearchApiError
 
     begin_browser_wait(job_id)  # 呼び出しが戻らない場合の watchdog の記録用（api 方式ではブラウザは無い）
@@ -810,18 +798,10 @@ def fetch_page_json_api(url, job_id):
             print(f"[SEARCH_API][BLOCKED] 停止の記録に失敗（待機中に記録し直す）: {db_e}", flush=True)
         raise RuntimeError(f"FETCH_TIMEOUT: SEARCH_API_BLOCKED {e}")
     except SearchApiError as e:
-        if sm.SEARCH_METHOD.get() == sm.REQUESTS:
-            raise ValueError(f"REQUESTS固定の検索失敗: {e}") from e
-        _search_api_fail_streak += 1
-        print(f"[SEARCH_API][ERROR] streak={_search_api_fail_streak} {e}", flush=True)
-        if _search_api_fail_streak >= SEARCH_API_FALLBACK_AFTER:
-            _write_flag_file(SEARCH_API_FALLBACK_FILE, f"job={job_id} 連続{_search_api_fail_streak}回失敗 {e}")
-            print(f"[SEARCH_API][FALLBACK] {SEARCH_API_FALLBACK_FILE} を置き、ブラウザ方式に戻す", flush=True)
         raise RuntimeError(f"FETCH_TIMEOUT: SEARCH_API_ERROR {e}")
     finally:
         end_browser_wait()
 
-    _search_api_fail_streak = 0
     return json_data
 
 
@@ -836,55 +816,14 @@ def _probe_search_api() -> bool:
         return False
 
 
-def _search_api_probe_due() -> bool:
-    try:
-        return time.time() - os.path.getmtime(SEARCH_API_FALLBACK_FILE) >= SEARCH_API_PROBE_INTERVAL_SEC
-    except FileNotFoundError:
-        return False
-
-
-def try_return_to_search_api(url, job_id):
-    """
-    ブラウザ方式に戻っているホストで、api 方式の1ページ取得を試す。
-    成功したら search_api_fallback.txt を消して取得結果を返す（以後このホストは api 方式）。
-    失敗したら None を返し、呼び出し元はそのままブラウザ方式で取得する。
-    401・403・429 は fetch_page_json_api と同じく search_api_blocked.txt を置いて例外を送出する。
-    """
-    _write_flag_file(SEARCH_API_FALLBACK_FILE, f"job={job_id} api方式への復帰を確認")
-    try:
-        json_data = fetch_page_json_api(url, job_id)
-    except RuntimeError as e:
-        if "SEARCH_API_BLOCKED" in str(e):
-            raise
-        print(f"[SEARCH_API][RETURN_NG] api方式はまだ使えないためブラウザ方式を続ける: {e}", flush=True)
-        return None
-    try:
-        os.remove(SEARCH_API_FALLBACK_FILE)
-    except FileNotFoundError:
-        pass  # 同じ時刻に復帰を確認した他のワーカーが先に消した
-    except OSError as e:
-        # mouse では他プロセスが開いているファイルの削除が WinError 32 になる（worker_status で実績あり）。
-        # 取得結果は使い、ファイルは次の確認時刻に消し直す
-        print(f"[SEARCH_API][RETURN] {SEARCH_API_FALLBACK_FILE} を消せない（次回の確認で再試行）: {e}", flush=True)
-        return json_data
-    print(f"[SEARCH_API][RETURN] api方式で取得できたため {SEARCH_API_FALLBACK_FILE} を消し、api方式に戻す", flush=True)
-    return json_data
-
-
 def fetch_page_json(page, url, conn, job_id):
     method = sm.SEARCH_METHOD.get()
-    # 常駐ワーカーはジョブ取得時のSQL設定を優先。従来の単体呼び出しだけ.envを参照。
-    auto = method == sm.AUTO or (method is None and SEARCH_FETCH_MODE == "api")
-    if method == sm.REQUESTS or (auto and not os.path.exists(SEARCH_API_FALLBACK_FILE)):
+    if method == sm.REQUESTS or (method is None and use_search_api()):
         return fetch_page_json_api(url, job_id)
-    if auto and _search_api_probe_due():
-        json_data = try_return_to_search_api(url, job_id)
-        if json_data is not None:
-            return json_data
+    if method not in (None, sm.PLAYWRIGHT):
+        raise ValueError("非対応の取得方式")
     if page is None:
-        # api 方式で動いていたワーカーが、途中でブラウザ方式に戻った（search_api_fallback.txt）。
-        # ブラウザを起動させるため BROWSER_BROKEN として扱う（ジョブは pending へ戻る）
-        raise RuntimeError("BROWSER_BROKEN: ブラウザ未起動（api 方式からブラウザ方式へ切り替え）")
+        raise RuntimeError("BROWSER_BROKEN: ブラウザ未起動")
 
     # 受信完了（成功・失敗とも）したリクエストを記録し、完了を確認してから resp.json() を呼ぶ
     sm.note(sm.PLAYWRIGHT)

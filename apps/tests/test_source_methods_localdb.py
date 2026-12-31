@@ -44,6 +44,37 @@ class LocalTest(unittest.TestCase):
         c.execute("exec mst.set_fetch ?,'running',1,0",k)
         self.assertEqual(sm.search_modes(self.db,sm.ACTIVE)[sm.VENDORS["Y"]],2)
 
+    def test_connection_is_not_a_release_or_a_job(self):
+        k = "fetch.Y.fetch_active"
+        c = self.cur
+        c.execute("exec mst.set_fetch ?,'running',0,1", k)
+        c.execute("exec mst.set_fetch ?,'connect',0,0", k)
+        with patch.object(recovery, "sample_url", return_value="mock"), patch.object(
+                recovery, "verify", return_value=True) as verify:
+            recovery.check_connection(self.db, None)
+            recovery.check_connection(self.db, None)
+            verify.assert_called_once_with(k, 1, "mock", None)
+        row = c.execute("select running,blocked,actual,probe_result from mst.fetch_panel where control_key=?", k).fetchone()
+        self.assertEqual(tuple(row[:3]), (0,0,None))
+        self.assertIn("商品情報を確認", row[3])
+
+    def test_no_connect_when_blocked(self):
+        k = "fetch.Y.fetch_active"
+        self.cur.execute("exec trx.note_fetch ?,N'host',1,N'403',N'test',1", k)
+        with self.assertRaises(pyodbc.Error):
+            self.cur.execute("exec mst.set_fetch ?,'connect',0,0", k)
+
+    def test_monitor_record_not_an_execution(self):
+        recovery.show_rakuma_results(self.db, {"販売中検索": (False, "HTTP 403")})
+        row = self.cur.execute("""select running,actual,last_error,probe_result from mst.fetch_panel
+                              where control_key='fetch.R.fetch_active'""").fetchone()
+        self.assertEqual(tuple(row[:3]), (0, None, "HTTP 403"))
+        self.assertIn("HTTP 403", row[3])
+
+    def test_auto_id_rejected(self):
+        with self.assertRaises(pyodbc.Error):
+            self.cur.execute("exec mst.set_fetch 'fetch.M.fetch_active','method',3,1")
+
     def test_invalid_choice(self):
         with self.assertRaises(pyodbc.Error):
             self.cur.execute("exec mst.set_fetch 'fetch.M.check_remaining','method',1,2")

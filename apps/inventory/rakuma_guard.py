@@ -105,7 +105,12 @@ def _valid_count(html, detail):
                and (r.get("title_jp") or "").strip() and (r.get("price") or 0) > 0)
 
 
+# 監視の実行結果を取得管理にも表示する。確認の頻度・対象・停止解除条件は変更しない。
+probe_results = {}
+
+
 def _probe(ids):
+    probe_results.clear()
     from apps.adapters.rakuma_item_status import RAKUMA_USER_AGENT
     base = "https://fril.jp/s?statuses=5,4,6&carriage=1&order=desc&transaction="
     valid = len(ids) == 2 and len(set(ids)) == 2 and all(re.fullmatch("[a-f0-9]{32}", i) for i in ids)
@@ -116,6 +121,7 @@ def _probe(ids):
     ok = valid
     stopped = False
     for label, url in probes:
+        probe_results[label] = (False, "未確認")
         if stopped:
             log.warning("ラクマ復旧確認 %s 未確認（制限・障害で中止）", label)
             continue
@@ -126,9 +132,11 @@ def _probe(ids):
             code = resp.status_code
             count = _valid_count(resp.text, label.startswith("商品詳細")) if code == 200 else 0
         except Exception as exc:
+            probe_results[label] = (False, type(exc).__name__)
             log.warning("ラクマ復旧確認 %s HTTP=%s 失敗 %s", label, code, type(exc).__name__)
             ok = False
             continue
+        probe_results[label] = (bool(count), f"HTTP {code} 有効商品 {count}件")
         log.info("ラクマ復旧確認 %s HTTP=%s 有効商品=%d %s", label, code, count, "成功" if count else "失敗")
         if not count:
             ok = False

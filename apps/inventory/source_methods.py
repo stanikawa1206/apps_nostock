@@ -5,18 +5,17 @@ import socket
 import time
 import logging
 
-STOP, REQUESTS, PLAYWRIGHT, AUTO, SELENIUM_PW = range(5)
-LABELS = ("STOP", "REQUESTS", "PLAYWRIGHT", "AUTO", "SELENIUM＋PW")
+STOP, REQUESTS, PLAYWRIGHT, SELENIUM_PW = 0, 1, 2, 4
+LABELS = {STOP: "STOP", REQUESTS: "REQUESTS", PLAYWRIGHT: "PLAYWRIGHT", SELENIUM_PW: "SELENIUM＋PW"}
 VENDORS = {"M": "メルカリ", "MS": "メルカリshops", "R": "ラクマ",
            "Y": "ＰａｙＰａｙフリマ", "YS": "Yahoo!ショッピング"}
 CODES = {v: k for k, v in VENDORS.items()}
 ACTIVE, SOLD, STOCK, DETAIL = OPS = ("fetch_active", "fetch_sold", "check_remaining", "heavy_check_detail")
-# 先頭は初期値。検索の自動切替とShops詳細の併用を別の値で管理する。
-_SEARCH = (AUTO, REQUESTS, PLAYWRIGHT, STOP)
+# 先頭は初期値。ID 3 は廃止済み。
 _BOTH = (REQUESTS, PLAYWRIGHT, STOP)
 _MATRIX = {
-    "M": (_SEARCH, _SEARCH, (PLAYWRIGHT, STOP), (PLAYWRIGHT, STOP)),
-    "MS": (_SEARCH, _SEARCH, (SELENIUM_PW, PLAYWRIGHT, STOP), (SELENIUM_PW, PLAYWRIGHT, STOP)),
+    "M": (_BOTH, _BOTH, (PLAYWRIGHT, STOP), (PLAYWRIGHT, STOP)),
+    "MS": (_BOTH, _BOTH, (SELENIUM_PW, PLAYWRIGHT, STOP), (SELENIUM_PW, PLAYWRIGHT, STOP)),
     "R": ((STOP, REQUESTS), (STOP, REQUESTS), (PLAYWRIGHT, STOP), (STOP, REQUESTS)),
     "Y": (_BOTH,) * 4,
     "YS": (_BOTH, (), _BOTH, _BOTH),

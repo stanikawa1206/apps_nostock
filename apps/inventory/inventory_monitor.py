@@ -256,6 +256,16 @@ def main() -> int:
         rakuma_lane.monitor(_logger, MONITOR_STATE_PATH.with_name("rakuma_lane_alert.txt"))
     except Exception:
         _logger.exception("ラクマ専用巡回の監視失敗")
+    # MOUSEには常駐検索ワーカーがいない。元の端末の解除依頼だけを処理する。
+    try:
+        from apps.inventory import source_recovery
+        conn = get_sql_server_connection()
+        try:
+            source_recovery.poll(conn, None, local=True)
+        finally:
+            conn.close()
+    except Exception:
+        _logger.exception("取得管理の復旧確認失敗")
     return 0
 
 

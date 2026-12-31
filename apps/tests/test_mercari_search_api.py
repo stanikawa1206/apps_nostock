@@ -148,74 +148,14 @@ class WorkerSwitchTest(unittest.TestCase):
         self.patches = [
             mock.patch.object(sw, "SEARCH_FETCH_MODE", "api"),
             mock.patch.object(sw, "SEARCH_API_BLOCKED_FILE", os.path.join(self.tmp.name, "search_api_blocked.txt")),
-            mock.patch.object(sw, "SEARCH_API_FALLBACK_FILE", os.path.join(self.tmp.name, "search_api_fallback.txt")),
         ]
         for p in self.patches:
             p.start()
-        sw._search_api_fail_streak = 0
 
     def tearDown(self):
         for p in self.patches:
             p.stop()
         self.tmp.cleanup()
-
-    def _make_old_fallback_file(self, age_sec):
-        with open(sw.SEARCH_API_FALLBACK_FILE, "w", encoding="utf-8") as f:
-            f.write("old\n")
-        t = time.time() - age_sec
-        os.utime(sw.SEARCH_API_FALLBACK_FILE, (t, t))
-
-    def test_fallback_returns_to_api_after_interval(self):
-        self._make_old_fallback_file(sw.SEARCH_API_PROBE_INTERVAL_SEC + 1)
-        page = mock.Mock()
-        with mock.patch("apps.adapters.mercari_search_api.fetch_search_json", return_value={"items": [1]}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            data = sw.fetch_page_json(page, "https://jp.mercari.com/search?x", None, 1)
-        self.assertEqual(data, {"items": [1]})
-        self.assertFalse(os.path.exists(sw.SEARCH_API_FALLBACK_FILE))
-        self.assertTrue(sw.use_search_api())
-        page.goto.assert_not_called()  # ブラウザでは取得していない
-
-    def test_fallback_return_failure_keeps_browser_and_delays_next_probe(self):
-        self._make_old_fallback_file(sw.SEARCH_API_PROBE_INTERVAL_SEC + 1)
-        with mock.patch("apps.adapters.mercari_search_api.fetch_search_json",
-                        side_effect=api.SearchApiError("dns")), \
-                mock.patch.object(sw, "_fetch_page_json_attempts", return_value={"items": [2]}) as browser_fetch, \
-                contextlib.redirect_stdout(io.StringIO()):
-            data = sw.fetch_page_json(mock.Mock(), "https://jp.mercari.com/search?x", None, 1)
-        self.assertEqual(data, {"items": [2]})   # ブラウザ方式で取得した結果
-        browser_fetch.assert_called_once()
-        self.assertTrue(os.path.exists(sw.SEARCH_API_FALLBACK_FILE))
-        self.assertFalse(sw._search_api_probe_due())   # 更新時刻が進み、次の確認は間隔の後
-
-    def test_fallback_not_probed_before_interval(self):
-        self._make_old_fallback_file(60)
-        with mock.patch("apps.adapters.mercari_search_api.fetch_search_json") as api_fetch, \
-                mock.patch.object(sw, "_fetch_page_json_attempts", return_value={"items": []}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            sw.fetch_page_json(mock.Mock(), "https://jp.mercari.com/search?x", None, 1)
-        api_fetch.assert_not_called()
-
-    def test_fallback_probe_blocked_stops_host(self):
-        self._make_old_fallback_file(sw.SEARCH_API_PROBE_INTERVAL_SEC + 1)
-        with mock.patch("apps.adapters.mercari_search_api.fetch_search_json",
-                        side_effect=api.SearchApiBlocked("status=403")), \
-                mock.patch.object(sw, "_fetch_page_json_attempts") as browser_fetch, \
-                contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(RuntimeError) as cm:
-                sw.fetch_page_json(mock.Mock(), "https://jp.mercari.com/search?x", None, 1)
-        self.assertIn("SEARCH_API_BLOCKED", str(cm.exception))
-        self.assertTrue(os.path.exists(sw.SEARCH_API_BLOCKED_FILE))
-        browser_fetch.assert_not_called()
-
-    def test_browser_mode_host_never_probes(self):
-        self._make_old_fallback_file(sw.SEARCH_API_PROBE_INTERVAL_SEC + 1)
-        with mock.patch.object(sw, "SEARCH_FETCH_MODE", "browser"), \
-                mock.patch("apps.adapters.mercari_search_api.fetch_search_json") as api_fetch, \
-                mock.patch.object(sw, "_fetch_page_json_attempts", return_value={"items": []}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            sw.fetch_page_json(mock.Mock(), "https://jp.mercari.com/search?x", None, 1)
-        api_fetch.assert_not_called()
 
     def call(self, side_effect):
         with mock.patch("apps.adapters.mercari_search_api.fetch_search_json", side_effect=side_effect), \
@@ -238,28 +178,13 @@ class WorkerSwitchTest(unittest.TestCase):
         self.assertIn("FETCH_TIMEOUT", str(cm.exception))   # → main で release_job（pending へ戻す）
         self.assertTrue(os.path.exists(sw.SEARCH_API_BLOCKED_FILE))
 
-    def test_errors_fall_back_after_streak(self):
-        for i in range(sw.SEARCH_API_FALLBACK_AFTER):
-            self.assertTrue(sw.use_search_api())
-            with self.assertRaises(RuntimeError) as cm:
-                self.call(api.SearchApiError("status=500"))
-            self.assertIn("FETCH_TIMEOUT", str(cm.exception))
-        self.assertTrue(os.path.exists(sw.SEARCH_API_FALLBACK_FILE))
-        self.assertFalse(sw.use_search_api())
-
-    def test_success_resets_streak(self):
-        for _ in range(sw.SEARCH_API_FALLBACK_AFTER - 1):
-            with self.assertRaises(RuntimeError):
-                self.call(api.SearchApiError("x"))
-        self.call([{"items": [], "meta": {}}])
-        self.assertEqual(sw._search_api_fail_streak, 0)
-        self.assertFalse(os.path.exists(sw.SEARCH_API_FALLBACK_FILE))
-
-    def test_fallback_without_browser_raises_browser_broken(self):
-        open(sw.SEARCH_API_FALLBACK_FILE, "w").close()
-        with self.assertRaises(RuntimeError) as cm:
-            sw.fetch_page_json(None, "https://jp.mercari.com/search?x", None, 1)
-        self.assertIn("BROWSER_BROKEN", str(cm.exception))
+    def test_repeated_errors_never_switch_transport(self):
+        with mock.patch.object(sw, "_fetch_page_json_attempts") as browser:
+            for _ in range(7):
+                with self.assertRaisesRegex(RuntimeError, "FETCH_TIMEOUT"):
+                    self.call(api.SearchApiError("dns"))
+            browser.assert_not_called()
+        self.assertTrue(sw.use_search_api())
 
     def test_sold_page_error_is_not_swallowed(self):
         """売り切れ取得のページ単位の try で握りつぶされず、ジョブごと pending へ戻る（売り切れ漏れにしない）"""

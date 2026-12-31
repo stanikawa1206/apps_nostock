@@ -8,6 +8,9 @@ NAME = "コントロールマスター_取得管理"
 EVENT = "[Event Procedure]"
 
 
+INFO = "下段は障害状態と直近の実績。「詳細」で対象を選択。方式変更では停止を解除しません。"
+
+
 def update_choices(app):
     """既存の対象フォームだけをデザイン表示で更新する。"""
     loaded = app.CurrentProject.AllForms(NAME).IsLoaded
@@ -22,6 +25,22 @@ def update_choices(app):
             combo.RowSource = ";".join(f"{v};{sm.LABELS[v]}" for v in values if v)
             if sm.SELENIUM_PW in values:
                 combo.FontSize = 9
+        form = app.Forms(NAME)
+        form.Controls("info").Width = 12700
+        form.Controls("info").Caption = INFO
+        form.Controls("probe").Caption = "復旧確認・解除"
+        if "connectTest" not in [c.Name for c in form.Controls]:
+            b = app.CreateControl(NAME, 104, 0, "", "", 13200, 7370, 2350, 580)
+            b.Name = "connectTest"
+            b.Caption = "接続確認"
+            b.OnClick = EVENT
+            b.FontName = "Meiryo UI"
+            b.FontSize = 10
+        mod = form.Module
+        source = mod.Lines(1, mod.CountOfLines)
+        events = source[source.index("Private Sub mM_fetch_active_AfterUpdate()"):]
+        mod.DeleteLines(1, mod.CountOfLines)
+        mod.AddFromString(Path(__file__).with_name("form.bas").read_text(encoding="utf8") + "\n" + events)
         app.DoCmd.Save(2, NAME)
     finally:
         app.DoCmd.Close(2, NAME, 2)
@@ -88,9 +107,9 @@ def build(app):
             btn.OnClick = EVENT
             events.append(f'Private Sub b{ident}_Click()\nPickCell "{k}"\nEnd Sub')
             control(100, "s"+ident, x, top+465, 4160, 625, "未確認").FontSize = 9
-    control(100, "info", 300, 7400, 15000, 430,
-            "各欄の下段は障害状態と実績。「詳細」で最終エラーを表示。方式変更では障害停止は解除されません。")
-    control(104, "probe", 15800, 7370, 2450, 580, "復旧確認").Enabled = False
+    control(100, "info", 300, 7400, 12700, 430, INFO)
+    control(104, "connectTest", 13200, 7370, 2350, 580, "接続確認")
+    control(104, "probe", 15800, 7370, 2450, 580, "復旧確認・解除").Enabled = False
     control(100, "details", 300, 8010, 18100, 1900, "詳細")
     form.HasModule = True
     mod = form.Module
