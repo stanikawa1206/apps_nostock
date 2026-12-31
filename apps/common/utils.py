@@ -883,14 +883,15 @@ def get_sql_server_connection():
     return pyodbc.connect(conn_str)
 
 
-def active_execute_pcs():
-    """在庫確認・出品を起動する時点の有効な端末。"""
+def active_execute_pcs(*, for_publish=False):
+    """専用巡回の端末も出品できる。通常の在庫確認からは引き続き除外する。"""
     from apps.inventory import rakuma_lane as lane
+    exclusion = "" if for_publish else f" AND NOT (execute_pc IN ({lane.HOST_SQL}) AND {lane.ENABLED})"
     conn = get_sql_server_connection()
     try:
         return conn.cursor().execute(
             "SELECT execute_pc, os_type, connect_host FROM mst.execute_pcs "
-            f"WHERE is_active=1 AND NOT (execute_pc IN ({lane.HOST_SQL}) AND {lane.ENABLED}) ORDER BY execute_pc"
+            f"WHERE is_active=1{exclusion} ORDER BY execute_pc"
         ).fetchall()
     finally:
         conn.close()

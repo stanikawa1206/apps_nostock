@@ -1,15 +1,41 @@
 """オフライン限定。実サイト、DB、eBayの呼び出しは禁止。"""
 import unittest
+import sys
 from unittest.mock import MagicMock, patch
 from apps.inventory import rakuma_lane as lane
-from apps.inventory import check_remaining_ebay as cr, inventory_loop as loop
+from apps.inventory import inventory_loop as loop
 from apps.inventory import daily_check as daily, fetch_active_ebay as active
-from apps.inventory import scrape_worker as sw
+from apps.publish import publish_manager as pm
+with patch.object(sys, "stdout"), patch.object(sys, "stderr"):
+    from apps.inventory import check_remaining_ebay as cr
+with patch.object(sys, "stdout"), patch.object(sys, "stderr"):
+    from apps.inventory import scrape_worker as sw
 from apps.publish import publish_ebay as pe
 from apps.adapters import mercari_search as search
 
 
 class LaneTest(unittest.TestCase):
+    def test_publish_includes_dedicated_hosts_only_for_publishing(self):
+        from apps.common import utils
+        conn = MagicMock()
+        execute = conn.cursor.return_value.execute
+        execute.return_value.fetchall.return_value = [
+            (host, "linux", host) for host in lane.HOSTS
+        ]
+        with patch.object(utils, "get_sql_server_connection", return_value=conn), \
+                patch.object(pm.subprocess, "Popen") as launch:
+            utils.active_execute_pcs()
+            stock_sql = execute.call_args.args[0]
+            self.assertIn(lane.ENABLED, stock_sql)
+            self.assertIn(lane.HOST_SQL, stock_sql)
+            pm.run_publish_workers()
+            publish_sql = execute.call_args.args[0]
+            self.assertIn("is_active=1", publish_sql)
+            self.assertNotIn(lane.ENABLED, publish_sql)
+            self.assertEqual([c.args[0][1] for c in launch.call_args_list],
+                             ["root@" + host for host in lane.HOSTS])
+        self.assertIn("IF " + lane.ENABLED + "\n    DELETE FROM @all WHERE vendor_name = N'ラクマ'", pe.TAKE_ONE_SQL)
+
     def test_claim_and_wait(self):
         for dedicated in (False, True):
             c = MagicMock()

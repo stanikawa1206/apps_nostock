@@ -586,7 +586,7 @@ def run_publish_workers():
     print("🟢 VPS publish 開始")
 
     local_enabled = False
-    for pc, os_type, host in active_execute_pcs():
+    for pc, os_type, host in active_execute_pcs(for_publish=True):
         if pc.casefold() == LOCAL_EXECUTE_PC.casefold():
             local_enabled = True
             continue
