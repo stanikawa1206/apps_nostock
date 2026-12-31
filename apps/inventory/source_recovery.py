@@ -15,16 +15,17 @@ _HOSTS = {"Y": {"paypayfleamarket.yahoo.co.jp"},
 
 def verify(key, method, url, pw):
     from apps.adapters import web_transport as web, yahoo_fleamarket as y
-    import sys
-    worker = sys.modules.get("__main__")
-    if not hasattr(worker, "ys_parse_search_page"):
-        from apps.inventory import scrape_worker as worker
     _, code, op = key.split(".")
     u = urlsplit(url)
     if (u.scheme != "https" or u.netloc not in _HOSTS[code] or not u.path.startswith("/")
             or method not in sm.OPTIONS[code, op] or not method):
         return False
     search = op in (sm.ACTIVE, sm.SOLD)
+    if code == "YS" or (search and code in ("M","MS")):
+        import sys
+        worker = sys.modules.get("__main__")
+        if not hasattr(worker, "ys_parse_search_page"):
+            from apps.inventory import scrape_worker as worker
     if code == "YS":
         from apps.common import yahoo_shopping as ys
         from pathlib import Path
@@ -241,6 +242,8 @@ def poll(conn, pw, *, local=False):
             with sm.attempt(sm.VENDORS[code], op, method), (sync_playwright() if local else nullcontext(pw)) as browser:
                 ok = bool(verify(key, method, url, browser))
             message = "確認成功" if ok else "有効な商品を確認できません"
+            if ok and code == "M" and op == sm.DETAIL:
+                message = f"確認成功 {socket.gethostname()} HTTP 200 商品ID・販売状態一致 {urlsplit(url).path.split('/')[-1]}"
         except (Exception, SystemExit) as exc:
             ok, message = False, f"確認失敗 {type(exc).__name__}"
         cur.execute("""UPDATE trx.fetch_health SET requested_at=NULL,blocked=?,probe_result=?,
@@ -250,3 +253,26 @@ def poll(conn, pw, *, local=False):
     except Exception:
         conn.rollback()
         logging.exception("復旧確認を保留")
+
+def windows_poll():
+    """検索常駐のないHP-PC。Accessから明示依頼された自端末の障害だけ処理。"""
+    host = socket.gethostname().lower()
+    if host != "hp-pc":
+        return
+    from apps.common.utils import get_sql_server_connection
+    conn = get_sql_server_connection()
+    try:
+        enabled = conn.cursor().execute("""
+            SELECT 1 FROM mst.execute_pcs WHERE execute_pc=? AND is_active=1 AND os_type='windows'
+            AND EXISTS (SELECT 1 FROM trx.fetch_health WHERE host=? AND blocked=1
+                        AND requested_at IS NOT NULL AND probe_after<=SYSDATETIME())
+            """, host, host).fetchone()
+        conn.commit()
+        if enabled:
+            poll(conn, None, local=True)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    windows_poll()

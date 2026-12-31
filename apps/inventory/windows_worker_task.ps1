@@ -65,7 +65,7 @@ function Test-RepoBusy {
     $busy = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
         "$($_.CommandLine)" -match $JobPattern
     })
-    foreach ($k in 'remaining','publish') {
+    foreach ($k in 'remaining','publish','recovery') {
         $marker = Join-Path $logDir "windows_worker_$k.running"
         if (Test-Path -LiteralPath $marker) {
             try { ([IO.File]::Open($marker, 'Open', 'ReadWrite', 'None')).Dispose() } catch { return $true }
@@ -80,7 +80,7 @@ function Test-Preflight {
     [void][Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$errs)
     if ($errs) { return "ps1 parse error: $($errs[0].Message)" }
     $ErrorActionPreference = 'Continue'
-    $out = & $python -c "import apps.common.utils, apps.publish.publish_ebay, apps.inventory.check_remaining_ebay" 2>&1 | ConvertTo-LogText
+    $out = & $python -c "import apps.inventory.source_recovery, apps.common.utils, apps.publish.publish_ebay, apps.inventory.check_remaining_ebay" 2>&1 | ConvertTo-LogText
     if ($LASTEXITCODE -ne 0) { return "python import failed: $(($out.Trim() -split "`n" | Select-Object -Last 3) -join ' / ')" }
     return $null
 }
@@ -169,7 +169,24 @@ if ($lock) {
     try { Invoke-AutoUpdate $pending } catch { Write-UpdateLog "update error: $($_.Exception.Message)"; Send-UpdateAlert "更新処理の例外: $($_.Exception.Message)" }
     finally { $lock.ReleaseMutex(); $lock.Dispose() }
 }
-if (!$pending) { return }
+# 検索ワーカーのないHP-PC。通常依頼を優先し、空きタスクで復旧依頼を確認する。
+if (!$pending) {
+    if ($UpdateOnly -or $pc -ne 'hp-pc') { return }
+    $lock = Enter-UpdateLock 0
+    if (!$lock) { return }
+    try {
+        $marker = Join-Path $logDir 'windows_worker_recovery.running'
+        if ((Test-Path -LiteralPath $marker) -and ((Get-Date) - (Get-Item -LiteralPath $marker).LastWriteTime).TotalSeconds -lt 45) { return }
+        $probe = [IO.File]::Open($marker, 'Create', 'ReadWrite', 'None')
+        $probe.WriteByte(1)
+    } catch { return } finally { $lock.ReleaseMutex(); $lock.Dispose() }
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $python -u -m apps.inventory.source_recovery *>> (Join-Path $logDir 'windows_recovery.log')
+        if ($LASTEXITCODE -ne 0) { Write-UpdateLog "recovery exit: $LASTEXITCODE" }
+    } finally { $probe.Dispose() }
+    return
+}
 
 # 更新中でないことを確認してから稼働中の印を持つ（印は処理終了まで排他オープンのまま）。
 $lock = Enter-UpdateLock 300000

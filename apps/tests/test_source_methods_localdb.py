@@ -44,6 +44,41 @@ class LocalTest(unittest.TestCase):
         c.execute("exec mst.set_fetch ?,'running',1,0",k)
         self.assertEqual(sm.search_modes(self.db,sm.ACTIVE)[sm.VENDORS["Y"]],2)
 
+    def test_hp_detail_release(self):
+        key = "fetch.M.heavy_check_detail"
+        url = "https://jp.mercari.com/item/m123"
+        c = self.cur
+        c.execute("delete from trx.fetch_health where control_key=? and host='hp-pc'",key)
+        c.execute("exec trx.note_fetch ?,'hp-pc',2,'HTTP 403',?,1",key,url)
+        def run():
+            recovery._last_poll = -1000
+            recovery.poll(self.db, None, local=True)
+            return c.execute("select blocked,probe_result from trx.fetch_health where control_key=? and host='hp-pc'",key).fetchone()
+        with patch("socket.gethostname",return_value="HP-PC") as host, patch(
+                "playwright.sync_api.sync_playwright") as pw, patch(
+                "apps.adapters.mercari_item_status.fetch_mercari_api_data") as get:
+            self.assertTrue(run()[0])
+            c.execute("exec mst.set_fetch ?,'probe',0,0",key)
+            self.assertTrue(run()[0])
+            pw.assert_not_called()
+            host.return_value = "MOUSE"
+            c.execute("update trx.fetch_health set probe_after=SYSDATETIME() where control_key=?",key)
+            self.assertTrue(run()[0])
+            pw.assert_not_called()
+            host.return_value = "HP-PC"
+            for sku, status, http, expected in [("m123","on_sale",403,True), ("m999","on_sale",200,True),
+                                               ("m123","unknown",200,True),("m123","on_sale",200,False)]:
+                c.execute("exec mst.set_fetch ?,'probe',0,0",key)
+                c.execute("update trx.fetch_health set probe_after=SYSDATETIME() where control_key=?",key)
+                get.return_value = ({"result":"OK","data":{"id":sku,"status":status}},http)
+                blocked,msg = run()
+                self.assertEqual(blocked,expected)
+            self.assertIn("HTTP 200",msg)
+            self.assertIn("m123",msg)
+            self.assertEqual(get.call_count,4)
+            self.assertFalse(run()[0])
+            self.assertEqual(get.call_count,4)
+
     def test_connection_is_not_a_release_or_a_job(self):
         k = "fetch.Y.fetch_active"
         c = self.cur
