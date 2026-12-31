@@ -164,11 +164,10 @@ class SoldTest(Base):
         with self.assertRaises(RuntimeError):
             self.run_job(self.fn, [err])
 
-    def test_page_error_does_not_stop_early(self):
-        # 1ページ目の想定外の例外は従来どおり警告だけで次ページへ（最終ページ扱いにしない）
-        calls, ids, ret = self.run_job(self.fn, [ValueError("x"), page(30, 120, "")])
-        self.assertEqual(calls, [0, 1])
-        self.assertEqual(len(ids), 30)
+    def test_invalid_page_never_counts_as_success(self):
+        # ページ欠落を正常終了として扱うと売切商品の確認漏れになる。
+        with self.assertRaises(ValueError):
+            self.run_job(self.fn, [ValueError("x"), page(30, 120, "")])
 
 
 class SearchRangeAndKeepRangeTest(unittest.TestCase):
@@ -296,14 +295,16 @@ class YsDistributedTest(unittest.TestCase):
     def test_worker_routes_distributed_job(self):
         self.conn.cursor.return_value.fetchall.return_value = [
             (17, "fetch_active_ebay", sw.json.dumps(self.payload), None)]
-        with mock.patch.object(sw, "sync_playwright"), mock.patch.object(sw, "CHECK_SWAP", False), \
+        with mock.patch.object(sw, "selected_method", return_value=sw.sm.REQUESTS), \
+             mock.patch("apps.inventory.source_recovery.poll"), \
+             mock.patch.object(sw, "sync_playwright"), mock.patch.object(sw, "CHECK_SWAP", False), \
              mock.patch.object(sw, "open_browser_if_needed", return_value=(None, None)), \
              mock.patch.object(sw, "get_sql_server_connection", return_value=self.conn), \
              mock.patch.object(sw, "remove_status_file"), \
              mock.patch.object(sw, "ys_run_with_timeout", return_value=(1, 0, (100, 104), None)) as run, \
              mock.patch.dict(os.environ, {"ONESHOT": "1"}):
             sw.main()
-        run.assert_called_once_with(self.payload, 17)
+        run.assert_called_once_with(self.payload, 17, sw.sm.REQUESTS)
         self.assertEqual(self.cur.execute.call_count, 3)
 
     def test_child_reuses_jpy_bounds_and_saves_before_incomplete(self):
