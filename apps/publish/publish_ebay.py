@@ -4337,10 +4337,12 @@ BEGIN
     SET @ys_paused = @@ROWCOUNT;
 END
 DECLARE @rakuma_paused INT = 0;
+DECLARE @r_blocked bit=0;
 IF @skip_r = 0 AND {PAUSED_EXISTS}
 BEGIN
     DELETE FROM @all WHERE vendor_name = N'ラクマ';
     SET @rakuma_paused = @@ROWCOUNT;
+    SET @r_blocked=1;
 END
 
 -- ①'' 無線対応の腕時計の FCC ID（2026-12-17 apps/common/fcc_id.py。全アカウント）。
@@ -4441,6 +4443,22 @@ END;
 -- 判定は最小優先度の候補だけに IX_listings_vendor_item（vendor_name, vendor_item_id。account を含む）の Seek で行う。
 DECLARE @min_prio INT = (SELECT MIN(prio) FROM @all WHERE @next_group IS NULL OR category_group=@next_group);
 
+-- 前回の優先条件が変わったら、確保せず全件で選び直す。
+DECLARE @expected nvarchar(max)=NULL;
+DECLARE @policy nvarchar(max)=(
+    SELECT @r_blocked AS blocked, @next_group AS cg, @min_prio AS prio,
+      (SELECT source_name,method_id FROM @methods ORDER BY source_name FOR JSON PATH) AS methods,
+      (SELECT vendor_name,publish_priority FROM mst.vendors ORDER BY vendor_name FOR JSON PATH) AS vendors,
+      (SELECT r.category_group,r.vendor_code,r.low_jpy_target,r.high_jpy_target,r.publish_weight
+       FROM mst.presets_price_ranges r JOIN mst.ebay_accounts ac ON ac.preset_group=r.preset_group
+       WHERE ac.account=@account AND r.delete_flag=0 ORDER BY r.category_group,r.vendor_code FOR JSON PATH) AS ranges
+    FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
+);
+-- 日次配分で別グループの番になった場合、手元の候補だけではその在庫が分からない。
+IF @expected IS NOT NULL AND (@policy<>@expected OR
+    (@next_group IS NOT NULL AND @next_group<>(SELECT TOP(1) cg FROM @weights ORDER BY (done+0.5)/wt,cg)))
+    SET @min_prio=NULL;
+
 INSERT INTO @cand
 SELECT TOP (?)
     ROW_NUMBER() OVER (ORDER BY t.is_relist, t.relist_likes DESC, t.sort_at DESC, t.vendor_name, t.vendor_item_id),
@@ -4505,10 +4523,11 @@ SELECT
     DATEDIFF(ms,@held,@sorted) AS rank_ms,
     DATEDIFF(ms,@sorted,@claimed) AS claim_ms,
     @skip_r AS lane_active,
-    CASE WHEN @ys_left=0 AND @next_group IS NULL AND @cand_count>1
-              AND r.is_collectibles=1 AND r.vendor_name<>N'Yahoo!ショッピング'
-         THEN (SELECT c.vendor_name AS src, c.vendor_item_id AS sku FROM @cand c
-               WHERE c.ord > r.ord ORDER BY c.ord FOR JSON PATH) END AS next_keys,
+    CASE WHEN r.ord < @cand_count THEN
+        (SELECT JSON_QUERY(@policy) AS policy,
+           (SELECT c.vendor_name AS src, c.vendor_item_id AS sku FROM @cand c
+            WHERE c.ord > r.ord ORDER BY c.ord FOR JSON PATH) AS items
+         FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) END AS next_keys,
     @rakuma_paused AS rakuma_paused_count,
     @ys_paused AS ys_paused_count,
     @ys_left AS ys_left_count,
@@ -4553,13 +4572,14 @@ _shortlists = {}
 
 
 def _shortlist_sql(base, lane_active):
-    # 検証済みの非YS用CTEのみ。TOP(1)は複合主キーでの1商品検索を先に行わせる。
+    # 検証済みのCTEのみ。TOP(1)は複合主キーでの1商品検索を先に行わせる。
     source = "FROM trx.vendor_item v"
     if base == TAKE_ONE_NO_YS_SQL or base.count(source) != 1:
         return None
     keys = """
+DECLARE @batch nvarchar(max)=?;
 DECLARE @keys TABLE(src nvarchar(100), sku nvarchar(200), PRIMARY KEY(src,sku));
-INSERT @keys SELECT src,sku FROM OPENJSON(?)
+INSERT @keys SELECT src,sku FROM OPENJSON(@batch,'$.items')
 WITH(src nvarchar(100) '$.src', sku nvarchar(200) '$.sku');
 """
     subset = """
@@ -4571,11 +4591,17 @@ FROM (
     ) item
     WHERE @skip_r = """ + str(int(bool(lane_active))) + """
 ) v"""
+    base = base.replace("@expected nvarchar(max)=NULL", "@expected nvarchar(max)=ISNULL(JSON_QUERY(@batch,'$.policy'),N'')")
     return base.replace("SET NOCOUNT ON;", "SET NOCOUNT ON;" + keys, 1).replace(source, subset, 1)
 
 
 # 読み取った関数定義は検証済みの版だけ使う。マスター条件の変更・権限不足時は従来SQLへ戻す。
 def _paused_candidate_sql(cur):
+    return _inline_candidate_sql(cur, exclude_ys=True)
+
+
+def _inline_candidate_sql(cur, *, exclude_ys):
+    base = TAKE_ONE_NO_YS_SQL if exclude_ys else TAKE_ONE_SQL
     from hashlib import sha256
 
     cur.execute("""SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.fn_publish_candidate_rows')),
@@ -4584,14 +4610,15 @@ def _paused_candidate_sql(cur):
     if (not body or not wrapper
             or sha256(body.encode()).hexdigest() != "4d4da6f998c8c83829a8cc6194741a9e760a108a87062b6f38052e376f0a10a4"
             or sha256(wrapper.encode()).hexdigest() != "e5da46d179e3480eb73322f6daea9aadf5e58c57693b93175f0b80fd233d3379"):
-        return TAKE_ONE_NO_YS_SQL
+        return base
 
     # 同じ候補条件のうちYSの履歴結合とYS固有のOR分岐だけを省く。
     body = body[body.index("WITH Candidate"):body.rindex("SELECT * FROM Candidate")]
-    body = body[:body.index("LEFT JOIN dbo.fn_ys_first_jobs")] + body[body.index("LEFT JOIN mst.seller"):]
-    end = body.index(")", body.index("ys.first_locked_at")) + 1
-    body = body[:body.index("vd.vendor_code <> 'YS'")] + "vd.vendor_code <> 'YS' " + body[end:]
-    return (TAKE_ONE_NO_YS_SQL
+    if exclude_ys:
+        body = body[:body.index("LEFT JOIN dbo.fn_ys_first_jobs")] + body[body.index("LEFT JOIN mst.seller"):]
+        end = body.index(")", body.index("ys.first_locked_at")) + 1
+        body = body[:body.index("vd.vendor_code <> 'YS'")] + "vd.vendor_code <> 'YS' " + body[end:]
+    return (base
             .replace("INSERT INTO @all", "DECLARE @preset_group nvarchar(100)=?; " + body + "INSERT INTO @all", 1)
             .replace("FROM dbo.fn_take_one_candidates_base(?) t", "FROM Candidate t", 1)
             .replace("WHERE ISNULL(CAST(t.is_collectibles", "WHERE t.preset_group=@preset_group AND ISNULL(CAST(t.is_collectibles", 1))
@@ -4613,11 +4640,14 @@ def _take_with_pause(cur, paused, params):
 def _take_ranked(cur, paused, params):
     account, group, cls, worker = params[:4]
     key = (account, group, cls, worker, paused)
+    _shortlists.pop((*key[:-1], not paused), None)
     cached = _shortlists.pop(key, None)
     now = time.monotonic()
     if cached and now < cached[0]:
         deadline, active, keys = cached
-        sql = _shortlist_sql(_paused_candidate_sql(cur), active)
+        needs_ys = not paused and any(k["src"] == "Yahoo!ショッピング" for k in json.loads(keys)["items"])
+        base = _inline_candidate_sql(cur, exclude_ys=False) if needs_ys else _paused_candidate_sql(cur)
+        sql = _shortlist_sql(base, active)
         if sql:
             cur.execute(sql, (keys, *params))
             result = dict(zip([col[0] for col in cur.description], cur.fetchone()))
@@ -4797,7 +4827,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
 
         keys = result.pop("next_keys", None)
         active = result.pop("lane_active", None)
-        if is_collectibles and keys and keys != "[]" and result.get("vendor_item_id"):
+        if keys and keys != "[]" and result.get("vendor_item_id"):
             _shortlists[key] = (deadline, active, keys)
         timing = " ".join(f"{name}={result.pop(name, None)}" for name in
                           ("load_ms", "vendor_ms", "hold_ms", "rank_ms", "claim_ms"))
