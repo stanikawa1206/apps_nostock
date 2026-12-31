@@ -72,13 +72,16 @@ class MethodsTest(TestCase):
                 url = stub("make_search_url")
                 stub("fetch_page_json", return_value={"items": [
                     {"id":"x"}, {"id":"y","itemType":"other","status":"SOLD_OUT"},
+                    {"id":"sold","status":"ITEM_STATUS_SOLD_OUT"},
+                    {"id":"trade","status":"ITEM_STATUS_TRADING"},
+                    {"id":"sale","status":"ITEM_STATUS_ON_SALE"},
                     {"id":"z","status":"STATUS_ON_SALE"}], "meta":{"nextPageToken":""}})
                 end = stub("handle_listing_delete")
                 save = stub("upsert_vendor_items")
-                self.assertEqual(worker.run_fetch_sold_ebay(None, 0, payload, 1), (1, 2))
+                self.assertEqual(worker.run_fetch_sold_ebay(None, 0, payload, 1), (1, 4))
                 self.assertEqual(url.call_args.kwargs["status"], "sold_out|trading")
-                self.assertEqual([call.args[1] for call in end.call_args_list], ["x","y"])
-                self.assertEqual([r["vendor_item_id"] for r in save.call_args.args[1]], ["x","y"])
+                self.assertEqual([call.args[1] for call in end.call_args_list], ["x","y","sold","trade"])
+                self.assertEqual([r["vendor_item_id"] for r in save.call_args.args[1]], ["x","y","sold","trade"])
 
     def test_bad_sold_page_still_rejected(self):
         for data in (None, {}, {"items": None}, {"items":[{"id":"x"},{}]}, {"items":[None]}):
