@@ -4252,6 +4252,8 @@ SET NOCOUNT ON;
 
 -- 出品するアカウント（trx.listings.account）。初回出品・再出品の判定に使う（2026-11-19）
 DECLARE @account NVARCHAR(100) = ?;
+DECLARE @started datetime2 = SYSDATETIME(), @loaded datetime2, @filtered datetime2,
+        @held datetime2, @sorted datetime2, @claimed datetime2;
 -- 専用巡回はこの候補取得の開始時に一度だけ判定。通常の障害待ちとは区別する。
 DECLARE @skip_r BIT = CASE WHEN {TEMP_RAKUMA} THEN 1 ELSE 0 END;
 
@@ -4311,6 +4313,7 @@ WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
   )
 OPTION (MAXDOP 1, RECOMPILE);
 
+SET @loaded = SYSDATETIME();
 -- YSは現行の検索方式だけを使用。旧presetは在庫管理専用。
 DELETE a FROM @all a
 WHERE a.vendor_name = N'Yahoo!ショッピング'
@@ -4349,6 +4352,7 @@ DECLARE @fcc_head NVARCHAR(100) = ?;
 DECLARE @fcc_days INT = ?;
 DECLARE @fcc_master_at DATETIME2 = ISNULL((SELECT MAX(checked_at) FROM mst.fcc_id), '19000101');
 
+SET @filtered = SYSDATETIME();
 -- カメラ・トレカ・FCC・小型バッグの保留を1回の照合で除く。
 -- 再確認待ちを同じ処理で取り直さない。仕入先が情報を更新した場合は再判定。
 DELETE a FROM @all a
@@ -4384,6 +4388,7 @@ BEGIN
 END;
 
 -- 仕入先の優先度は全端末で mst.vendors.publish_priority をそのまま使用する。
+SET @held = SYSDATETIME();
 DECLARE @ys_left INT = (SELECT COUNT(DISTINCT vendor_item_id) FROM @all WHERE vendor_name = N'Yahoo!ショッピング');
 DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, vendor_item_id FROM @all
                                                  WHERE vendor_name <> N'Yahoo!ショッピング') o);
@@ -4468,6 +4473,7 @@ ORDER BY t.is_relist, t.relist_likes DESC, t.sort_at DESC, t.vendor_name, t.vend
 OPTION (MAXDOP 1);
 
 DECLARE @cand_count INT = @@ROWCOUNT;
+SET @sorted = SYSDATETIME();
 
 -- ② 1件だけ確保する。
 WITH x AS (
@@ -4486,12 +4492,23 @@ SET processing_by = ?,
     processing_at = SYSDATETIME()
 OUTPUT inserted.vendor_name, inserted.vendor_item_id INTO @pick
 OPTION (FORCE ORDER, LOOP JOIN, MAXDOP 1);
+SET @claimed = SYSDATETIME();
 
 INSERT INTO #ys_publish_attempted (vendor_item_id)
 SELECT vendor_item_id FROM @pick WHERE vendor_name = N'Yahoo!ショッピング';
 
 SELECT
     @cand_count AS cand_count,
+    DATEDIFF(ms,@started,@loaded) AS load_ms,
+    DATEDIFF(ms,@loaded,@filtered) AS vendor_ms,
+    DATEDIFF(ms,@filtered,@held) AS hold_ms,
+    DATEDIFF(ms,@held,@sorted) AS rank_ms,
+    DATEDIFF(ms,@sorted,@claimed) AS claim_ms,
+    @skip_r AS lane_active,
+    CASE WHEN @ys_left=0 AND @next_group IS NULL AND @cand_count>1
+              AND r.is_collectibles=1 AND r.vendor_name<>N'Yahoo!ショッピング'
+         THEN (SELECT c.vendor_name AS src, c.vendor_item_id AS sku FROM @cand c
+               WHERE c.ord > r.ord ORDER BY c.ord FOR JSON PATH) END AS next_keys,
     @rakuma_paused AS rakuma_paused_count,
     @ys_paused AS ys_paused_count,
     @ys_left AS ys_left_count,
@@ -4503,7 +4520,7 @@ SELECT
     (SELECT method_id FROM @methods WHERE source_name=r.vendor_name) AS fetch_method
 FROM (VALUES (1)) AS d(k)
 LEFT JOIN (
-    SELECT v.vendor_item_id, v.vendor_name, v.price, v.shipping_region, v.shipping_days,
+    SELECT c.ord, v.vendor_item_id, v.vendor_name, v.price, v.shipping_region, v.shipping_days,
            c.preset, c.mode, c.default_brand_en, c.category_id_ebay, c.department, c.type_ebay,
            c.category_group, c.low_jpy_target, c.high_jpy_target, v.item_condition_id,
            c.is_ok_logic, c.is_collectibles
@@ -4529,6 +4546,34 @@ def fcc_take_params(account_name=None):
 # 候補が区分の中でラクマだけで、ラクマの障害中のため外した（枯渇ではない）ことを表す take_one_vendor_item の戻り値
 # 一時停止した候補のみ残る場合、全PC共通の EMPTY を書かずに別区分を処理する。
 TAKE_ONE_NO_YS_SQL = TAKE_ONE_SQL.replace("DECLARE @skip_ys BIT = 0;", "DECLARE @skip_ys BIT = 1;")
+# 直近の候補のうち、未使用のキーだけをワーカー内で短時間保持する。
+# 担当、区分、YS停止状態ごとに分け、ヒットしても期限は延長しない。
+SHORTLIST_SECONDS = 60
+_shortlists = {}
+
+
+def _shortlist_sql(base, lane_active):
+    # 検証済みの非YS用CTEのみ。TOP(1)は複合主キーでの1商品検索を先に行わせる。
+    source = "FROM trx.vendor_item v"
+    if base == TAKE_ONE_NO_YS_SQL or base.count(source) != 1:
+        return None
+    keys = """
+DECLARE @keys TABLE(src nvarchar(100), sku nvarchar(200), PRIMARY KEY(src,sku));
+INSERT @keys SELECT src,sku FROM OPENJSON(?)
+WITH(src nvarchar(100) '$.src', sku nvarchar(200) '$.sku');
+"""
+    subset = """
+FROM (
+    SELECT item.* FROM @keys k
+    CROSS APPLY (
+        SELECT TOP (1) vi.* FROM trx.vendor_item vi WITH (INDEX(1), FORCESEEK)
+        WHERE vi.vendor_name=k.src AND vi.vendor_item_id=k.sku
+    ) item
+    WHERE @skip_r = """ + str(int(bool(lane_active))) + """
+) v"""
+    return base.replace("SET NOCOUNT ON;", "SET NOCOUNT ON;" + keys, 1).replace(source, subset, 1)
+
+
 # 読み取った関数定義は検証済みの版だけ使う。マスター条件の変更・権限不足時は従来SQLへ戻す。
 def _paused_candidate_sql(cur):
     from hashlib import sha256
@@ -4563,6 +4608,26 @@ def _take_with_pause(cur, paused, params):
         row = cur.fetchone()
         columns = [col[0] for col in cur.description]
     return row, columns
+
+
+def _take_ranked(cur, paused, params):
+    account, group, cls, worker = params[:4]
+    key = (account, group, cls, worker, paused)
+    cached = _shortlists.pop(key, None)
+    now = time.monotonic()
+    if cached and now < cached[0]:
+        deadline, active, keys = cached
+        sql = _shortlist_sql(_paused_candidate_sql(cur), active)
+        if sql:
+            cur.execute(sql, (keys, *params))
+            result = dict(zip([col[0] for col in cur.description], cur.fetchone()))
+            if result["vendor_item_id"] is not None:
+                # 部分集合の残数を全体の残数として担当切り替えに使わない。
+                result["ys_left_count"] = result["other_left_count"] = None
+                return result, key, deadline, "short"
+    # 競合、巡回切替、全候補が対象外、または定義変更。必ず全件でEMPTY等を判断。
+    row, columns = _take_with_pause(cur, paused, params)
+    return dict(zip(columns, row)), key, time.monotonic() + SHORTLIST_SECONDS, "full"
 
 
 TAKE_YS_PAUSED = "YS_PAUSED"
@@ -4714,7 +4779,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         t_start = time.time()
         try:
             with conn.cursor() as cur:
-                row, columns = _take_with_pause(cur, ys_publish_paused(), (
+                result, key, deadline, path = _take_ranked(cur, ys_publish_paused(), (
                     account_name, preset_group, 1 if is_collectibles else 0, processing_by,
                     *fcc_take_params(account_name), TAKE_ONE_CANDIDATE_LIMIT, processing_by))
             conn.commit()
@@ -4730,7 +4795,13 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
             time.sleep(wait)
             continue
 
-        result = dict(zip(columns, row))
+        keys = result.pop("next_keys", None)
+        active = result.pop("lane_active", None)
+        if is_collectibles and keys and keys != "[]" and result.get("vendor_item_id"):
+            _shortlists[key] = (deadline, active, keys)
+        timing = " ".join(f"{name}={result.pop(name, None)}" for name in
+                          ("load_ms", "vendor_ms", "hold_ms", "rank_ms", "claim_ms"))
+        print(f"[TAKE_TIME] {account_name} class={int(is_collectibles)} {path} {timing} total_ms={int((time.time()-t_start)*1000)}")
         cand_count = result.pop("cand_count")
         rakuma_paused_count = result.pop("rakuma_paused_count")
 
