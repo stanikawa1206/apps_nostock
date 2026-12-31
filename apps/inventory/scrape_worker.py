@@ -941,14 +941,12 @@ def search_has_next_page(json_data) -> bool:
 
 
 def validate_sold_page(data, vendor):
-    # ページ全体を先に検証。途中で不整合が見つかっても先頭の出品を取り消さない。
-    expected = "ITEM_TYPE_BEYOND" if vendor == "メルカリshops" else "ITEM_TYPE_MERCARI"
+    # M/MSは売り切れ専用検索を使用する。検索条件の列挙値を応答の必須項目にしない。
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         raise ValueError("売り切れ検索の応答不正")
     for item in data["items"]:
-        if (not item.get("id") or item.get("status") not in ("STATUS_SOLD_OUT", "STATUS_TRADING")
-                or item.get("itemType", expected) != expected):
-            raise ValueError("売り切れ検索に対象外の商品があります")
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+            raise ValueError("売り切れ検索の商品ID不正")
 
 
 def run_fetch_sold_ebay(page, start_page, payload: dict, job_id: int) -> Tuple[int, int]:
@@ -1002,11 +1000,15 @@ def run_fetch_sold_ebay(page, start_page, payload: dict, job_id: int) -> Tuple[i
             try:
                 json_data = fetch_page_json(page, target_url, conn, job_id)
                 validate_sold_page(json_data, vendor_name)
-                items = extract_items_from_json(json_data)
+                # 明示的に販売中の行だけは取消・売切登録の両方から除外する。
+                targets = [it for it in json_data["items"] if it.get("status") != "STATUS_ON_SALE"]
+                if len(targets) != len(json_data["items"]):
+                    print(f"[SOLD SKIP] job={job_id} 販売中を除外 {len(json_data['items'])-len(targets)}件")
+                items = extract_items_from_json({"items": targets})
                 print(f"[PAGE {page_idx+1}] scraped={len(items)}", flush=True)
                 fetched_pages += 1
 
-                if not items:
+                if not json_data["items"]:
                     break
 
                 # 次のページが無い（nextPageToken が空）なら、このページの処理後に終了する

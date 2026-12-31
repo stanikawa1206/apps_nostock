@@ -59,11 +59,31 @@ class MethodsTest(TestCase):
              mock.patch.object(ms,"judge_shops_product_html",return_value=("販売中",123)):
             self.assertEqual(ms.shops_browser_status(page,"x")[0],("判定不可",None))
 
-    def test_mercari_mixed_results(self):
-        for vendor in ("メルカリ","メルカリshops"):
+    def test_sold_search_uses_filter_not_response_enums(self):
+        for vendor in ("メルカリ", "メルカリshops"):
+            payload = dict(preset="test", vendor_name=vendor, brand_id=1, category_id=2,
+                           search_low_usd_target=100, search_high_usd_target=200)
+            with ExitStack() as stack:
+                def stub(name, **kw):
+                    return stack.enter_context(mock.patch.object(worker, name, **kw))
+                stub("get_sql_server_connection")
+                stub("write_status")
+                stub("page_url")
+                url = stub("make_search_url")
+                stub("fetch_page_json", return_value={"items": [
+                    {"id":"x"}, {"id":"y","itemType":"other","status":"SOLD_OUT"},
+                    {"id":"z","status":"STATUS_ON_SALE"}], "meta":{"nextPageToken":""}})
+                end = stub("handle_listing_delete")
+                save = stub("upsert_vendor_items")
+                self.assertEqual(worker.run_fetch_sold_ebay(None, 0, payload, 1), (1, 2))
+                self.assertEqual(url.call_args.kwargs["status"], "sold_out|trading")
+                self.assertEqual([call.args[1] for call in end.call_args_list], ["x","y"])
+                self.assertEqual([r["vendor_item_id"] for r in save.call_args.args[1]], ["x","y"])
+
+    def test_bad_sold_page_still_rejected(self):
+        for data in (None, {}, {"items": None}, {"items":[{"id":"x"},{}]}, {"items":[None]}):
             with self.assertRaises(ValueError):
-                worker.validate_sold_page({"items":[{"id":"x","status":"STATUS_SOLD_OUT"},
-                                                    {"id":"y","status":"STATUS_ON_SALE"}]},vendor)
+                worker.validate_sold_page(data,"メルカリ")
 
     def test_y_sold_no_partial_end(self):
         payload = dict(preset="test",vendor_name=y.VENDOR_NAME,brand_id=1,category_id=1,
