@@ -32,7 +32,8 @@ CLOSE_COL = {NON_COLLECTIBLES: "close_reason", COLLECTIBLES: "close_reason_colle
 # NO_SPACE（2026-11-18）: eBay の出品金額の上限に達し、LIMIT 対応で終了できる既存の出品（出品から20日以上・
 # watchers=0）も無いため、当日はこれ以上出品できない。翌日の開始時に他の終了理由と同じくクリアする。
 NO_SPACE = "NO_SPACE"
-FINISHED_REASONS = ("DONE", "EMPTY", "BLOCKED", NO_SPACE)
+SOURCE_PAUSED = "SOURCE_PAUSED"  # 取得障害が待機期限まで継続。翌日に再判定。
+FINISHED_REASONS = ("DONE", "EMPTY", "BLOCKED", NO_SPACE, SOURCE_PAUSED)
 
 # Collectibles 優先（2026-11-18）。両区分とも出品中の間、各 worker は Collectibles と非Collectibles の候補を
 # この比（Collectibles : 非Collectibles = COLLECTIBLES_PRIORITY_WEIGHT : 1）で取る。

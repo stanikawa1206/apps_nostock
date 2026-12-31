@@ -116,3 +116,74 @@ class ShortlistTests(unittest.TestCase):
         self.cur.fetchone.return_value = ("other definition", None)
         self.assertEqual(pe._take_ranked(self.cur, False, self.params)[3], "full")
         pe._take_with_pause.assert_called_once()
+
+
+class SourcePauseTests(unittest.TestCase):
+    def setUp(self):
+        self.original = pe.take_one_vendor_item
+        self.conn = MagicMock()
+        self.acct = MagicMock(account="貴文③", preset_group="貴文③")
+        self.wait = {}
+        self.state = {}
+        self.held = pe.SourcePaused(("メルカリ",))
+        self.st = {1: dict(close=None, posted=292, target=333),
+                   0: dict(close="EMPTY", posted=0, target=100)}
+        for name, value in (("read_class_state", self.st), ("reserve_class_slot", ("slot", None)),
+                            ("release_class_slot", None), ("set_class_close", True)):
+            p = patch.object(pe.listing_class, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+        for target, name, value in ((pe, "take_one_vendor_item", self.held), (pe, "ys_publish_paused", False),
+                                    (pe.sm, "search_modes", {"メルカリ": 0})):
+            p = patch.object(target, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pick(self, now):
+        return pe.pick_next_item(self.conn, self.acct, "pc", self.wait, now=now, state=self.state)
+
+    def test_wait_does_not_claim_or_write_empty(self):
+        self.assertEqual(self.pick(0)[0], "WAIT")
+        pe.listing_class.release_class_slot.assert_called_once_with(self.conn, "slot")
+        self.assertEqual(self.pick(60)[0], "WAIT")
+        pe.take_one_vendor_item.assert_called_once()
+        pe.listing_class.set_class_close.assert_not_called()
+
+    def test_recovered(self):
+        self.pick(0)
+        pe.sm.search_modes.return_value = {"メルカリ": 2}
+        pe.take_one_vendor_item.return_value = {"vendor_name": "メルカリ"}
+        self.assertEqual(self.pick(60)[0], "ROW")
+        self.assertFalse(self.state["source_outages"])
+        pe.listing_class.set_class_close.assert_not_called()
+
+    def test_other_class_keeps_working(self):
+        self.st[0]["close"] = None
+        pe.take_one_vendor_item.side_effect = [self.held, {"vendor_name": "shop"}]
+        self.assertEqual(self.pick(0)[0], "ROW")
+        pe.listing_class.set_class_close.assert_not_called()
+
+    def test_timeout_checks_all_again_and_finishes_separately(self):
+        self.pick(0)
+        self.pick(pe.SOURCE_WAIT_SECONDS)
+        self.assertEqual(pe.take_one_vendor_item.call_count, 2)
+        pe.listing_class.set_class_close.assert_called_once_with(self.conn, "貴文③", 1, "SOURCE_PAUSED")
+        self.assertIn("SOURCE_PAUSED", pe.listing_class.FINISHED_REASONS)
+
+    def test_empty_still_closes(self):
+        pe.take_one_vendor_item.return_value = None
+        self.pick(0)
+        pe.listing_class.set_class_close.assert_called_once_with(self.conn, "貴文③", 1, "EMPTY")
+
+    def test_parse_blocked_sources(self):
+        result = dict(cand_count=0, rakuma_paused_count=0, blocked_sources='[{"src":"メルカリ"}]')
+        with patch.object(pe, "_take_ranked", return_value=(result, None, 0, "full")), patch.object(
+                pe, "take_one_vendor_item", self.original):
+            self.assertEqual(pe.take_one_vendor_item(self.conn, "貴文③", "pc", "貴文③", True), self.held)
+
+    def test_ys_proof_checked_each_time(self):
+        sql = pe._shortlist_sql("SET NOCOUNT ON; FROM trx.vendor_item v LEFT JOIN @proof ys", False)
+        for check in ("j.job_id=p.job_id", "j.status='done'", "j.job_kind='fetch_active_ebay'",
+                      "JSON_VALUE(j.job_payload,'$.preset')=p.preset", "DELETE FROM @keys",
+                      "j.locked_at)=p.first_locked_at", "JSON_QUERY(@batch,'$.proof')"):
+            self.assertIn(check, sql)

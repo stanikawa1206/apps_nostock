@@ -4326,10 +4326,19 @@ WHERE a.vendor_name = N'Yahoo!ショッピング'
 -- ①' ラクマの障害中（apps/adapters/rakuma_outage.py。5xx は全台、429 はこの台）はラクマの候補を外す。
 -- 外した件数を返し、候補がラクマだけだった場合に「在庫枯渇(EMPTY)」と区別する。
 DECLARE @skip_ys BIT = 0;
-DECLARE @methods TABLE(source_name nvarchar(100), method_id int);
-INSERT @methods SELECT source_name,method_id FROM {DETAIL_METHODS} AS cfg;
+-- 停止理由も取得方式と同一のSQL文で読む。手動停止・無効設定は待機しない。
+DECLARE @methods TABLE(source_name nvarchar(100), method_id int, blocked bit);
+INSERT @methods
+SELECT cfg.source_name,cfg.method_id,CASE WHEN cfg.method_id=0 AND EXISTS (
+    SELECT 1 FROM trx.fetch_health h
+    WHERE h.control_key=CONCAT('fetch.',vd.vendor_code,'.heavy_check_detail') AND h.blocked=1
+) AND NOT EXISTS (
+    SELECT 1 FROM mst.control c
+    WHERE c.param_key=CONCAT('run.fetch.',vd.vendor_code,'.heavy_check_detail') AND c.param_value=0
+) THEN 1 ELSE 0 END
+FROM {DETAIL_METHODS} AS cfg LEFT JOIN mst.vendors vd ON vd.vendor_name=cfg.source_name;
 DELETE a FROM @all a WHERE NOT EXISTS (
- SELECT 1 FROM @methods m WHERE m.source_name=a.vendor_name AND m.method_id<>0);
+ SELECT 1 FROM @methods m WHERE m.source_name=a.vendor_name AND (m.method_id<>0 OR m.blocked=1));
 DECLARE @ys_paused INT = 0;
 IF @skip_ys = 1
 BEGIN
@@ -4390,6 +4399,12 @@ BEGIN
 END;
 
 -- 仕入先の優先度は全端末で mst.vendors.publish_priority をそのまま使用する。
+DECLARE @blocked_sources nvarchar(max)=(
+    SELECT b.source_name AS src FROM @methods b WHERE b.blocked=1 AND EXISTS (SELECT 1 FROM @all a WHERE a.vendor_name=b.source_name)
+    FOR JSON PATH
+);
+IF EXISTS (SELECT 1 FROM @methods WHERE blocked=1)
+    DELETE a FROM @all a JOIN @methods m ON a.vendor_name=m.source_name WHERE m.blocked=1;
 SET @held = SYSDATETIME();
 DECLARE @ys_left INT = (SELECT COUNT(DISTINCT vendor_item_id) FROM @all WHERE vendor_name = N'Yahoo!ショッピング');
 DECLARE @other_left INT = (SELECT COUNT(*) FROM (SELECT DISTINCT vendor_name, vendor_item_id FROM @all
@@ -4517,6 +4532,7 @@ SELECT vendor_item_id FROM @pick WHERE vendor_name = N'Yahoo!ショッピング'
 
 SELECT
     @cand_count AS cand_count,
+    @blocked_sources AS blocked_sources,
     DATEDIFF(ms,@started,@loaded) AS load_ms,
     DATEDIFF(ms,@loaded,@filtered) AS vendor_ms,
     DATEDIFF(ms,@filtered,@held) AS hold_ms,
@@ -4525,7 +4541,7 @@ SELECT
     @skip_r AS lane_active,
     CASE WHEN r.ord < @cand_count THEN
         (SELECT JSON_QUERY(@policy) AS policy,
-           (SELECT c.vendor_name AS src, c.vendor_item_id AS sku FROM @cand c
+           (SELECT c.vendor_name AS src, c.vendor_item_id AS sku, c.preset AS preset FROM @cand c
             WHERE c.ord > r.ord ORDER BY c.ord FOR JSON PATH) AS items
          FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) END AS next_keys,
     @rakuma_paused AS rakuma_paused_count,
@@ -4571,17 +4587,60 @@ SHORTLIST_SECONDS = 60
 _shortlists = {}
 
 
+# 同一presetに完了ジョブが1件でも存在し、確認日がその開始以降なら条件を満たす。
+# 初回再利用時に最古のジョブIDを求め、次回からはその行だけを再検証する。
+# 削除・変更・未取得があれば候補を確保せず全件検索へ戻る。
+_YS_JOB_FILTER = """
+j.job_id > 8365949 AND j.job_kind='fetch_active_ebay' AND j.status='done'
+AND j.locked_at IS NOT NULL AND JSON_VALUE(j.job_payload,'$.ys_search')='category'
+"""
+_YS_PROOF_SQL = f"""
+DECLARE @wanted TABLE(preset nvarchar(200) PRIMARY KEY);
+INSERT @wanted SELECT DISTINCT preset FROM OPENJSON(@batch,'$.items')
+WITH(src nvarchar(100),preset nvarchar(200)) WHERE src=N'Yahoo!ショッピング' AND preset IS NOT NULL;
+DECLARE @proof TABLE(preset nvarchar(200) PRIMARY KEY, job_id bigint, first_locked_at datetime2(0));
+IF JSON_QUERY(@batch,'$.proof') IS NULL
+BEGIN
+    INSERT @proof
+    SELECT preset, job_id, locked_at FROM (
+        SELECT w.preset, j.job_id, j.locked_at,
+            ROW_NUMBER() OVER (PARTITION BY w.preset ORDER BY j.locked_at,j.job_id) AS rn
+        FROM trx.scrape_job j JOIN @wanted w ON w.preset=JSON_VALUE(j.job_payload,'$.preset')
+        WHERE {_YS_JOB_FILTER}
+    ) AS t WHERE rn=1 OPTION(MAXDOP 1);
+END
+ELSE
+BEGIN
+    INSERT @proof
+    SELECT w.preset,j.job_id,j.locked_at FROM OPENJSON(@batch,'$.proof')
+    WITH(preset nvarchar(200),job_id bigint,first_locked_at datetime2(0)) p
+    JOIN @wanted w ON w.preset=p.preset
+    JOIN trx.scrape_job j WITH(FORCESEEK) ON j.job_id=p.job_id
+    WHERE {_YS_JOB_FILTER} AND JSON_VALUE(j.job_payload,'$.preset')=p.preset
+      AND CONVERT(datetime2(0),j.locked_at)=p.first_locked_at;
+END;
+IF (SELECT COUNT(*) FROM @proof)<>(SELECT COUNT(*) FROM @wanted)
+    DELETE FROM @keys;
+"""
+
+
 def _shortlist_sql(base, lane_active):
     # 検証済みのCTEのみ。TOP(1)は複合主キーでの1商品検索を先に行わせる。
     source = "FROM trx.vendor_item v"
     if base == TAKE_ONE_NO_YS_SQL or base.count(source) != 1:
         return None
     keys = """
+DECLARE @batch_started datetime2=SYSDATETIME();
 DECLARE @batch nvarchar(max)=?;
 DECLARE @keys TABLE(src nvarchar(100), sku nvarchar(200), PRIMARY KEY(src,sku));
 INSERT @keys SELECT src,sku FROM OPENJSON(@batch,'$.items')
 WITH(src nvarchar(100) '$.src', sku nvarchar(200) '$.sku');
 """
+    base = base.replace("@started datetime2 = SYSDATETIME()", "@started datetime2 = @batch_started")
+    if "LEFT JOIN @proof ys" in base:
+        keys += _YS_PROOF_SQL
+        base = base.replace("JSON_QUERY(@policy) AS policy,",
+                            "JSON_QUERY(@policy) AS policy, (SELECT * FROM @proof FOR JSON PATH) AS proof,")
     subset = """
 FROM (
     SELECT item.* FROM @keys k
@@ -4618,6 +4677,12 @@ def _inline_candidate_sql(cur, *, exclude_ys):
         body = body[:body.index("LEFT JOIN dbo.fn_ys_first_jobs")] + body[body.index("LEFT JOIN mst.seller"):]
         end = body.index(")", body.index("ys.first_locked_at")) + 1
         body = body[:body.index("vd.vendor_code <> 'YS'")] + "vd.vendor_code <> 'YS' " + body[end:]
+    else:
+        cur.execute("SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.fn_ys_first_jobs'))")
+        definition = cur.fetchone()[0]
+        if not definition or sha256(definition.encode()).hexdigest() != "d1ff107846b45c4f276ca66a352248b9e42f57f38cc8d967403a68de3c691cda":
+            return base
+        body = body.replace("LEFT JOIN dbo.fn_ys_first_jobs(@preset_group) ys", "LEFT JOIN @proof ys")
     return (base
             .replace("INSERT INTO @all", "DECLARE @preset_group nvarchar(100)=?; " + body + "INSERT INTO @all", 1)
             .replace("FROM dbo.fn_take_one_candidates_base(?) t", "FROM Candidate t", 1)
@@ -4662,6 +4727,14 @@ def _take_ranked(cur, paused, params):
 
 TAKE_YS_PAUSED = "YS_PAUSED"
 TAKE_RAKUMA_PAUSED = "RAKUMA_PAUSED"
+# 復旧確認の最短間隔15分に余裕を持たせる。障害を自動解除したり仕入先にアクセスしたりしない。
+SOURCE_WAIT_SECONDS = 20 * 60
+
+
+@dataclass(frozen=True)
+class SourcePaused:
+    sources: tuple
+
 
 # 全端末で YS 候補のある担当を優先。出品489後は当日中、YSだけの担当を解放する。
 # アカウントの区分ごとの、出品できる YS／YS 以外の候補の件数（読み取りだけ。確保しない）。TAKE_ONE_SQL の ① 〜 ①'' と
@@ -4797,6 +4870,7 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
     この関数は TVF が返した候補の中から1件だけをロック・確保して返す（詳細は TAKE_ONE_SQL のコメント）。
 
     None を返すのは「ロックの影響を受けない読み取りで候補が0件だった」時だけ（呼び出し側でその区分をEMPTYにする）。
+    取得障害で候補がなくなった場合は SourcePaused を返す。
     区分の候補がラクマだけで、ラクマの障害中のため外した場合は TAKE_RAKUMA_PAUSED を返す（呼び出し側で
     その区分を RAKUMA_PAUSED_WAIT_SEC 秒あけて取り直し、その間はもう一方の区分を出品する）。
     候補はあるが全て他workerが確保中/確保済みだった場合、およびデッドロック(40001)の犠牲になった場合は
@@ -4839,6 +4913,9 @@ def take_one_vendor_item(conn, preset_group, processing_by, account_name, is_col
         # 区分に残っている YS／YS 以外の候補の件数（担当の切り替えの判断用。取った行に _ys_left・_other_left で付ける）
         ys_left = result.pop("ys_left_count", None)
         other_left = result.pop("other_left_count", None)
+        blocked = result.pop("blocked_sources", None)
+        if cand_count == 0 and blocked and blocked != "[]":
+            return SourcePaused(tuple(b["src"] for b in json.loads(blocked)))
         if cand_count == 0 and ys_paused_count > 0:
             return TAKE_YS_PAUSED
         if cand_count == 0 and rakuma_paused_count > 0:
@@ -4939,7 +5016,17 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
 
     ready = listing_class.class_pick_order([c for c in open_classes if paused_until.get(c, 0) <= now], picks)
     closed_now = False
+    outages = state.setdefault("source_outages", {})
     for c in ready:
+        if c in outages:
+            since, sources = outages[c]
+            modes = sm.search_modes(conn, sm.DETAIL)
+            conn.commit()
+            if now - since < SOURCE_WAIT_SECONDS and not any(modes.get(src) for src in sources):
+                paused_until[c] = now + 60
+                continue
+            # 復旧時または期限時に新規候補・別仕入先も含め再判定。
+            _shortlists.pop((acct.account, acct.preset_group, c, processing_by, ys_publish_paused()), None)
         slot, _info = listing_class.reserve_class_slot(conn, acct.account, c, MAX_PARALLEL_PC)
         if slot is None:
             continue  # 他workerの処理中で空きが無い（その出品が成功して目標に達すれば、記録した worker が DONE にする）
@@ -4949,6 +5036,19 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
         except BaseException:
             listing_class.release_class_slot(conn, slot)
             raise
+        if isinstance(row, SourcePaused):
+            listing_class.release_class_slot(conn, slot)
+            since = outages.get(c, (now,))[0]
+            outages[c] = (since, row.sources)
+            if now - since >= SOURCE_WAIT_SECONDS:
+                listing_class.set_class_close(conn, acct.account, c, listing_class.SOURCE_PAUSED)
+                print(f"[SOURCE_PAUSED] {acct.account} {listing_class.LABEL[c]} {row.sources} 復旧待ち期限終了", flush=True)
+                closed_now = True
+            else:
+                paused_until[c] = now + 60
+                print(f"[SOURCE_WAIT] {acct.account} {listing_class.LABEL[c]} {row.sources} 取得障害の復旧待ち", flush=True)
+            continue
+        outages.pop(c, None)
         if row is TAKE_YS_PAUSED and ys_pause_is_final():
             # 区分の候補は YS だけで、この端末は当日中 YS を出品できない。待たずにこの区分をこの担当では諦める
             # （EMPTY は書かない。他の区分が残っていればそちらを続け、無ければ RELEASE で担当を解放する）
@@ -5001,6 +5101,8 @@ def pick_next_item(conn, acct, processing_by, paused_until, now=None, picks=None
     if closed_now:
         return "WAIT", None, 0  # 区分を終えたので、すぐに状態を読み直す
     waits = [paused_until[c] - now for c in open_classes if paused_until.get(c, 0) > now]
+    if all(c in outages and paused_until.get(c, 0) > now for c in open_classes):
+        return "WAIT", None, min(60, min(waits))
     return "WAIT", None, max(0, min([CLASS_SLOT_WAIT_SEC] + waits))
 
 
