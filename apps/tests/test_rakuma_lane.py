@@ -34,7 +34,17 @@ class LaneTest(unittest.TestCase):
             self.assertNotIn(lane.ENABLED, publish_sql)
             self.assertEqual([c.args[0][1] for c in launch.call_args_list],
                              ["root@" + host for host in lane.HOSTS])
-        self.assertIn("IF " + lane.ENABLED + "\n    DELETE FROM @all WHERE vendor_name = N'ラクマ'", pe.TAKE_ONE_SQL)
+
+    def test_rakuma_filtered_before_materializing_candidates(self):
+        for sql in (pe.TAKE_ONE_SQL, pe.TAKE_ONE_NO_YS_SQL, pe.YS_PROBE_SQL):
+            with self.subTest(probe=sql == pe.YS_PROBE_SQL):
+                before, select = sql.split("INSERT INTO @all", 1)
+                self.assertIn("CASE WHEN " + lane.ENABLED, before)
+                self.assertEqual(sql.count(lane.ENABLED), 1)
+                self.assertIn("(@skip_r = 0 OR t.vendor_name <> N'ラクマ')",
+                              select.split("OPTION", 1)[0])
+                self.assertIn("IF @skip_r = 0 AND EXISTS", select)
+                self.assertEqual(select.count("DELETE FROM @all WHERE vendor_name = N'ラクマ'"), 1)
 
     def test_claim_and_wait(self):
         for dedicated in (False, True):

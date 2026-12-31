@@ -352,6 +352,7 @@ class OutageDbTest(DbTestBase):
         block = re.search(r"DECLARE @rakuma_paused INT = 0;.*?\nEND\n", pe.TAKE_ONE_SQL, re.S).group(0)
         sql = (
             "SET NOCOUNT ON;\n"
+            "DECLARE @skip_r BIT = 0;\n"
             "DECLARE @all TABLE (vendor_name NVARCHAR(100), vendor_item_id NVARCHAR(200));\n"
             "INSERT INTO @all VALUES (N'ラクマ', N'r1'), (N'ラクマ', N'r2'), (N'メルカリshops', N'm1'), (N'メルカリ', N'x1');\n"
             + block +

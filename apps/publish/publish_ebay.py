@@ -4252,6 +4252,8 @@ SET NOCOUNT ON;
 
 -- 出品するアカウント（trx.listings.account）。初回出品・再出品の判定に使う（2026-11-19）
 DECLARE @account NVARCHAR(100) = ?;
+-- 専用巡回はこの候補取得の開始時に一度だけ判定。通常の障害待ちとは区別する。
+DECLARE @skip_r BIT = CASE WHEN {TEMP_RAKUMA} THEN 1 ELSE 0 END;
 
 DECLARE @cand TABLE (
     -- 処理する順番（1 = 最初）。② はこの主キーの順に読むので、並べ替えを挟まずに先頭から確保できる。
@@ -4300,13 +4302,14 @@ SELECT
 FROM dbo.fn_take_one_candidates_base(?) t
 -- 区分（Collectibles=1／非Collectibles=0）。区分ごとに目標・終了理由を持つので、指定の区分の候補だけを読む（2026-11-17）
 WHERE ISNULL(CAST(t.is_collectibles AS int), 0) = ?
+  AND (@skip_r = 0 OR t.vendor_name <> N'ラクマ')
   AND (t.vendor_name <> N'Yahoo!ショッピング' OR LEN(t.vendor_item_id) <= {YS_MAX_SKU_LENGTH})
   AND (t.vendor_name <> N'Yahoo!ショッピング' OR t.item_condition_id BETWEEN 2 AND 4)
   AND NOT EXISTS (
       SELECT 1 FROM #ys_publish_attempted y
        WHERE t.vendor_name = N'Yahoo!ショッピング' AND y.vendor_item_id = t.vendor_item_id
   )
-OPTION (MAXDOP 1);
+OPTION (MAXDOP 1, RECOMPILE);
 
 -- YSは現行の検索方式だけを使用。旧presetは在庫管理専用。
 DELETE a FROM @all a
@@ -4331,9 +4334,7 @@ BEGIN
     SET @ys_paused = @@ROWCOUNT;
 END
 DECLARE @rakuma_paused INT = 0;
-IF {TEMP_RAKUMA}
-    DELETE FROM @all WHERE vendor_name = N'ラクマ';
-ELSE IF {PAUSED_EXISTS}
+IF @skip_r = 0 AND {PAUSED_EXISTS}
 BEGIN
     DELETE FROM @all WHERE vendor_name = N'ラクマ';
     SET @rakuma_paused = @@ROWCOUNT;
