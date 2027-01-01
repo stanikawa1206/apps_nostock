@@ -206,7 +206,7 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
             if storage["http_status"] != 200 or storage["json"] is not None:
                 sm.observe(403, url)
                 raise PermissionError("商品詳細 HTTP 403 (応答不一致)")
-            print(f"[M_ITEM_HOLD] {url} HTTP 403 InvisibleItemException 削除済み", flush=True)
+            print(f"[M_ITEM_DELETED] {url} HTTP 403 InvisibleItemException 削除済み", flush=True)
             if status_holder is not None:
                 status_holder["detail_deleted"] = True
             return storage["deleted_403"]
@@ -378,11 +378,7 @@ def detect_status_from_mercari(page, url: str) -> Tuple[str, Optional[int]]:
 
     for attempt in range(max_retries):
         res, http_status = fetch_mercari_api_data(page, url)
-        if http_status == 403:
-            # 出品中の商品は人が確認する。自動取消・価格改定に渡さない。
-            ops_stats.note_cause("M商品削除403 InvisibleItemException 要手動確認")
-            return "判定不可", None
-
+        # 商品ID・削除通知が一致した403のみ通常の削除判定に渡る。他の403は取得時に停止。
         # ===== DEBUG LOG START =====
         try:
             if res is None:

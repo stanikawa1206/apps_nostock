@@ -1075,9 +1075,7 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
             cte.low_usd_target,
             cte.high_usd_target,
             cte.lookup_preset,
-            deleted.remaining_check_by, cte.method_id,
-            CASE WHEN inserted.vendor_name=N'メルカリ' AND inserted.出品状況詳細=N'手動対応:M商品削除403'
-                 THEN 1 ELSE 0 END
+            deleted.remaining_check_by, cte.method_id
         FROM trx.vendor_item AS v
         INNER JOIN cte
             ON v.vendor_name     = cte.vendor_name
@@ -1097,7 +1095,6 @@ def pull_remaining_targets(conn, worker_name: str, batch_size: int = 5, *, dedic
         has_preset = row[8] is not None
         result.append({
             "method_id": row[10],
-            "manual_hold": bool(row[11]),
             "vendor_name": row[0],
             "vendor_item_id": row[1],
             "account": row[2],
@@ -1344,10 +1341,7 @@ def process_status_and_sync(
         ops_stats.take_pending()
         try:
             ys_detail = {}
-            if row.get("manual_hold"):
-                status, price_jpy = "判定不可", None
-                ops_stats.note_cause("M商品削除403 手動対応中")
-            elif vendor_name == YS_VENDOR_NAME:
+            if vendor_name == YS_VENDOR_NAME:
                 try:
                     status, price_jpy = check_ys_item_status(url, detail=ys_detail)
                 except YsRemainingPaused:
@@ -1381,8 +1375,7 @@ def process_status_and_sync(
             raise
         print(f"[STATUS] {url} -> {status} (price_jpy={price_jpy})")
         cause, retries = ops_stats.take_pending()
-        retry_pass = bool(row.get("retry_pass")) or (vendor_name == "メルカリ" and
-                                                   (cause or "").startswith("M商品削除403"))
+        retry_pass = bool(row.get("retry_pass"))
         # Yahoo!ショッピングの 404 による削除は、初回では終了しない（2026-12-07）。判定不可として後回しにし、
         # 後回しの再取得（RETRY_WAIT_SEC 秒以上あと）でもう一度 404×2・対照正常なら削除にする。
         retry_mark = RETRY_WAIT_MARK

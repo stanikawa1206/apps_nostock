@@ -86,7 +86,7 @@ class Deleted403(unittest.TestCase):
         pw.chromium.launch.return_value.new_page.return_value=self.page
         self.assertFalse(recovery.verify("fetch.M.heavy_check_detail",2,self.url,pw))
 
-    def test_stock_hold(self):
+    def test_stock_ends_deleted_item(self):
         import sys
         with patch.object(sys,"stdout",sys.stdout), patch.object(sys,"stderr",sys.stderr):
             from apps.inventory import check_remaining_ebay as stock
@@ -98,8 +98,8 @@ class Deleted403(unittest.TestCase):
                     stock,'update_vendor_item_price_and_status') as update, patch.object(
                     stock.ops_stats,'issue') as issue, patch.object(stock.ops_stats,'count'):
                 stock.process_status_and_sync(MagicMock(),self.page,None,row,'test')
-                delete.assert_not_called()
+                delete.assert_called_once_with(unittest.mock.ANY, 'm123', 'メルカリ', '削除')
                 price.assert_not_called()
-                issue.assert_called_once()
-                self.assertEqual(update.call_args.args[-1],'判定不可')
-                self.assertEqual(self.page.goto.call_count,0 if manual else 1)
+                issue.assert_not_called()
+                self.assertEqual(update.call_args.args[-1],'削除')
+                self.assertEqual(self.page.goto.call_count,1)
