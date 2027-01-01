@@ -172,3 +172,33 @@ def counterfeit_reason(title_jp: str, description: str, title_en: str = "") -> O
     if m:
         return f"英語タイトルに「{m.group(0)}」"
     return None
+
+# 真贋を自動判定しない。仕入れ証明等を人が確認するまで新規出品を保留する。
+AUTH_HOLD = "保留(真贋確認)"
+_ACCESSORY = {"アクセサリー", "アクセサリーメンズ"}
+_PART_TITLE = re.compile(
+    r"チャーム|ペンダント(?:の)?トップ|ネックレス(?:の)?トップ|トップ(?:のみ|単体)|"
+    r"ヘッドのみ|部品|パーツ|キャッチのみ|チェーンのみ|片耳|片方のみ|"
+    r"\b(?:charms?|pendant top|pendant only|parts? only|chain only|single earring)\b", re.I)
+_NON_ORIGINAL = re.compile(
+    r"社外(?:品|製|の|キャッチ|チェーン|パーツ)|非純正|純正(?:品)?(?:では|じゃ)(?:ない|ありません)|"
+    r"純正以外|他社製|ノーブランド(?:製)?の?(?:チェーン|キャッチ)|"
+    r"\b(?:aftermarket|non[ -]?original|not (?:the )?original|third[ -]party)\b", re.I)
+
+
+def authenticity_hold(account, category, brand, title, description="", title_en=""):
+    import unicodedata
+    if account not in ("BUZZ", "川島"):
+        return None
+    def norm(value):
+        return unicodedata.normalize("NFKC", str(value or ""))
+    name = norm(title) + " " + norm(title_en)
+    if account == "BUZZ" and re.search(r"シャネル|CHANEL", norm(brand) + " " + name, re.I):
+        return "BUZZ CHANEL 新規停止"
+    if _NON_ORIGINAL.search(name + " " + norm(description)):
+        return "社外品・非純正の記載を確認"
+    if category in _ACCESSORY and _PART_TITLE.search(name):
+        return "チャーム・部品・片耳の真贋確認"
+    if account == "川島" and category == "アクセサリーメンズ":
+        return "川島 メンズアクセサリーの真贋確認"
+    return None

@@ -91,7 +91,7 @@ from apps.publish.ys_images import select_ys_images
 from apps.publish.material_check import (
     adjust_title_materials, check_material_with_cache, description_material_note, ensure_title_labels, material_labels,
 )
-from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en
+from apps.publish.counterfeit_check import counterfeit_reason, fix_faux_material_en, authenticity_hold, AUTH_HOLD
 from apps.publish import card_listing_check, source_checks
 from apps.common import card_games
 from apps.publish import brand_check
@@ -2119,6 +2119,19 @@ def heavy_check_detail(
             writes_since_commit = _maybe_commit(conn, writes_since_commit, BATCH_COMMIT)
             return None, debug_unavailable_dump, writes_since_commit, 1, 0
 
+    def hold_for_authenticity(reason):
+        print(f"[AUTH HOLD] {account} {sku} {reason}", flush=True)
+        rec["listing_head"] = AUTH_HOLD
+        rec["listing_detail"] = reason
+        upsert_vendor_item(conn, rec)
+        writes = _maybe_commit(conn, writes_since_commit + 1, BATCH_COMMIT)
+        return None, debug_unavailable_dump, writes, 1, 0
+
+    hold = authenticity_hold(account, category_group, default_brand_en, rec.get("title_jp"),
+                             rec.get("description"), rec.get("title_en"))
+    if hold:
+        return hold_for_authenticity(hold)
+
     # A方式では商品詳細で初めてわかるブランドもある。DB照合エラーは出品に進めない。
     blocked = blocked_listing_brand(conn, default_brand_en, dict(rec, is_collectibles=category_group in card_listing_check.CARD_CATEGORY_GROUPS))
     if blocked:
@@ -2795,6 +2808,12 @@ def heavy_check_detail(
         if brand_ng:
             return _precheck_ng(conn, rec, vendor_name, sku, preset, account, "NG(ブランド不一致)", brand_ng,
                                 "ブランド不一致", debug_unavailable_dump, writes_since_commit)
+
+    # 新規翻訳・再翻訳で初めて社外品等が判明する場合も同じ判定。
+    hold = authenticity_hold(account, category_group, default_brand_en, rec.get("title_jp"),
+                             rec.get("description"), rec.get("title_en"))
+    if hold:
+        return hold_for_authenticity(hold)
 
     # カメラモデル取得 (デジカメのみ)
     camera_models = None
@@ -3510,12 +3529,17 @@ def retry_pending_orphan_republishes(conn, acct: str) -> None:
 def _retry_one_orphan(conn, row: dict) -> None:
     acct, sku = row["account"], row["vendor_item_id"]
     with conn.cursor() as cur:
-        cur.execute("""SELECT p.default_brand_en, v.title_jp FROM trx.vendor_item v
+        cur.execute("""SELECT p.default_brand_en, v.title_jp, p.category_group, v.description, v.title_en, v.image_url1 FROM trx.vendor_item v
             LEFT JOIN mst.presets_lookup p ON p.preset=v.preset AND p.vendor_name=v.vendor_name
             WHERE v.vendor_name=? AND v.vendor_item_id=?""", row["vendor_name"], sku)
         item = cur.fetchone()
     if not item or blocked_listing_brand(conn, item[0], {"title_jp": item[1], "is_collectibles": row.get("is_collectibles")}):
         _finish_orphan_retry(conn, row, "stopped", error="出品停止ブランドまたは商品未確認")
+        return
+    if (authenticity_hold(acct, item[2], item[0], item[1], item[3], item[4])
+            or listing_block.check(conn, row["vendor_name"], sku, item[1] or "", item[3] or "",
+                                   [item[5]] if item[5] else [])):
+        _finish_orphan_retry(conn, row, "stopped", error="真贋確認または再出品防止の対象")
         return
     res = retry_orphan_republish(acct, sku, row["offer_id"], row["orphan_listing_id"], row["since_utc"],
                                  recreate_payload=_orphan_recreate_payload(conn, row))
@@ -4368,7 +4392,10 @@ SET @filtered = SYSDATETIME();
 -- 再確認待ちを同じ処理で取り直さない。仕入先が情報を更新した場合は再判定。
 DELETE a FROM @all a
 JOIN trx.vendor_item v ON v.vendor_name=a.vendor_name AND v.vendor_item_id=a.vendor_item_id
-WHERE (v.出品状況 = N'保留(カメラ種別)'
+WHERE (@account=N'BUZZ' AND (a.default_brand_en=N'CHANEL' OR a.preset LIKE N'シャネル%'))
+   OR (@account=N'川島' AND a.category_group=N'アクセサリーメンズ')
+   OR (@account IN (N'BUZZ',N'川島') AND v.出品状況=N'保留(真贋確認)')
+   OR (v.出品状況 = N'保留(カメラ種別)'
        AND v.last_checked_at >= DATEADD(DAY,-7,SYSDATETIME())
        AND (v.vendor_updated_at IS NULL OR v.vendor_updated_at <= v.last_checked_at))
    OR (v.出品状況 = N'保留(トレカ確認)'

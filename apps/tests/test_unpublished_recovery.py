@@ -372,8 +372,8 @@ class OrphanPendingDbTest(unittest.TestCase):
                         "[出品状況詳細] NVARCHAR(1000), 出品不可flg BIT)")
             cur.execute("IF SCHEMA_ID('mst') IS NULL EXEC('CREATE SCHEMA mst')")
             cur.execute("ALTER TABLE trx.vendor_item ADD vendor_name NVARCHAR(100) DEFAULT N'メルカリ', "
-                        "preset NVARCHAR(200), title_jp NVARCHAR(512)")
-            cur.execute("CREATE TABLE mst.presets_lookup(preset NVARCHAR(200), vendor_name NVARCHAR(100), default_brand_en NVARCHAR(100))")
+                        "preset NVARCHAR(200), title_jp NVARCHAR(512), description NVARCHAR(MAX), title_en NVARCHAR(512), image_url1 NVARCHAR(2048)")
+            cur.execute("CREATE TABLE mst.presets_lookup(preset NVARCHAR(200), vendor_name NVARCHAR(100), default_brand_en NVARCHAR(100), category_group NVARCHAR(100))")
             cur.execute("CREATE TABLE mst.presets_brand(default_brand_en NVARCHAR(100), brand_name_ja NVARCHAR(100), is_publish_blocked BIT)")
             cur.execute(SQL_FILE.read_text(encoding="utf-8"))
             cur.execute(SQL_FILE_RECREATE.read_text(encoding="utf-8"))
@@ -403,6 +403,7 @@ class OrphanPendingDbTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for p in (mock.patch.object(pe, "send_mail", self.mail),
+                  mock.patch.object(pe.listing_block, "check", return_value=None),
                   mock.patch.object(pe, "get_orphan_offer_payload", self.payload),
                   mock.patch.object(pe, "record_ebay_listing", self.record),
                   mock.patch.object(pe, "upsert_vendor_item", self._fake_upsert),
@@ -427,7 +428,7 @@ class OrphanPendingDbTest(unittest.TestCase):
         self._pending()
         cur = self.conn.cursor()
         cur.execute("INSERT mst.presets_brand VALUES ('FOSSIL',N'フォッシル',1)")
-        cur.execute("INSERT mst.presets_lookup VALUES ('p',N'メルカリ','FOSSIL')")
+        cur.execute("INSERT mst.presets_lookup VALUES ('p',N'メルカリ','FOSSIL',NULL)")
         cur.execute("UPDATE trx.vendor_item SET preset='p'")
         self.conn.commit()
         try:
