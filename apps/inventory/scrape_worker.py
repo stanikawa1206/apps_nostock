@@ -1213,6 +1213,26 @@ def run_fetch_active_ebay(page, start_page, payload: dict, job_id: int) -> Tuple
 # Playwright/Selenium不使用: 検索結果ページをHTTP GETするのみ。
 # 商品詳細ページへはアクセスしない（購入申請あり/なし判定もしない）。
 # ============================================================
+def new_card_skips(payload, items, existing_dates, listed=()):
+    """R/Y/YS のカード販売中検索だけで使用。既存行の価格・在庫同期は維持。"""
+    vendor = payload["vendor_name"]
+    card_categories = {"ラクマ": "823", yahoo.VENDOR_NAME: "2420", "Yahoo!ショッピング": "2420"}
+    if card_categories.get(vendor) != str(payload.get("category_id")):
+        return {}
+    skipped = {}
+    for item in items:
+        iid = item["vendor_item_id"]
+        if iid in existing_dates or iid in listed:
+            continue
+        kind = card_games.collection_kind(item.get("title_jp"))
+        if kind != "check":
+            skipped[iid] = kind
+    if skipped:
+        boxes = sum(reason == "box_pack" for reason in skipped.values())
+        print(f"[CARD SKIP] vendor={vendor} preset={payload['preset']} box_pack={boxes} bulk={len(skipped)-boxes}", flush=True)
+    return skipped
+
+
 def run_fetch_active_rakuma(payload: dict, job_id: int) -> Tuple[int, int]:
     print(f"[ENV] host={socket.gethostname()} pid={os.getpid()} SIMULATE={SIMULATE}", flush=True)
 
@@ -1293,7 +1313,10 @@ def run_fetch_active_rakuma(payload: dict, job_id: int) -> Tuple[int, int]:
             print(f"[PAGE {page_idx+1}] price changed={cnt_changed} unchanged={cnt_unchanged}", flush=True)
 
             rows = []
+            card_skips = new_card_skips(payload, items, existing_dates)
             for it in items:
+                if it["vendor_item_id"] in card_skips:
+                    continue
                 iid = it["vendor_item_id"]
                 existing_created, existing_updated = existing_dates.get(iid, (None, None))
                 rows.append({
@@ -1549,6 +1572,12 @@ def run_fetch_active_yahoo(payload: dict, job_id: int) -> Tuple[int, int]:
 
             item_ids = [it["vendor_item_id"] for it, _ in kept]
             existing_dates = get_vendor_item_dates_batch(conn, vendor_name, item_ids)
+
+            # 新規候補のみ。既存商品の価格・在庫同期や売り切れ検索には適用しない。
+            card_skips = new_card_skips(payload, (it for it, _ in kept), existing_dates)
+            if card_skips:
+                kept = [(it, pr) for it, pr in kept if it["vendor_item_id"] not in card_skips]
+                skipped += len(card_skips)
 
             # 価格変化の検知（ラクマと同じく handle_price_change_side_effects を流用）
             old_price_map = get_vendor_item_prices_batch(conn, vendor_name, item_ids)
@@ -2445,6 +2474,10 @@ def run_fetch_active_yahoo_shopping(payload: dict, job_id: int) -> Tuple[int, in
             batch = item_ids[start:start+1500]
             existing_dates.update(get_vendor_item_dates_batch(conn, vendor_name, batch))
             old_price_map.update(get_vendor_item_prices_batch(conn, vendor_name, batch))
+        card_skips = new_card_skips(payload, kept, existing_dates, listed)
+        if card_skips:
+            kept = [r for r in kept if r["vendor_item_id"] not in card_skips]
+            excluded["カード対象外"] = len(card_skips)
         price_retry = {}
         cnt_changed = 0
         for r in kept:

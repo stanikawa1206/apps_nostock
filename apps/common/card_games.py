@@ -54,3 +54,28 @@ def new_game(group, rec):
 def stamped(text):
     return re.sub(r"(?i)\b(?:(?:facsimile|printed|foil[- ]stamped|hand|personally)[ -]?)?(?:signed|autograph(?:ed)?|signature)\b",
                   "Facsimile Signature", text)
+
+
+# 販売中検索の新規登録専用。単品の収録元や鑑定セットは詳細確認に残す。
+_CARD_HINT = re.compile(
+    r"PSA|BGS|CGC|ARS\s*\d|鑑定|連番|プロモ|PROMO|収録|封入|特典|シングル|"
+    r"\d{2,3}/(?:\d{2,3}|[A-Z]+-P)|[A-Z]{2,5}-JP\d{3}|[A-Z]{2,4}\d{2}-\d{3}|"
+    r"(?<![A-Z])(?:SAR|SR|UR|AR|SEC)(?![A-Z])|パラレル|サイン|カードのみ|カード単体|カード単品")
+_SEALED = re.compile(
+    r"\d+\s*(?:BOX|ボックス|パック|PACKS?\b)|バラパック|未開封\s*(?:の)?(?:パック|PACK)|"
+    r"シュリンク|ペリペリ|カートン|空箱|オリパ|構築済み?デッキ")
+_BULK = re.compile(r"まとめ売り|引退品|大量セット")
+
+
+def collection_kind(title):
+    """判別できない場合は通常の詳細確認へ。単品・セットの出品可否は決めない。"""
+    if not title:
+        return "check"
+    t = unicodedata.normalize("NFKC", title).upper()
+    if _CARD_HINT.search(t):
+        return "check"
+    if _SEALED.search(t) or re.search(r"BOX|ボックス", t):
+        return "box_pack"
+    if _BULK.search(t):
+        return "bulk"
+    return "check"
