@@ -102,6 +102,31 @@ def apply_default_route_filter(page) -> None:
     )
 
 
+def _deleted_item_403(response, url):
+    """通常Mの要求商品だけ。アクセス拒否や他商品の応答では停止を維持する。"""
+    from urllib.parse import urlsplit, parse_qs
+    try:
+        match = re.fullmatch(r"https://jp[.]mercari[.]com/item/(m[0-9]+)", url)
+        api = urlsplit(response.url)
+        if (not match or response.status != 403 or api.scheme != "https"
+                or api.netloc != "api.mercari.jp" or api.path != "/items/get"
+                or parse_qs(api.query, keep_blank_values=True).get("id") != [match.group(1)]
+                or "application/json" not in response.headers.get("content-type", "")
+                or response.headers.get("retry-after") is not None):
+            return None
+        obj = response.json()
+        if not isinstance(obj, dict) or obj.get("result") != "error" or obj.get("data") is not None:
+            return None
+        errors = obj.get("errors")
+        if (isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict)
+                and errors[0].get("code") == "InvisibleItemException"
+                and errors[0].get("message") == "該当する商品は削除されています。"):
+            return obj
+    except Exception:
+        pass
+    return None
+
+
 def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None):
     """
     status_holder を渡すと、ページ遷移時のHTTPステータスを
@@ -116,7 +141,11 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
     def handle_response(response):
         if match_func(response):
             if response.status in sm.BLOCK_CODES:
-                storage["block"] = response.status
+                deleted = _deleted_item_403(response, url)
+                if deleted:
+                    storage["deleted_403"] = deleted
+                else:
+                    storage["block"] = response.status
                 return
             try:
                 storage["json"] = response.json()
@@ -161,7 +190,8 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
         # --- ▼修正：range(40)*200ms(=最大8秒)と elapsed>10秒 の閾値がズレており、
         # 10秒判定に実質到達しないバグがあったため、経過時間ベースのwhileに統一 ---
         start = time.time()
-        while storage["json"] is None and not storage["block"] and storage["http_status"] not in sm.BLOCK_CODES:
+        while (storage["json"] is None and not storage["block"] and not storage.get("deleted_403")
+               and storage["http_status"] not in sm.BLOCK_CODES):
             elapsed = time.time() - start
             if elapsed > 10:  # 最大10秒
                 print(f"[TIMEOUT] items/get 応答なし（{elapsed:.1f}秒経過） url={url}")
@@ -172,6 +202,14 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
             code = storage["block"] or storage["http_status"]
             sm.observe(code, url)
             raise PermissionError(f"商品詳細 HTTP {code}")
+        if storage.get("deleted_403"):
+            if storage["http_status"] != 200 or storage["json"] is not None:
+                sm.observe(403, url)
+                raise PermissionError("商品詳細 HTTP 403 (応答不一致)")
+            print(f"[M_ITEM_HOLD] {url} HTTP 403 InvisibleItemException 削除済み", flush=True)
+            if status_holder is not None:
+                status_holder["detail_deleted"] = True
+            return storage["deleted_403"]
         if storage["json"] is not None:
             print("json取得", datetime.now().strftime("%H:%M:%S"))
         else:
@@ -191,15 +229,16 @@ def fetch_json_core(page, url, match_func, status_holder: Optional[dict] = None)
         page.remove_listener("response", handle_response)
 
 def fetch_mercari_api_data(page, url):
+    from apps.inventory import source_methods as sm
     status_holder: dict = {}
     json_data = fetch_json_core(
         page,
         url,
         lambda r: "items/get?id=" in r.url
-                  and "application/json" in r.headers.get("content-type", ""),
+                  and (r.status in sm.BLOCK_CODES or "application/json" in r.headers.get("content-type", "")),
         status_holder=status_holder,
     )
-    return json_data, status_holder.get("http_status")
+    return json_data, 403 if status_holder.get("detail_deleted") else status_holder.get("http_status")
 
 def fetch_shops_api_data(page, url):
     status_holder: dict = {}
@@ -339,6 +378,10 @@ def detect_status_from_mercari(page, url: str) -> Tuple[str, Optional[int]]:
 
     for attempt in range(max_retries):
         res, http_status = fetch_mercari_api_data(page, url)
+        if http_status == 403:
+            # 出品中の商品は人が確認する。自動取消・価格改定に渡さない。
+            ops_stats.note_cause("M商品削除403 InvisibleItemException 要手動確認")
+            return "判定不可", None
 
         # ===== DEBUG LOG START =====
         try:
